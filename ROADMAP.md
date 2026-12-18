@@ -1,0 +1,156 @@
+# et-llama-rs roadmap
+
+The goal is a local inference programme for large language models, in the
+manner of Ollama, running on the Esperanto ET-SoC-1: it should load a GGUF
+model, hold a conversation from the command line, and serve an
+Ollama-compatible HTTP API.
+
+This document records the plan as of December 2026, after et-rs 0.7.0 and
+et-llm 0.2.0.
+
+## What bounds performance
+
+Generating a token reads every weight once (a sequence of matrix-vector
+products), so token generation is bound by DRAM bandwidth, not by compute.
+The ET-SoC-1 card provides 128 GB/s and about 34 GB of user DRAM. The
+`et-llama info` command computes the resulting ceilings; for an empty
+key/value cache they are:
+
+| Model (GGUF)               | Weights read per token | Ceiling        |
+|----------------------------|------------------------|----------------|
+| Qwen2.5 0.5B Instruct Q8_0 | 525 MB                 | 244 tokens/s   |
+| Llama 3.2 1B Instruct Q4_K_M | 800 MB               | 160 tokens/s   |
+| Llama 3.1 8B Instruct Q4_K_M | 4.62 GB              | 27.7 tokens/s  |
+| Llama 3.1 8B, F16          | about 16 GB            | about 8 tokens/s |
+| Llama 3.1 8B, F32          | about 32 GB            | about 4 tokens/s, with about 2 GB left for the cache |
+
+Two consequences follow:
+
+1. Quantised weights, dequantised inside the matrix-vector kernels, are the
+   core of the engine rather than a later optimisation.
+2. Kernel launch overhead competes with the whole bandwidth budget. A
+   synchronous launch on 32 shires costs about 115 us (measured on
+   aifoundry3). Unfused, a Llama 3.1 8B forward pass needs about 9 launches
+   per layer, or about 290 per token: about 33 ms, against 36 ms for the
+   weight traffic at Q4_K_M. Launches must therefore be few per token (see
+   milestone 3).
+
+## Where the code lives
+
+The SDK crates (et-abi, et-rs, et-k-rs) remain independent of all LLM code,
+and dependencies run one way only.
+
+| Component | Crate |
+|-----------|-------|
+| Generic transformer operators: matrix-vector products with quantised weights, RMSNorm, RoPE, SwiGLU, residual addition, key/value-cache append, decode and prefill attention | et-llm-rs (host launchers and ABI), et-llm-k-rs (kernels) |
+| Model-specific fused or persistent kernels, should milestone 3 call for them | et-llama-k-rs, in this repository, built from its own directory |
+| GGUF loading, tokeniser, model runtime, sampler, chat templates, HTTP server, demonstration programme | et-llama-rs (this crate) |
+
+While an operator is developed, the `[patch.crates-io]` section of
+`Cargo.toml` points this project at a sibling checkout of et-rs, so that
+unpublished et-llm changes can be used before they are released. The same
+arrangement works on aifoundry3 when both repositories are cloned side by
+side.
+
+f16 data crosses the host/device boundary as `u16` bit patterns, and
+quantised blocks as `u8`; both are `DevicePod` already, so no SDK change is
+needed for the data types.
+
+## Milestones
+
+### 0. Project and model inspection (done)
+
+- [x] Repository, licence and crate layout.
+- [x] GGUF reader (`et_llama::gguf`): versions 2 and 3, all metadata types,
+      tensor table, block layouts of the GGML types, validation of offsets
+      and extents.
+- [x] Hyperparameters (`et_llama::model`), including grouped-query attention
+      and tied embeddings; memory footprint and bandwidth ceilings.
+- [x] `et-llama info`: model summary and assessment against the device,
+      nominal or queried with `--device`.
+
+### 1. Host reference implementation
+
+A forward pass on the CPU in f32 is the test oracle for everything that
+follows, and completes the host side before any device work.
+
+- [ ] Memory-mapped tensor access and dequantisation of F16, BF16, Q8_0,
+      Q4_K and Q6_K to f32.
+- [ ] Tokeniser from GGUF metadata: SentencePiece-style (`tokenizer.ggml.model
+      = llama`) and byte-level BPE (`gpt2`, used by Llama 3 and Qwen2).
+- [ ] Llama-family forward pass: embedding, RMSNorm, RoPE, grouped-query
+      attention, SwiGLU, output projection.
+- [ ] Greedy decoding; `et-llama generate --cpu`.
+- [ ] Agreement with llama.cpp's greedy output on the TinyStories test models
+      and on Qwen2.5 0.5B.
+
+### 2. First device inference: small model, f16, greedy
+
+Target: Qwen2.5 0.5B or Llama 3.2 1B, with weights converted to f16 at load
+time, token-for-token agreement with the host reference. The prompt is first
+processed one token at a time through the generation path, which needs no
+prefill kernels.
+
+New operators in et-llm:
+
+- [ ] f16 matrix-vector product, f32 accumulation, rows distributed over all
+      shires.
+- [ ] RMSNorm, RoPE, SwiGLU, residual addition.
+- [ ] Key/value-cache append, cache held in f16.
+- [ ] Decode attention: one query position against the cache, with
+      grouped-query attention. The query heads of a group (4 for Llama 3, 7
+      for Qwen2.5 0.5B) fit in the attention kernel's 16-row query block, so
+      each key/value block is loaded once per group. Long caches are split
+      over Minions and combined, reusing the publish/combine protocol of
+      et-llm 0.2.0.
+
+### 3. Launch cost and fusion
+
+- [ ] Measure the cost of a queued `launch_async` launch as opposed to a
+      synchronous one; the 115 us figure includes a host round trip.
+- [ ] Fuse operators: RMSNorm into the following matrix-vector product, RoPE
+      and the cache append into the QKV product, SwiGLU into the gate/up
+      product, the residual addition into the output and down products. This
+      leaves about 4 launches per layer.
+- [ ] If launches remain too costly, a persistent kernel: one launch per
+      token (or per layer), its phases separated by a device-wide barrier.
+      That barrier is an SDK addition (et-k-rs 0.8.0): a counter and epoch in
+      L3, extending the flag protocol the attention kernel already uses.
+
+The measurement decides between fusion alone and a persistent kernel, so it
+should precede most kernel work in milestone 4.
+
+### 4. Quantised weights and an 8B model
+
+- [ ] Q8_0 matrix-vector product, dequantising in the kernel.
+- [ ] Q4_K and Q6_K (the formats of Q4_K_M files).
+- [ ] Llama 3.1 8B Q4_K_M, measured against its 27.7 tokens/s ceiling.
+
+### 5. Prompt processing
+
+- [ ] Matrix-matrix products on the tensor unit: FMA16A32 for f16, IMA8A32
+      for int8 (encodings already in `et_kernel::tensor_encoding`).
+- [ ] Prefill attention with a causal offset: new queries appended after an
+      existing cache (`seq_q < seq_kv`), for multi-turn conversations and
+      chunked prompts. The current kernel requires `seq_q == seq_kv` under
+      causal masking.
+
+### 6. Application
+
+- [ ] Sampler: temperature, top-k, top-p, repetition penalty, seed.
+- [ ] Chat templates from `tokenizer.chat_template`, rendered with
+      `minijinja`.
+- [ ] Interactive chat: `et-llama run <model.gguf>`.
+- [ ] Ollama-compatible HTTP API: `/api/generate`, `/api/chat` and
+      `/api/tags`, with streamed NDJSON responses; one key/value cache per
+      session.
+
+## Open questions
+
+- Whether the shire L2 sharing that made causal attention bandwidth-efficient
+  has an analogue for matrix-vector products, in which each weight is read
+  exactly once and there is no reuse to share.
+- Whether logits are best downloaded whole (128,256 x 4 bytes; a 1 MiB download takes about 250 us)
+  or reduced to the top candidates on the device.
+- Whether BF16 checkpoints converted to f16 lose range in practice, or
+  should be converted to Q8_0 instead.

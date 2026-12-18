@@ -1,0 +1,35 @@
+[package]
+name = "et-llama-rs"
+version = "0.1.0"
+authors = ["R Neale mathsDOTearth"]
+edition = "2024"
+description = "Local large-language-model inference on the Esperanto ET-SoC-1"
+license = "Apache-2.0"
+rust-version = "1.98"
+publish = false
+
+# The library holds the model, runtime and host-side components; the `et-llama`
+# binary is the demonstration programme built on it.
+[lib]
+name = "et_llama"
+path = "src/lib.rs"
+
+[[bin]]
+name = "et-llama"
+path = "src/main.rs"
+
+# Model-specific device kernels, when introduced, cross-compile to riscv64imac
+# (+f) with their own target configuration, so they are excluded from this host
+# workspace and built from their own directory (the pattern of et-rs).
+[workspace]
+exclude = ["et-llama-k-rs"]
+
+[dependencies]
+et-rs = "0.7"
+
+# Development against unpublished SDK or et-llm changes: clone et-rs beside this
+# project (as ../et-rs) and uncomment the entries required.
+# [patch.crates-io]
+# et-abi = { path = "../et-rs/et-abi" }
+# et-rs = { path = "../et-rs/et-rs" }
+# et-llm-rs = { path = "../et-rs/et-llm-rs" }
