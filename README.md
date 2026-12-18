@@ -13,15 +13,17 @@ The project builds on:
   driver for the ET-SoC-1;
 - [`et-llm-rs`](https://crates.io/crates/et-llm-rs) and
   [`et-llm-k-rs`](https://crates.io/crates/et-llm-k-rs), the transformer
-  operators (from milestone 2).
+  operators (the `decode-rs` kernel image of et-llm 0.3.0).
 
 ## Status
 
-Milestone 1: a host reference implementation. `et-llama info` assesses a
-GGUF model against the device; `et-llama tokenise` and `et-llama generate
---cpu` run the tokeniser and an f32 forward pass on the host, for Llama- and
-Qwen2-architecture models stored as F32, F16, BF16 or Q8_0. Inference on the
-device begins with milestone 2.
+Milestone 2: first inference on the device. `et-llama info` assesses a GGUF
+model against the device; `et-llama tokenise` runs the tokeniser; `et-llama
+generate` runs the model on the device, with its weights converted to f16 at
+load time, or with `--cpu` an f32 forward pass on the host, for Llama- and
+Qwen2-architecture models stored as F32, F16, BF16 or Q8_0. The device path
+requires every model dimension (width, head dimension, feed-forward length,
+vocabulary) to be a multiple of 16.
 
 ## Building
 
@@ -71,21 +73,37 @@ Model
 ## `et-llama generate`
 
 ```text
-et-llama generate <model.gguf> --cpu [--prompt <text>] [--tokens <count>]
-                                     [--context <tokens>] [--parse-special]
-                                     [--show-tokens]
+et-llama generate <model.gguf> [--prompt <text>] [--tokens <count>]
+                               [--context <tokens>] [--parse-special]
+                               [--show-tokens]
+                               [--kernel <path>] [--device <index>]
+                               [--shires <count>] [--compare]
+                               [--cpu [--f16-weights]]
 ```
 
-Continues the prompt by greedy decoding on the host, streaming the text to
-standard output and the timings to standard error. Generation stops at an
-end-of-generation token, after `--tokens` tokens (default 128), or when the
-context is full. `--parse-special` recognises control tokens in the prompt,
-so that a chat prompt can be written by hand:
+Continues the prompt by greedy decoding, streaming the text to standard output
+and the timings to standard error. Generation stops at an end-of-generation
+token, after `--tokens` tokens (default 128), or when the context is full.
+`--parse-special` recognises control tokens in the prompt, so that a chat
+prompt can be written by hand.
+
+On the device the command needs the `decode-rs` image of et-llm-k-rs, given by
+`--kernel` or by the environment variable `ET_LLAMA_DECODE_KERNEL`. It is
+built from an et-rs checkout:
 
 ```bash
-et-llama generate qwen2.5-0.5b-instruct-q8_0.gguf --cpu --parse-special --prompt \
+(cd ../et-rs/et-llm-k-rs && cargo build --release)
+export ET_LLAMA_DECODE_KERNEL=../et-rs/et-llm-k-rs/target/riscv64imac-unknown-none-elf/release/decode-rs
+et-llama generate qwen2.5-0.5b-instruct-q8_0.gguf --parse-special --prompt \
   $'<|im_start|>user\nWrite a haiku about memory bandwidth.<|im_end|>\n<|im_start|>assistant\n'
 ```
+
+The weights are converted to f16 on the host and uploaded once; the device
+time of each operator per token is reported at the end. `--compare` evaluates
+the host reference in lock-step, its weights rounded to f16 as the device
+rounds them, and reports how many greedy choices agree and the largest
+difference between the logits. `--cpu` runs the host reference alone, in f32
+or, with `--f16-weights`, with f16-rounded weights.
 
 ## `et-llama tokenise`
 
@@ -105,6 +123,15 @@ given:
 ET_LLAMA_STORIES=~/models/stories260K.gguf \
 ET_LLAMA_QWEN2=~/models/qwen2.5-0.5b-instruct-q8_0.gguf \
     cargo test --release --test models
+```
+
+The tests in `tests/device.rs` compare the device with the host reference on
+Qwen2.5 0.5B, given the model and the `decode-rs` image:
+
+```bash
+ET_LLAMA_QWEN2=~/models/qwen2.5-0.5b-instruct-q8_0.gguf \
+ET_LLAMA_DECODE_KERNEL=../et-rs/et-llm-k-rs/target/riscv64imac-unknown-none-elf/release/decode-rs \
+    cargo test --release --test device -- --nocapture --test-threads 1
 ```
 
 ## Licence

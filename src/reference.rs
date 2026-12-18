@@ -23,6 +23,7 @@
 
 use std::fmt;
 
+use et_llm::decode::f16_round;
 use rayon::prelude::*;
 
 use crate::gguf::MetadataValue;
@@ -132,20 +133,33 @@ impl Rope {
     }
 }
 
+/// Rounding applied to each weight of a matrix-vector product.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WeightRounding {
+    /// Each weight is used as stored, converted exactly to f32.
+    #[default]
+    Exact,
+    /// Each weight is rounded to f16, subnormal results flushed to zero, as
+    /// the device holds it ([`f16_round`]). The product of each row is then
+    /// accumulated in f64, so that the result differs from the device's only
+    /// by the device's f32 accumulation.
+    F16,
+}
+
 /// Weights of one transformer layer.
-struct Layer {
-    attention_norm: Vec<f32>,
-    query: Matrix,
-    key: Matrix,
-    value: Matrix,
-    query_bias: Option<Vec<f32>>,
-    key_bias: Option<Vec<f32>>,
-    value_bias: Option<Vec<f32>>,
-    attention_output: Matrix,
-    feed_forward_norm: Vec<f32>,
-    gate: Matrix,
-    up: Matrix,
-    down: Matrix,
+pub struct Layer {
+    pub attention_norm: Vec<f32>,
+    pub query: Matrix,
+    pub key: Matrix,
+    pub value: Matrix,
+    pub query_bias: Option<Vec<f32>>,
+    pub key_bias: Option<Vec<f32>>,
+    pub value_bias: Option<Vec<f32>>,
+    pub attention_output: Matrix,
+    pub feed_forward_norm: Vec<f32>,
+    pub gate: Matrix,
+    pub up: Matrix,
+    pub down: Matrix,
 }
 
 /// A model loaded for host evaluation.
@@ -163,6 +177,7 @@ pub struct ReferenceModel {
     kv_head_count: usize,
     key_length: usize,
     value_length: usize,
+    weight_rounding: WeightRounding,
 }
 
 impl ReferenceModel {
@@ -243,7 +258,7 @@ impl ReferenceModel {
             });
         }
 
-        let rope = Self::rope(&weights, &config, rope_style)?;
+        let rope = Self::derive_rope(&weights, &config, rope_style)?;
         Ok(Self {
             weights,
             config,
@@ -258,12 +273,26 @@ impl ReferenceModel {
             kv_head_count,
             key_length,
             value_length,
+            weight_rounding: WeightRounding::Exact,
         })
+    }
+
+    /// The model with the weights of every matrix-vector product rounded as
+    /// `rounding` specifies. The embedding lookup, biases and norm weights
+    /// are not affected.
+    pub fn with_weight_rounding(mut self, rounding: WeightRounding) -> Self {
+        self.weight_rounding = rounding;
+        self
+    }
+
+    /// Rounding applied to the weights of matrix-vector products.
+    pub fn weight_rounding(&self) -> WeightRounding {
+        self.weight_rounding
     }
 
     /// Derives the rotary position embedding from the metadata and the
     /// optional `rope_freqs.weight` tensor (frequency factors, Llama 3).
-    fn rope(
+    fn derive_rope(
         weights: &ModelWeights,
         config: &ModelConfig,
         style: RopeStyle,
@@ -335,21 +364,77 @@ impl ReferenceModel {
         self.output.output_length
     }
 
+    /// Weights of the transformer layers, in order.
+    pub fn layers(&self) -> &[Layer] {
+        &self.layers
+    }
+
+    /// Output projection: the token embedding when the embeddings are tied.
+    pub fn output(&self) -> &Matrix {
+        &self.output
+    }
+
+    /// Weight of the final RMS normalisation.
+    pub fn output_norm(&self) -> &[f32] {
+        &self.output_norm
+    }
+
+    /// Rotary position embedding.
+    pub fn rope(&self) -> &Rope {
+        &self.rope
+    }
+
+    /// Epsilon of every RMS normalisation.
+    pub fn rms_norm_epsilon(&self) -> f32 {
+        self.rms_norm_epsilon
+    }
+
+    /// Writes the f32 embedding of `token`, `embedding_length` elements, to
+    /// `output`.
+    pub fn embed(&self, token: u32, output: &mut [f32]) -> Result<(), ReferenceError> {
+        if token as usize >= self.embedding.output_length {
+            return Err(ReferenceError::TokenOutOfRange {
+                token,
+                vocabulary_size: self.embedding.output_length,
+            });
+        }
+        self.embedding
+            .dequantise_row(&self.weights, token as usize, output);
+        Ok(())
+    }
+
     /// Opens a session with a key/value cache of `capacity` positions.
     pub fn session(&self, capacity: usize) -> ReferenceSession<'_> {
         ReferenceSession::new(self, capacity)
     }
 
-    /// Computes `output = matrix * input`, rows in parallel.
+    /// Computes `output = matrix * input`, rows in parallel, with the weights
+    /// rounded as [`Self::weight_rounding`] specifies.
     fn multiply(&self, matrix: &Matrix, input: &[f32], output: &mut [f32]) {
         debug_assert_eq!(input.len(), matrix.input_length);
         debug_assert_eq!(output.len(), matrix.output_length);
+        let rounding = self.weight_rounding;
         output
             .par_chunks_mut(ROWS_PER_TASK)
             .enumerate()
             .for_each(|(chunk, values)| {
+                let mut row_weights = match rounding {
+                    WeightRounding::Exact => Vec::new(),
+                    WeightRounding::F16 => vec![0.0; matrix.input_length],
+                };
                 for (offset, value) in values.iter_mut().enumerate() {
-                    *value = matrix.dot_row(&self.weights, chunk * ROWS_PER_TASK + offset, input);
+                    let row = chunk * ROWS_PER_TASK + offset;
+                    *value = match rounding {
+                        WeightRounding::Exact => matrix.dot_row(&self.weights, row, input),
+                        WeightRounding::F16 => {
+                            matrix.dequantise_row(&self.weights, row, &mut row_weights);
+                            row_weights
+                                .iter()
+                                .zip(input)
+                                .map(|(&weight, &x)| f64::from(f16_round(weight)) * f64::from(x))
+                                .sum::<f64>() as f32
+                        }
+                    };
                 }
             });
     }
@@ -478,19 +563,11 @@ impl<'model> ReferenceSession<'model> {
 
     fn advance(&mut self, token: u32) -> Result<(), ReferenceError> {
         let model = self.model;
-        if token as usize >= model.embedding.output_length {
-            return Err(ReferenceError::TokenOutOfRange {
-                token,
-                vocabulary_size: model.embedding.output_length,
-            });
-        }
         if self.position >= self.capacity {
             return Err(ReferenceError::ContextFull(self.capacity));
         }
         let position = self.position;
-        model
-            .embedding
-            .dequantise_row(&model.weights, token as usize, &mut self.residual);
+        model.embed(token, &mut self.residual)?;
 
         for (layer_index, layer) in model.layers.iter().enumerate() {
             rms_norm(

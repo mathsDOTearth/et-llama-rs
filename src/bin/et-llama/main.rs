@@ -4,14 +4,17 @@
 //! et-llama info <model.gguf> [--context <tokens>] [--device <index>]
 //!                            [--metadata] [--tensors]
 //! et-llama tokenise <model.gguf> <text> [--no-special] [--parse-special]
-//! et-llama generate <model.gguf> --cpu [--prompt <text>] [--tokens <count>]
-//!                                      [--context <tokens>] [--parse-special]
-//!                                      [--show-tokens]
+//! et-llama generate <model.gguf> [--prompt <text>] [--tokens <count>]
+//!                                [--context <tokens>] [--parse-special]
+//!                                [--show-tokens]
+//!                                [--kernel <path>] [--device <index>]
+//!                                [--shires <count>] [--compare]
+//!                                [--cpu [--f16-weights]]
 //! ```
 //!
 //! `info` assesses a model against the device; `tokenise` prints the tokens
-//! of a text; `generate` continues a prompt by greedy decoding, at present on
-//! the host only.
+//! of a text; `generate` continues a prompt by greedy decoding, on the device
+//! or, with `--cpu`, on the host.
 
 mod generate;
 mod info;

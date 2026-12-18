@@ -25,6 +25,7 @@ path = "src/bin/et-llama/main.rs"
 exclude = ["et-llama-k-rs"]
 
 [dependencies]
+et-llm-rs = "0.3"
 et-rs = "0.7"
 fancy-regex = "0.21.0"
 memmap2 = "0.9.12"

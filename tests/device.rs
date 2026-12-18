@@ -1,0 +1,156 @@
+//! Tests of evaluation on the device against the host reference, with real
+//! model files and an ET-SoC-1.
+//!
+//! Each test reads its inputs from environment variables and passes without
+//! checking anything when a variable is unset:
+//!
+//! - `ET_LLAMA_QWEN2`: `qwen2.5-0.5b-instruct-q8_0.gguf`;
+//! - `ET_LLAMA_DECODE_KERNEL`: the `decode-rs` image of et-llm-k-rs, built
+//!   with `cargo build --release` in `et-llm-k-rs`;
+//! - `ET_LLAMA_DEVICE`: the device index (default 0).
+//!
+//! ```text
+//! ET_LLAMA_QWEN2=~/models/qwen2.5-0.5b-instruct-q8_0.gguf \
+//! ET_LLAMA_DECODE_KERNEL=../et-rs/et-llm-k-rs/target/riscv64imac-unknown-none-elf/release/decode-rs \
+//!     cargo test --release --test device -- --nocapture --test-threads 1
+//! ```
+
+use std::path::PathBuf;
+
+use et_llama::device::DeviceModel;
+use et_llama::reference::{ReferenceModel, WeightRounding, greedy};
+use et_llama::tokeniser::{TokenId, Tokeniser};
+use et_llama::weights::ModelWeights;
+use et_soc1::Device;
+
+/// Value of the environment variable `variable`, if set.
+fn variable(variable: &str) -> Option<PathBuf> {
+    match std::env::var_os(variable) {
+        Some(value) => Some(PathBuf::from(value)),
+        None => {
+            eprintln!("{variable} is not set; test skipped");
+            None
+        }
+    }
+}
+
+fn load_qwen2(path: &PathBuf, rounding: WeightRounding) -> (ReferenceModel, Tokeniser) {
+    let weights = ModelWeights::open(path).expect("model opens");
+    let tokeniser = Tokeniser::from_gguf(weights.gguf()).expect("tokeniser loads");
+    let model = ReferenceModel::load(weights)
+        .expect("model loads")
+        .with_weight_rounding(rounding);
+    (model, tokeniser)
+}
+
+/// The greedy continuation by the host reference with f16 weights is the
+/// continuation with exact weights.
+#[test]
+fn qwen2_reference_with_f16_weights_generates() {
+    let Some(path) = variable("ET_LLAMA_QWEN2") else {
+        return;
+    };
+    let (model, tokeniser) = load_qwen2(&path, WeightRounding::F16);
+    let prompt = tokeniser.encode("The capital of France is", true, false);
+    let mut session = model.session(prompt.len() + 8);
+    let (last, earlier) = prompt.split_last().unwrap();
+    for &token in earlier {
+        session.evaluate(token).unwrap();
+    }
+    let mut next = greedy(session.evaluate_with_logits(*last).unwrap());
+    let mut generated = Vec::new();
+    while generated.len() < 8 && !tokeniser.vocabulary().is_end_of_generation(next) {
+        generated.push(next);
+        next = greedy(session.evaluate_with_logits(next).unwrap());
+    }
+    let text = tokeniser.decode(&generated);
+    assert!(text.starts_with(" Paris."), "{text:?}");
+}
+
+/// The device and the f16-rounded host reference evaluate the same tokens;
+/// their logits must agree closely and their greedy choices must agree
+/// wherever the host's choice is not a near tie.
+#[test]
+fn qwen2_device_agrees_with_reference() {
+    let (Some(model_path), Some(kernel_path)) = (
+        variable("ET_LLAMA_QWEN2"),
+        variable("ET_LLAMA_DECODE_KERNEL"),
+    ) else {
+        return;
+    };
+    let device_index = std::env::var("ET_LLAMA_DEVICE").ok().map_or(0, |index| {
+        index.parse().expect("ET_LLAMA_DEVICE is an index")
+    });
+    let (model, tokeniser) = load_qwen2(&model_path, WeightRounding::F16);
+    let device = Device::open(device_index).expect("device opens");
+    let kernel = device
+        .load_kernel(&std::fs::read(&kernel_path).expect("kernel image reads"))
+        .expect("kernel loads");
+    let n_shires = device
+        .topology()
+        .expect("topology")
+        .shire_mask
+        .trailing_ones()
+        .min(63);
+
+    let generate_count = 24;
+    let prompt = tokeniser.encode("The capital of France is", true, false);
+    let capacity = prompt.len() + generate_count;
+    let mut on_device =
+        DeviceModel::upload(&model, &device, &kernel, n_shires, capacity).expect("upload");
+    let mut on_host = model.session(capacity);
+
+    // The device's choices drive the sequence.
+    let (last, earlier) = prompt.split_last().unwrap();
+    for &token in earlier {
+        on_device.evaluate(token).unwrap();
+        on_host.evaluate(token).unwrap();
+    }
+    let mut token = *last;
+    let mut generated: Vec<TokenId> = Vec::new();
+    let mut largest_difference = 0.0_f32;
+    for step in 0..generate_count {
+        let device_logits = on_device.evaluate_with_logits(token).unwrap().to_vec();
+        let host_logits = on_host.evaluate_with_logits(token).unwrap();
+        assert!(
+            device_logits.iter().all(|logit| logit.is_finite()),
+            "step {step}: the device produced a logit that is not finite"
+        );
+        let difference = device_logits
+            .iter()
+            .zip(host_logits)
+            .map(|(device, host)| (device - host).abs())
+            .fold(0.0, f32::max);
+        largest_difference = largest_difference.max(difference);
+        let device_choice = greedy(&device_logits);
+        let host_choice = greedy(host_logits);
+        if device_choice != host_choice {
+            let margin = host_logits[host_choice as usize] - host_logits[device_choice as usize];
+            assert!(
+                margin < 0.05,
+                "step {step}: device chose {device_choice}, host chose {host_choice} with a \
+                 margin of {margin}"
+            );
+            eprintln!(
+                "step {step}: near tie (margin {margin}): device {device_choice}, host {host_choice}"
+            );
+        }
+        generated.push(device_choice);
+        token = device_choice;
+    }
+    let text = tokeniser.decode(&generated);
+    eprintln!("device continuation: {text:?}");
+    eprintln!("largest logit difference: {largest_difference}");
+    let profile = on_device.profile();
+    eprintln!(
+        "device: {} launches, {} cycles over {} positions",
+        profile.launches(),
+        profile.cycles(),
+        on_device.position()
+    );
+    assert!(text.starts_with(" Paris."), "{text:?}");
+    assert!(
+        largest_difference < 0.25,
+        "largest logit difference {largest_difference}"
+    );
+}

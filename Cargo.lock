@@ -67,10 +67,21 @@ checksum = "bf9a966e6868dbdf4e916447fc600f868e0f973fbb305e78aaad595de4f0b532"
 name = "et-llama-rs"
 version = "0.1.0"
 dependencies = [
+ "et-llm-rs",
  "et-rs",
  "fancy-regex",
  "memmap2",
  "rayon",
+]
+
+[[package]]
+name = "et-llm-rs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "232b08ead1f2d6bab80e95631fc03aa2b1a795c2c2d3cd659a3dcc9f7df096e4"
+dependencies = [
+ "et-abi",
+ "et-rs",
 ]
 
 [[package]]

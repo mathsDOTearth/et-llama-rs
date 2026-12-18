@@ -6,7 +6,7 @@ model, hold a conversation from the command line, and serve an
 Ollama-compatible HTTP API.
 
 This document records the plan as of December 2026, after et-rs 0.7.0 and
-et-llm 0.2.0.
+et-llm 0.3.0.
 
 ## What bounds performance
 
@@ -110,18 +110,45 @@ time, token-for-token agreement with the host reference. The prompt is first
 processed one token at a time through the generation path, which needs no
 prefill kernels.
 
-New operators in et-llm:
+Operators, published in et-llm 0.3.0 (2026-12-18) as one kernel image,
+`decode-rs`, whose operator is selected by a code in its arguments:
 
-- [ ] f16 matrix-vector product, f32 accumulation, rows distributed over all
-      shires.
-- [ ] RMSNorm, RoPE, SwiGLU, residual addition.
-- [ ] Key/value-cache append, cache held in f16.
-- [ ] Decode attention: one query position against the cache, with
-      grouped-query attention. The query heads of a group (4 for Llama 3, 7
-      for Qwen2.5 0.5B) fit in the attention kernel's 16-row query block, so
-      each key/value block is loaded once per group. Long caches are split
-      over Minions and combined, reusing the publish/combine protocol of
-      et-llm 0.2.0.
+- [x] f16 matrix-vector product, f32 accumulation, rows distributed over all
+      shires in groups of 16; an optional addend gives the residual addition
+      and the attention biases without a separate operator.
+- [x] RMSNorm and SwiGLU.
+- [x] RoPE fused with the key/value-cache append (`ROPE_APPEND`): the query
+      is rotated in place, the key rotated into the cache and the value
+      copied. The cache is held in f32; an f16 cache is deferred until the
+      cache, rather than the weights, dominates the traffic.
+- [x] Decode attention: one query position against the cache, with
+      grouped-query attention, the query heads of a group sharing each
+      key/value block. Splitting a long cache over Minions (the
+      publish/combine protocol of et-llm 0.2.0) is deferred until long
+      contexts are measured.
+
+First measurements on aifoundry3 (32 shires, from the et-llm `decode`
+example): a 9728 x 896 product reads its weights at 50 GB/s, but the 896-row
+products of Qwen2.5 0.5B occupy only 56 of the 1024 Minions and reach about
+7 to 9 GB/s, and the minimum launch costs about 69 us. The estimate for
+Qwen2.5 0.5B is about 1.5 M cycles per layer, about 15 tokens/s, with launch
+overhead about a quarter of each layer.
+
+The model on the device (`et_llama::device`):
+
+- [x] Weights converted to f16 on the host and uploaded into one region,
+      evicted from the device caches once; Q, K and V rows concatenated into
+      one product, gate and up likewise; the cache and activations in f32.
+- [x] `et-llama generate` on the device, with a per-operator account of device
+      cycles; `--compare` evaluates the host reference in lock-step, its
+      weights rounded to f16 as on the device
+      (`WeightRounding::F16`), and reports the agreement of the logits.
+- [x] `tests/device.rs`: Qwen2.5 0.5B on the device against the host
+      reference.
+- [ ] Token-for-token agreement with the f16-rounded reference on
+      aifoundry3, and the measured generation rate.
+- [ ] Split-K matrix-vector products, so that products with fewer than
+      `16 x 1024` rows occupy every Minion.
 
 ### 3. Launch cost and fusion
 
@@ -129,8 +156,8 @@ New operators in et-llm:
       synchronous one; the 115 us figure includes a host round trip.
 - [ ] Fuse operators: RMSNorm into the following matrix-vector product, RoPE
       and the cache append into the QKV product, SwiGLU into the gate/up
-      product, the residual addition into the output and down products. This
-      leaves about 4 launches per layer.
+      product. The residual addition is already fused into the output and
+      down products (milestone 2). This leaves about 4 launches per layer.
 - [ ] If launches remain too costly, a persistent kernel: one launch per
       token (or per layer), its phases separated by a device-wide barrier.
       That barrier is an SDK addition (et-k-rs 0.8.0): a counter and epoch in
