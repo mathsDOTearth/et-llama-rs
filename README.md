@@ -17,8 +17,11 @@ The project builds on:
 
 ## Status
 
-Milestone 0: the `et-llama info` command reads a GGUF model and assesses it
-against the device. Inference is not yet implemented.
+Milestone 1: a host reference implementation. `et-llama info` assesses a
+GGUF model against the device; `et-llama tokenise` and `et-llama generate
+--cpu` run the tokeniser and an f32 forward pass on the host, for Llama- and
+Qwen2-architecture models stored as F32, F16, BF16 or Q8_0. Inference on the
+device begins with milestone 2.
 
 ## Building
 
@@ -63,6 +66,45 @@ Model
   32 layers, width 4096, feed-forward 14336
   32 query heads over 8 key/value heads (4 per group), head dimension 128
   context 131072, vocabulary 128256
+```
+
+## `et-llama generate`
+
+```text
+et-llama generate <model.gguf> --cpu [--prompt <text>] [--tokens <count>]
+                                     [--context <tokens>] [--parse-special]
+                                     [--show-tokens]
+```
+
+Continues the prompt by greedy decoding on the host, streaming the text to
+standard output and the timings to standard error. Generation stops at an
+end-of-generation token, after `--tokens` tokens (default 128), or when the
+context is full. `--parse-special` recognises control tokens in the prompt,
+so that a chat prompt can be written by hand:
+
+```bash
+et-llama generate qwen2.5-0.5b-instruct-q8_0.gguf --cpu --parse-special --prompt \
+  $'<|im_start|>user\nWrite a haiku about memory bandwidth.<|im_end|>\n<|im_start|>assistant\n'
+```
+
+## `et-llama tokenise`
+
+```text
+et-llama tokenise <model.gguf> <text> [--no-special] [--parse-special]
+```
+
+Prints each token of the text: its identifier and the text it stands for.
+
+## Tests
+
+`cargo test` runs the unit tests. The tests in `tests/models.rs` also check
+the tokeniser and forward pass against real models, when their paths are
+given:
+
+```bash
+ET_LLAMA_STORIES=~/models/stories260K.gguf \
+ET_LLAMA_QWEN2=~/models/qwen2.5-0.5b-instruct-q8_0.gguf \
+    cargo test --release --test models
 ```
 
 ## Licence

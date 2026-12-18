@@ -75,6 +75,9 @@ pub struct ModelConfig {
     pub vocabulary_size: Option<u64>,
     /// Base frequency of the rotary position embedding.
     pub rope_frequency_base: Option<f32>,
+    /// Number of leading dimensions of each head that the rotary position
+    /// embedding rotates; the whole head when absent.
+    pub rope_dimension_count: Option<u64>,
     /// Epsilon of the RMS normalisation.
     pub rms_norm_epsilon: Option<f32>,
 }
@@ -123,6 +126,7 @@ impl ModelConfig {
         Ok(Self {
             feed_forward_length: optional_integer("feed_forward_length"),
             rope_frequency_base: optional_float("rope.freq_base"),
+            rope_dimension_count: optional_integer("rope.dimension_count"),
             rms_norm_epsilon: optional_float("attention.layer_norm_rms_epsilon"),
             architecture,
             layer_count,

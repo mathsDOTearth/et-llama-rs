@@ -1,27 +1,20 @@
-//! `et-llama`: demonstration programme for et-llama-rs.
+//! `et-llama info`: model summary and assessment against the device.
 //!
-//! At present one command is provided:
-//!
-//! ```text
-//! et-llama info <model.gguf> [--context <tokens>] [--device <index>]
-//!                            [--metadata] [--tensors]
-//! ```
-//!
-//! It reads the header of a GGUF model, prints its hyperparameters and weight
-//! formats, and assesses the model against the device: whether the weights and
-//! key/value cache fit in device DRAM, and the bandwidth-bound ceiling on the
-//! generation rate. Without `--device` the nominal figures of the ET-SoC-1 PCIe
-//! card are used; with it, the figures are queried from the device.
+//! The header of a GGUF model is read; its hyperparameters and weight formats
+//! are printed, and the model is assessed against the device: whether the
+//! weights and key/value cache fit in device DRAM, and the bandwidth-bound
+//! ceiling on the generation rate. Without `--device` the nominal figures of
+//! the ET-SoC-1 PCIe card are used; with it, the figures are queried from the
+//! device.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::process::ExitCode;
 
 use et_llama::device_budget::DeviceBudget;
 use et_llama::gguf::{GgmlType, GgufFile};
 use et_llama::model::{KV_CACHE_ELEMENT_BYTES, ModelConfig, ModelFootprint, TARGET_ARCHITECTURES};
 
-const USAGE: &str = "\
+pub const USAGE: &str = "\
 usage: et-llama info <model.gguf> [options]
 
 Reads a GGUF model and assesses it against the ET-SoC-1.
@@ -36,7 +29,7 @@ options:
 /// Context length assessed by default, alongside the model's own.
 const DEFAULT_ASSESSED_CONTEXT: u64 = 4096;
 
-struct InfoOptions {
+pub struct InfoOptions {
     model_path: PathBuf,
     context_length: Option<u64>,
     device_index: Option<u32>,
@@ -44,13 +37,9 @@ struct InfoOptions {
     list_tensors: bool,
 }
 
-fn parse_arguments(arguments: &[String]) -> Result<InfoOptions, String> {
+/// Parses the arguments that follow the command name.
+pub fn parse_arguments(arguments: &[String]) -> Result<InfoOptions, String> {
     let mut remaining = arguments.iter();
-    match remaining.next().map(String::as_str) {
-        Some("info") => {}
-        Some(command) => return Err(format!("unknown command {command:?}")),
-        None => return Err("no command given".to_owned()),
-    }
     let mut model_path = None;
     let mut context_length = None;
     let mut device_index = None;
@@ -89,7 +78,7 @@ fn parse_arguments(arguments: &[String]) -> Result<InfoOptions, String> {
 }
 
 /// Formats a byte count in decimal units, matching the units of bandwidth.
-fn format_bytes(bytes: u64) -> String {
+pub fn format_bytes(bytes: u64) -> String {
     let bytes = bytes as f64;
     if bytes >= 1.0e9 {
         format!("{:.2} GB", bytes / 1.0e9)
@@ -102,7 +91,7 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn run(options: &InfoOptions) -> Result<(), String> {
+pub fn run(options: &InfoOptions) -> Result<(), String> {
     let file = GgufFile::open(&options.model_path)
         .map_err(|error| format!("{}: {error}", options.model_path.display()))?;
 
@@ -264,29 +253,4 @@ fn run(options: &InfoOptions) -> Result<(), String> {
         );
     }
     Ok(())
-}
-
-fn main() -> ExitCode {
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
-    if arguments
-        .iter()
-        .any(|argument| argument == "--help" || argument == "-h")
-    {
-        println!("{USAGE}");
-        return ExitCode::SUCCESS;
-    }
-    let options = match parse_arguments(&arguments) {
-        Ok(options) => options,
-        Err(message) => {
-            eprintln!("et-llama: {message}\n\n{USAGE}");
-            return ExitCode::from(2);
-        }
-    };
-    match run(&options) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(message) => {
-            eprintln!("et-llama: {message}");
-            ExitCode::FAILURE
-        }
-    }
 }

@@ -74,15 +74,26 @@ needed for the data types.
 A forward pass on the CPU in f32 is the test oracle for everything that
 follows, and completes the host side before any device work.
 
-- [ ] Memory-mapped tensor access and dequantisation of F16, BF16, Q8_0,
-      Q4_K and Q6_K to f32.
-- [ ] Tokeniser from GGUF metadata: SentencePiece-style (`tokenizer.ggml.model
-      = llama`) and byte-level BPE (`gpt2`, used by Llama 3 and Qwen2).
-- [ ] Llama-family forward pass: embedding, RMSNorm, RoPE, grouped-query
-      attention, SwiGLU, output projection.
-- [ ] Greedy decoding; `et-llama generate --cpu`.
-- [ ] Agreement with llama.cpp's greedy output on the TinyStories test models
-      and on Qwen2.5 0.5B.
+- [x] Memory-mapped tensor access (`et_llama::weights`) and conversion of
+      F32, F16, BF16 and Q8_0 to f32 (`et_llama::quantisation`). Q4_K and
+      Q6_K follow with the first Q4_K_M model (milestone 4, or milestone 2 if
+      Llama 3.2 1B is chosen there).
+- [x] Tokeniser from GGUF metadata (`et_llama::tokeniser`): SentencePiece-style
+      (`tokenizer.ggml.model = llama`) and byte-level BPE (`gpt2`, with the
+      `qwen2`, `llama-bpe` and `gpt2` pre-tokenisers), special tokens split
+      out of the text, end-of-generation tokens.
+- [x] Llama-family forward pass (`et_llama::reference`): embedding, RMSNorm,
+      RoPE (interleaved for `llama`, halves for `qwen2`; `rope_freqs` factors
+      and linear scaling), grouped-query attention, Qwen2 attention biases,
+      SwiGLU, tied or separate output projection.
+- [x] Greedy decoding; `et-llama generate --cpu` and `et-llama tokenise`.
+- [x] Checks against the real models (`tests/models.rs`): known token
+      identifiers, exact round trips through byte-level BPE, and coherent
+      greedy continuations of TinyStories 260K and Qwen2.5 0.5B. On a 32-core
+      host Qwen2.5 0.5B generates about 50 tokens/s.
+- [ ] Agreement with llama.cpp's greedy output and token sequences on the
+      TinyStories model and on Qwen2.5 0.5B, by direct comparison with
+      `llama-tokenize` and `llama-simple`.
 
 ### 2. First device inference: small model, f16, greedy
 

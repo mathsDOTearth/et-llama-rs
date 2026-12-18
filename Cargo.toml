@@ -16,7 +16,7 @@ path = "src/lib.rs"
 
 [[bin]]
 name = "et-llama"
-path = "src/main.rs"
+path = "src/bin/et-llama/main.rs"
 
 # Model-specific device kernels, when introduced, cross-compile to riscv64imac
 # (+f) with their own target configuration, so they are excluded from this host
@@ -26,6 +26,9 @@ exclude = ["et-llama-k-rs"]
 
 [dependencies]
 et-rs = "0.7"
+fancy-regex = "0.21.0"
+memmap2 = "0.9.12"
+rayon = "1.12.0"
 
 # Development against unpublished SDK or et-llm changes: clone et-rs beside this
 # project (as ../et-rs) and uncomment the entries required.
