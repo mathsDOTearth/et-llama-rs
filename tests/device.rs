@@ -150,7 +150,7 @@ fn qwen2_device_agrees_with_reference() {
     );
     assert!(text.starts_with(" Paris."), "{text:?}");
     assert!(
-        largest_difference < 0.25,
+        largest_difference < 0.01,
         "largest logit difference {largest_difference}"
     );
 }

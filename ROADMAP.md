@@ -145,10 +145,36 @@ The model on the device (`et_llama::device`):
       (`WeightRounding::F16`), and reports the agreement of the logits.
 - [x] `tests/device.rs`: Qwen2.5 0.5B on the device against the host
       reference.
-- [ ] Token-for-token agreement with the f16-rounded reference on
-      aifoundry3, and the measured generation rate.
+- [x] Token-for-token agreement with the f16-rounded reference on
+      aifoundry3 (2026-12-18): 48 of 48 greedy choices agree, largest logit
+      difference 1e-4 against logits of magnitude up to 25.6. The host
+      reference with f16-rounded weights produces the same 48 tokens as with
+      exact Q8_0 weights.
 - [ ] Split-K matrix-vector products, so that products with fewer than
-      `16 x 1024` rows occupy every Minion.
+      `16 x 1024` rows occupy every Minion (et-llm 0.4.0).
+
+Measured on aifoundry3 (Qwen2.5 0.5B Q8_0 as f16, 32 shires, short
+context): 13.8 tokens/s, 217 launches and 39.1 M device cycles (65 ms) per
+token. The device executes operators for 93% of the wall-clock time; the
+host round trip between launches is therefore minor, but each launch's
+execution includes a fixed cost of roughly 40 k cycles (SWIGLU, the lightest
+operator, takes 38 k per launch), about 8 to 9 M cycles (21 to 23%) per
+token in all.
+
+| Operator    | Launches per token | Cycles per token | Share | Cycles per launch |
+|-------------|--------------------|------------------|-------|-------------------|
+| MATVEC_F16  | 96                 | 28.8 M           | 73.9% | 300 k             |
+| RMS_NORM    | 48                 | 4.43 M           | 11.3% | 92 k              |
+| ROPE_APPEND | 24                 | 2.96 M           | 7.6%  | 123 k             |
+| ATTENTION   | 24                 | 1.90 M           | 4.9%  | 79 k              |
+| SWIGLU      | 24                 | 0.92 M           | 2.4%  | 38 k              |
+
+The matrix-vector products read 988 MB per token at an average of 20.6 GB/s,
+16% of the DDR bandwidth. The down projection (896 x 4864, about 565 k
+cycles) alone takes about 35% of the token, and the three products with
+896 or 1152 rows together about 52%; split-K is the largest single gain. At
+50 GB/s throughout the products would take about 12 M cycles, giving about
+22 M cycles (27 tokens/s) per token before any fusion.
 
 ### 3. Launch cost and fusion
 
