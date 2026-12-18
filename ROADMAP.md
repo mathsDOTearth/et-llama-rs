@@ -91,9 +91,17 @@ follows, and completes the host side before any device work.
       identifiers, exact round trips through byte-level BPE, and coherent
       greedy continuations of TinyStories 260K and Qwen2.5 0.5B. On a 32-core
       host Qwen2.5 0.5B generates about 50 tokens/s.
-- [ ] Agreement with llama.cpp's greedy output and token sequences on the
+- [x] Agreement with llama.cpp's greedy output and token sequences on the
       TinyStories model and on Qwen2.5 0.5B, by direct comparison with
-      `llama-tokenize` and `llama-simple`.
+      `llama-tokenize` and `llama-simple` (2026-12-18). Token identifiers
+      agree on 14 texts (whitespace, digits, contractions, accented and CJK
+      text, emoji, special tokens, the empty string) for TinyStories,
+      Qwen2.5 0.5B, Llama 3.2 1B and Llama 3.1 8B. Greedy output for
+      TinyStories (F32) is identical over 250 tokens. For Qwen2.5 0.5B the
+      first 13 tokens agree and the outputs then part at a near tie (logit
+      margin 0.05), since llama.cpp's CPU path quantises activations to
+      Q8_0; from a shared prefix the next 40 tokens agree again, including
+      steps with margins below 0.07.
 
 ### 2. First device inference: small model, f16, greedy
 
