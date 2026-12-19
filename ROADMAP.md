@@ -206,6 +206,11 @@ Milestone 3 is therefore the next gain.
 - [x] Measure the cost of a queued `launch_async` launch as opposed to a
       synchronous one (et-rs `launch_cost` example, aifoundry3, 2026-12-19;
       see below).
+- [x] Move the decoding step (the per-layer launch sequence) and the launch
+      profile to et-llm-rs, as `et_llm::decoder` and
+      `et_llm::decode::LaunchProfile` (et-llm 0.5.0, unreleased; et-llama
+      patched to the local et-llm meanwhile), so that separate launches and a
+      persistent kernel share one definition of the sequence.
 - [ ] Fuse operators: RMSNorm into the following matrix-vector product, RoPE
       and the cache append into the QKV product, SwiGLU into the gate/up
       product. The residual addition is already fused into the output and

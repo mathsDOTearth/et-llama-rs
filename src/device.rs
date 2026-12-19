@@ -3,24 +3,15 @@
 //!
 //! [`DeviceModel::upload`] converts the weights of a [`ReferenceModel`] to f16
 //! and places them in device DRAM, then evaluates one sequence a token at a
-//! time, with its key/value cache held on the device. Each layer is the launch
-//! sequence of [`et_llm::decode`]:
-//!
-//! ```text
-//! RMS_NORM     x -> h               attention norm
-//! MATVEC_F16   h -> qkv  (+ bias)   concatenated Q, K, V rows
-//! ROPE_APPEND  qkv -> caches        rotates q in place, appends k and v
-//! ATTENTION    q, caches -> a       grouped-query, positions 0 ..= t
-//! MATVEC_F16   a -> x    (+ x)      output projection and residual
-//! RMS_NORM     x -> h               feed-forward norm
-//! MATVEC_F16   h -> gate_up         concatenated gate and up rows
-//! SWIGLU       gate_up -> g
-//! MATVEC_F16   g -> x    (+ x)      down projection and residual
-//! ```
-//!
-//! after which the final normalisation and the output projection give the
-//! logits, which are read back to the host. The embedding of each token is
-//! converted on the host and written to `x`.
+//! time, with its key/value cache held on the device. The launches of each
+//! token are those of an [`et_llm::decoder::Decoder`]: in every layer, RMS
+//! normalisation, the QKV product, the rotary embedding with the cache
+//! append, attention, the output projection with the residual, the
+//! feed-forward normalisation, the gate/up product, SwiGLU and the down
+//! projection with the residual; then, when logits are required, the final
+//! normalisation and the output projection. The embedding of each token is
+//! converted on the host and written to the residual stream, and the logits
+//! are read back to the host.
 //!
 //! # Precision
 //!
@@ -43,11 +34,11 @@ use std::fmt;
 
 use et_llm::abi::{DECODE_BLOCK, f16_matrix_bytes};
 use et_llm::decode::{
-    DecodeAttentionBuffers, DecodeLauncher, HeadShape, RopeAppendBuffers, RopeStyle,
-    pack_f16_matrix, rope_table,
+    DecodeLauncher, HeadShape, LaunchProfile, RopeStyle, pack_f16_matrix, rope_table,
 };
+use et_llm::decoder::{Decoder, DecoderLayer, DecoderShape, DecoderWeights};
 use et_soc1::transport::Transport;
-use et_soc1::{Device, DeviceBuffer, DeviceRegion, LaunchResult, LoadedKernel};
+use et_soc1::{Device, DeviceRegion, LoadedKernel};
 use rayon::prelude::*;
 
 use crate::reference::{self, ReferenceError, ReferenceModel};
@@ -102,110 +93,18 @@ impl From<ReferenceError> for DeviceError {
     }
 }
 
-/// The operators of a decoding step, for the accounting of device cycles.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Operator {
-    RmsNorm,
-    MatvecF16,
-    RopeAppend,
-    Attention,
-    Swiglu,
-}
-
-impl Operator {
-    /// Every operator, in the order of [`LaunchProfile::totals`].
-    pub const ALL: [Operator; 5] = [
-        Operator::RmsNorm,
-        Operator::MatvecF16,
-        Operator::RopeAppend,
-        Operator::Attention,
-        Operator::Swiglu,
-    ];
-
-    /// Name of the operator as the kernel image documents it.
-    pub fn name(self) -> &'static str {
-        match self {
-            Operator::RmsNorm => "RMS_NORM",
-            Operator::MatvecF16 => "MATVEC_F16",
-            Operator::RopeAppend => "ROPE_APPEND",
-            Operator::Attention => "ATTENTION",
-            Operator::Swiglu => "SWIGLU",
-        }
-    }
-
-    fn index(self) -> usize {
-        self as usize
-    }
-}
-
-/// Launches and device execution cycles of one operator.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct OperatorTotal {
-    pub launches: u64,
-    /// Sum of the execution cycles reported by the device for each launch.
-    pub cycles: u64,
-}
-
-/// Device cycles spent in each operator since the profile was last cleared.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LaunchProfile {
-    /// Totals indexed as [`Operator::ALL`].
-    pub totals: [OperatorTotal; 5],
-}
-
-impl LaunchProfile {
-    /// Totals of `operator`.
-    pub fn total(&self, operator: Operator) -> OperatorTotal {
-        self.totals[operator.index()]
-    }
-
-    /// Launches of every operator.
-    pub fn launches(&self) -> u64 {
-        self.totals.iter().map(|total| total.launches).sum()
-    }
-
-    /// Execution cycles of every operator.
-    pub fn cycles(&self) -> u64 {
-        self.totals.iter().map(|total| total.cycles).sum()
-    }
-
-    fn record(&mut self, operator: Operator, result: LaunchResult) {
-        let total = &mut self.totals[operator.index()];
-        total.launches += 1;
-        total.cycles += result.timing.execute_dur;
-    }
-}
-
-/// Device addresses of the weights and the cache of one layer.
-#[derive(Clone, Copy, Debug)]
-struct DeviceLayer {
-    attention_norm: u64,
-    /// Packed f16 rows of Q, K and V, in that order.
-    qkv: u64,
-    /// Concatenated Q, K and V biases, zero where a bias is absent.
-    qkv_bias: Option<u64>,
-    attention_output: u64,
-    feed_forward_norm: u64,
-    /// Packed f16 rows of the gate and then the up projection.
-    gate_up: u64,
-    down: u64,
-    key_cache: u64,
-    value_cache: u64,
-}
-
-impl DeviceLayer {
-    /// The layer with every weight offset increased by `base`.
-    fn rebased(self, base: u64) -> Self {
-        Self {
-            attention_norm: base + self.attention_norm,
-            qkv: base + self.qkv,
-            qkv_bias: self.qkv_bias.map(|offset| base + offset),
-            attention_output: base + self.attention_output,
-            feed_forward_norm: base + self.feed_forward_norm,
-            gate_up: base + self.gate_up,
-            down: base + self.down,
-            ..self
-        }
+/// `layer` with every weight offset increased by `base`; the cache
+/// addresses are unchanged.
+fn rebased(layer: DecoderLayer, base: u64) -> DecoderLayer {
+    DecoderLayer {
+        attention_norm: base + layer.attention_norm,
+        qkv: base + layer.qkv,
+        qkv_bias: layer.qkv_bias.map(|offset| base + offset),
+        attention_output: base + layer.attention_output,
+        feed_forward_norm: base + layer.feed_forward_norm,
+        gate_up: base + layer.gate_up,
+        down: base + layer.down,
+        ..layer
     }
 }
 
@@ -232,49 +131,17 @@ impl WeightLayout {
     }
 }
 
-/// Activation buffers shared by every layer.
-struct Activations {
-    /// The residual stream `x`.
-    residual: DeviceBuffer<f32>,
-    /// The normalised residual `h`.
-    normalised: DeviceBuffer<f32>,
-    qkv: DeviceBuffer<f32>,
-    /// Attention output `a`, one row of `head_dim` per query head.
-    attention: DeviceBuffer<f32>,
-    gate_up: DeviceBuffer<f32>,
-    /// SwiGLU output `g`.
-    gated: DeviceBuffer<f32>,
-    logits: DeviceBuffer<f32>,
-    workspace: DeviceRegion,
-}
-
 /// A model placed on the device, together with the key/value cache of one
 /// sequence.
 pub struct DeviceModel<'a, Tr: Transport> {
     reference: &'a ReferenceModel,
     device: &'a Device<Tr>,
-    launcher: DecodeLauncher<'a, Tr>,
-    shape: HeadShape,
-    rope_style: RopeStyle,
-    rotated_dimensions: u32,
-    rope_table: DeviceRegion,
-    layers: Vec<DeviceLayer>,
-    output_norm: u64,
-    output: u64,
-    activations: Activations,
-    embedding_length: u32,
-    qkv_length: u32,
-    attention_length: u32,
-    feed_forward_length: u32,
-    vocabulary_size: u32,
-    epsilon: f32,
-    scale: f32,
+    decoder: Decoder<'a, Tr>,
     weight_bytes: u64,
     capacity: usize,
     position: usize,
     embedding: Vec<f32>,
     logits: Vec<f32>,
-    profile: LaunchProfile,
 }
 
 /// Returns `value` as a u32 if it is a nonzero multiple of [`DECODE_BLOCK`].
@@ -397,7 +264,17 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             reference::RopeStyle::Interleaved => RopeStyle::Interleaved,
             reference::RopeStyle::Halves => RopeStyle::Halves,
         };
-        let rotated_dimensions = rope.rotated_dimensions as u32;
+        let decoder_shape = DecoderShape {
+            heads: shape,
+            embedding_length,
+            feed_forward_length,
+            vocabulary_size,
+            rope_style,
+            rotated_dimensions: rope.rotated_dimensions as u32,
+            rms_norm_epsilon: reference.rms_norm_epsilon(),
+            attention_scale: 1.0 / (head_dim as f32).sqrt(),
+        };
+        decoder_shape.validate()?;
 
         // Lay out every weight in one region.
         let e = embedding_length as usize;
@@ -410,9 +287,9 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         let has_bias = |layer: &reference::Layer| {
             layer.query_bias.is_some() || layer.key_bias.is_some() || layer.value_bias.is_some()
         };
-        let layer_offsets: Vec<DeviceLayer> = layers
+        let layer_offsets: Vec<DecoderLayer> = layers
             .iter()
-            .map(|layer| DeviceLayer {
+            .map(|layer| DecoderLayer {
                 attention_norm: layout.reserve_vector(e),
                 qkv: layout.reserve_matrix(qkv_length as usize, e),
                 qkv_bias: has_bias(layer).then(|| layout.reserve_vector(qkv_length as usize)),
@@ -434,7 +311,7 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         upload_f16_rows(device, weights, &[reference.output()], base + output_offset)?;
         let mut device_layers = Vec::with_capacity(layers.len());
         for (layer, offsets) in layers.iter().zip(&layer_offsets) {
-            let mut placed = offsets.rebased(base);
+            let mut placed = rebased(*offsets, base);
             device.upload_slice(&layer.attention_norm, placed.attention_norm)?;
             upload_f16_rows(
                 device,
@@ -470,25 +347,9 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             device_layers.push(placed);
         }
         launcher.evict(weight_region.addr, layout.bytes)?;
+        launcher.clear_profile();
 
-        let activations = Activations {
-            residual: device.alloc_array(e)?,
-            normalised: device.alloc_array(e)?,
-            qkv: device.alloc_array(qkv_length as usize)?,
-            attention: device.alloc_array(attention_length as usize)?,
-            gate_up: device.alloc_array(2 * f)?,
-            gated: device.alloc_array(f)?,
-            logits: device.alloc_array(vocabulary_size as usize)?,
-            workspace: device.alloc(shape.attention_workspace_bytes())?,
-        };
-
-        Ok(Self {
-            reference,
-            device,
-            launcher,
-            shape,
-            rope_style,
-            rotated_dimensions,
+        let weights = DecoderWeights {
             rope_table: DeviceRegion {
                 addr: base + rope_offset,
                 size: rope_values.len() as u64 * 4,
@@ -496,20 +357,17 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             layers: device_layers,
             output_norm: base + output_norm_offset,
             output: base + output_offset,
-            activations,
-            embedding_length,
-            qkv_length,
-            attention_length,
-            feed_forward_length,
-            vocabulary_size,
-            epsilon: reference.rms_norm_epsilon(),
-            scale: 1.0 / (head_dim as f32).sqrt(),
+        };
+        let decoder = Decoder::new(launcher, decoder_shape, weights)?;
+        Ok(Self {
+            reference,
+            device,
+            decoder,
             weight_bytes: layout.bytes,
             capacity,
             position: 0,
             embedding: vec![0.0; e],
             logits: Vec::new(),
-            profile: LaunchProfile::default(),
         })
     }
 
@@ -520,12 +378,12 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
 
     /// Bytes of device DRAM holding the key/value cache of every layer.
     pub fn cache_bytes(&self) -> u64 {
-        2 * self.shape.cache_bytes() * self.layers.len() as u64
+        2 * self.decoder.shape().heads.cache_bytes() * self.decoder.weights().layers.len() as u64
     }
 
     /// Number of shires on which each operator runs.
     pub fn n_shires(&self) -> u32 {
-        self.launcher.n_shires()
+        self.decoder.launcher().n_shires()
     }
 
     /// Number of positions evaluated so far.
@@ -544,15 +402,15 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         self.position = 0;
     }
 
-    /// Device cycles per operator since the model was uploaded or the profile
-    /// was last cleared.
-    pub fn profile(&self) -> &LaunchProfile {
-        &self.profile
+    /// Launches and device cycles per operator since the model was uploaded
+    /// or the profile was last cleared.
+    pub fn profile(&self) -> LaunchProfile {
+        self.decoder.profile()
     }
 
     /// Clears the cycle totals.
     pub fn clear_profile(&mut self) {
-        self.profile = LaunchProfile::default();
+        self.decoder.clear_profile();
     }
 
     /// Evaluates `token` at the next position, extending the cache, without
@@ -565,31 +423,8 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
     /// predict the following token.
     pub fn evaluate_with_logits(&mut self, token: u32) -> Result<&[f32], DeviceError> {
         self.advance(token)?;
-        let activations = &self.activations;
-        let launcher = &self.launcher;
-        let profile = &mut self.profile;
-        profile.record(
-            Operator::RmsNorm,
-            launcher.rms_norm(
-                activations.residual.addr(),
-                self.output_norm,
-                activations.normalised.addr(),
-                self.embedding_length,
-                self.epsilon,
-            )?,
-        );
-        profile.record(
-            Operator::MatvecF16,
-            launcher.matvec_f16(
-                self.output,
-                activations.normalised.addr(),
-                None,
-                activations.logits.addr(),
-                self.vocabulary_size,
-                self.embedding_length,
-            )?,
-        );
-        self.logits = self.device.download(&activations.logits)?;
+        self.decoder.logits()?;
+        self.logits = self.device.download(&self.decoder.activations().logits)?;
         Ok(&self.logits)
     }
 
@@ -598,120 +433,9 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             return Err(DeviceError::ContextFull(self.capacity));
         }
         self.reference.embed(token, &mut self.embedding)?;
-        let activations = &self.activations;
         self.device
-            .write_buffer(&activations.residual, &self.embedding)?;
-        let position = self.position as u32;
-        let launcher = &self.launcher;
-        let profile = &mut self.profile;
-        let residual = activations.residual.addr();
-        let normalised = activations.normalised.addr();
-        let qkv = activations.qkv.addr();
-        let attention = activations.attention.addr();
-        for layer in &self.layers {
-            profile.record(
-                Operator::RmsNorm,
-                launcher.rms_norm(
-                    residual,
-                    layer.attention_norm,
-                    normalised,
-                    self.embedding_length,
-                    self.epsilon,
-                )?,
-            );
-            profile.record(
-                Operator::MatvecF16,
-                launcher.matvec_f16(
-                    layer.qkv,
-                    normalised,
-                    layer.qkv_bias,
-                    qkv,
-                    self.qkv_length,
-                    self.embedding_length,
-                )?,
-            );
-            profile.record(
-                Operator::RopeAppend,
-                launcher.rope_append(
-                    &self.shape,
-                    self.rope_style,
-                    self.rotated_dimensions,
-                    &RopeAppendBuffers {
-                        qkv,
-                        rope_table: self.rope_table,
-                        key_cache: layer.key_cache,
-                        value_cache: layer.value_cache,
-                    },
-                    position,
-                )?,
-            );
-            profile.record(
-                Operator::Attention,
-                launcher.attention(
-                    &self.shape,
-                    position + 1,
-                    self.scale,
-                    &DecodeAttentionBuffers {
-                        query: qkv,
-                        key_cache: layer.key_cache,
-                        value_cache: layer.value_cache,
-                        output: attention,
-                        workspace: activations.workspace,
-                    },
-                )?,
-            );
-            profile.record(
-                Operator::MatvecF16,
-                launcher.matvec_f16(
-                    layer.attention_output,
-                    attention,
-                    Some(residual),
-                    residual,
-                    self.embedding_length,
-                    self.attention_length,
-                )?,
-            );
-            profile.record(
-                Operator::RmsNorm,
-                launcher.rms_norm(
-                    residual,
-                    layer.feed_forward_norm,
-                    normalised,
-                    self.embedding_length,
-                    self.epsilon,
-                )?,
-            );
-            profile.record(
-                Operator::MatvecF16,
-                launcher.matvec_f16(
-                    layer.gate_up,
-                    normalised,
-                    None,
-                    activations.gate_up.addr(),
-                    2 * self.feed_forward_length,
-                    self.embedding_length,
-                )?,
-            );
-            profile.record(
-                Operator::Swiglu,
-                launcher.swiglu(
-                    activations.gate_up.addr(),
-                    activations.gated.addr(),
-                    self.feed_forward_length,
-                )?,
-            );
-            profile.record(
-                Operator::MatvecF16,
-                launcher.matvec_f16(
-                    layer.down,
-                    activations.gated.addr(),
-                    Some(residual),
-                    residual,
-                    self.embedding_length,
-                    self.feed_forward_length,
-                )?,
-            );
-        }
+            .write_buffer(&self.decoder.activations().residual, &self.embedding)?;
+        self.decoder.layers(self.position as u32)?;
         self.position += 1;
         Ok(())
     }
@@ -742,7 +466,7 @@ mod tests {
 
     #[test]
     fn rebasing_moves_weights_only() {
-        let layer = DeviceLayer {
+        let layer = DecoderLayer {
             attention_norm: 0,
             qkv: 64,
             qkv_bias: Some(128),
@@ -753,7 +477,7 @@ mod tests {
             key_cache: 7,
             value_cache: 9,
         };
-        let placed = layer.rebased(0x1000);
+        let placed = rebased(layer, 0x1000);
         assert_eq!(placed.qkv_bias, Some(0x1080));
         assert_eq!(placed.down, 0x1000 + 384);
         assert_eq!((placed.key_cache, placed.value_cache), (7, 9));

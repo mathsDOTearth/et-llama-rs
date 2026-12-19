@@ -12,10 +12,11 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use et_llama::device::{DeviceModel, LaunchProfile, Operator};
+use et_llama::device::DeviceModel;
 use et_llama::reference::{ReferenceModel, ReferenceSession, WeightRounding, greedy};
 use et_llama::tokeniser::{Tokeniser, Utf8Stream};
 use et_llama::weights::ModelWeights;
+use et_llm::decode::{DecodeOperator, LaunchProfile};
 use et_soc1::Device;
 use et_soc1::transport::Transport;
 
@@ -426,8 +427,11 @@ fn report_profile(
         per_token(profile.launches()),
         per_token(profile.cycles())
     );
-    for operator in Operator::ALL {
+    for operator in DecodeOperator::ALL {
         let total = profile.total(operator);
+        if total.launches == 0 {
+            continue;
+        }
         eprintln!(
             "  {:<12} {:>5.0} launches {:>11.0} cycles per token ({:>4.1}%)",
             operator.name(),
@@ -547,7 +551,7 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         let timings = generate(&mut device_model, &tokeniser, options, &prompt_tokens)?;
         report_timings(&timings);
         report_profile(
-            device_model.profile(),
+            &device_model.profile(),
             device_model.position(),
             timings.prompt_seconds + timings.generation_seconds,
             frequency_mhz,
