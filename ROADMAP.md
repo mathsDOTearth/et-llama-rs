@@ -6,7 +6,7 @@ model, hold a conversation from the command line, and serve an
 Ollama-compatible HTTP API.
 
 This document records the plan as of December 2026, after et-rs 0.7.0 and
-et-llm 0.3.0.
+et-llm 0.4.0.
 
 ## What bounds performance
 
