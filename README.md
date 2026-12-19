@@ -78,6 +78,7 @@ et-llama generate <model.gguf> [--prompt <text>] [--tokens <count>]
                                [--show-tokens]
                                [--kernel <path>] [--device <index>]
                                [--shires <count>] [--compare]
+                               [--launches]
                                [--cpu [--f16-weights]]
 ```
 
@@ -102,7 +103,10 @@ The weights are converted to f16 on the host and uploaded once; the device
 time of each operator per token is reported at the end. `--compare` evaluates
 the host reference in lock-step, its weights rounded to f16 as the device
 rounds them, and reports how many greedy choices agree and the largest
-difference between the logits. `--cpu` runs the host reference alone, in f32
+difference between the logits. Each token is decoded by one launch of the
+`PROGRAM` operator, which runs every operator of the step with a device-wide
+barrier between them; `--launches` launches each operator separately
+instead, for comparison. `--cpu` runs the host reference alone, in f32
 or, with `--f16-weights`, with f16-rounded weights.
 
 ## `et-llama tokenise`
