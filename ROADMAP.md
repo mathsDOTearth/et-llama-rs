@@ -150,8 +150,11 @@ The model on the device (`et_llama::device`):
       difference 1e-4 against logits of magnitude up to 25.6. The host
       reference with f16-rounded weights produces the same 48 tokens as with
       exact Q8_0 weights.
-- [ ] Split-K matrix-vector products, so that products with fewer than
-      `16 x 1024` rows occupy every Minion (et-llm 0.4.0).
+- [x] Split-K matrix-vector products (et-llm 0.4.0), so that products with
+      too few row groups to occupy the Minions or saturate the DRAM
+      bandwidth divide their columns: on aifoundry3 (2026-12-19) 20.3
+      tokens/s against 13.8, with 15 of 15 greedy choices in agreement and
+      a largest logit difference of 1e-4 (3.3e-5 in `tests/device.rs`).
 
 Measured on aifoundry3 (Qwen2.5 0.5B Q8_0 as f16, 32 shires, short
 context): 13.8 tokens/s, 217 launches and 39.1 M device cycles (65 ms) per
@@ -175,6 +178,28 @@ cycles) alone takes about 35% of the token, and the three products with
 896 or 1152 rows together about 52%; split-K is the largest single gain. At
 50 GB/s throughout the products would take about 12 M cycles, giving about
 22 M cycles (27 tokens/s) per token before any fusion.
+
+With split-K (et-llm 0.4.0, aifoundry3, 2026-12-19): 20.3 tokens/s in
+generation and 21.6 in the prompt, 217 launches and 22.5 M device cycles
+(37.5 ms) per token. The down projection runs in 16 splits of 304 columns,
+the output and QKV projections in 7 splits of 128, and the gate and up
+product, which already draws close to the bandwidth, unsplit.
+
+| Operator    | Launches per token | Cycles per token | Share | Cycles per launch |
+|-------------|--------------------|------------------|-------|-------------------|
+| MATVEC_F16  | 96                 | 12.6 M           | 56.1% | 131 k             |
+| RMS_NORM    | 48                 | 4.26 M           | 18.9% | 89 k              |
+| ROPE_APPEND | 24                 | 2.84 M           | 12.6% | 118 k             |
+| ATTENTION   | 24                 | 1.89 M           | 8.4%  | 79 k              |
+| SWIGLU      | 24                 | 0.90 M           | 4.0%  | 38 k              |
+
+The products now average 47 GB/s, close to the 50 GB/s estimate. Launch
+cost is the largest remaining loss: the fixed cost of about 40 k cycles per
+launch is about 8.7 M cycles (39%) of the device time, and the operators
+execute for only 79% of the wall-clock time, leaving about 10 ms per token
+of host work and launch round trips (about 7.5 ms before split-K). The
+normalisation alone, 896 elements per launch, costs 89 k cycles per launch.
+Milestone 3 is therefore the next gain.
 
 ### 3. Launch cost and fusion
 
