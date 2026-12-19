@@ -13,6 +13,11 @@
 //! converted on the host and written to the residual stream, and the logits
 //! are read back to the host.
 //!
+//! By default the operators of a token run as the phases of one program
+//! ([`DecodeSchedule::Program`]), separated by device-wide barriers, rather
+//! than as one launch each ([`DecodeSchedule::Launches`]); see
+//! [`DeviceModel::set_schedule`].
+//!
 //! # Precision
 //!
 //! The weights of the matrix-vector products are rounded to f16, subnormal
@@ -36,7 +41,7 @@ use et_llm::abi::{DECODE_BLOCK, f16_matrix_bytes};
 use et_llm::decode::{
     DecodeLauncher, HeadShape, LaunchProfile, RopeStyle, pack_f16_matrix, rope_table,
 };
-use et_llm::decoder::{Decoder, DecoderLayer, DecoderShape, DecoderWeights};
+use et_llm::decoder::{DecodeSchedule, Decoder, DecoderLayer, DecoderShape, DecoderWeights};
 use et_soc1::transport::Transport;
 use et_soc1::{Device, DeviceRegion, LoadedKernel};
 use rayon::prelude::*;
@@ -347,7 +352,7 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             device_layers.push(placed);
         }
         launcher.evict(weight_region.addr, layout.bytes)?;
-        launcher.clear_profile();
+        launcher.clear_profile()?;
 
         let weights = DecoderWeights {
             rope_table: DeviceRegion {
@@ -358,7 +363,8 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             output_norm: base + output_norm_offset,
             output: base + output_offset,
         };
-        let decoder = Decoder::new(launcher, decoder_shape, weights)?;
+        let mut decoder = Decoder::new(launcher, decoder_shape, weights)?;
+        decoder.set_schedule(DecodeSchedule::Program);
         Ok(Self {
             reference,
             device,
@@ -402,40 +408,61 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         self.position = 0;
     }
 
-    /// Launches and device cycles per operator since the model was uploaded
-    /// or the profile was last cleared.
-    pub fn profile(&self) -> LaunchProfile {
-        self.decoder.profile()
+    /// How the operators of each token are issued.
+    pub fn schedule(&self) -> DecodeSchedule {
+        self.decoder.schedule()
+    }
+
+    /// Sets how the operators of each token are issued; the default is
+    /// [`DecodeSchedule::Program`].
+    pub fn set_schedule(&mut self, schedule: DecodeSchedule) {
+        self.decoder.set_schedule(schedule);
+    }
+
+    /// Launches and device cycles per operator, and phases and cycles per
+    /// operator within programs, since the model was uploaded or the profile
+    /// was last cleared.
+    ///
+    /// # Errors
+    ///
+    /// [`DeviceError::Device`] when the program record cannot be read.
+    pub fn profile(&self) -> Result<LaunchProfile, DeviceError> {
+        Ok(self.decoder.profile()?)
     }
 
     /// Clears the cycle totals.
-    pub fn clear_profile(&mut self) {
-        self.decoder.clear_profile();
+    ///
+    /// # Errors
+    ///
+    /// [`DeviceError::Device`] when the program record cannot be cleared.
+    pub fn clear_profile(&mut self) -> Result<(), DeviceError> {
+        Ok(self.decoder.clear_profile()?)
     }
 
     /// Evaluates `token` at the next position, extending the cache, without
     /// computing logits.
     pub fn evaluate(&mut self, token: u32) -> Result<(), DeviceError> {
-        self.advance(token)
+        self.advance(token, false)
     }
 
     /// Evaluates `token` at the next position and returns the logits that
     /// predict the following token.
     pub fn evaluate_with_logits(&mut self, token: u32) -> Result<&[f32], DeviceError> {
-        self.advance(token)?;
-        self.decoder.logits()?;
+        self.advance(token, true)?;
         self.logits = self.device.download(&self.decoder.activations().logits)?;
         Ok(&self.logits)
     }
 
-    fn advance(&mut self, token: u32) -> Result<(), DeviceError> {
+    /// Runs the layers for `token` at the next position and, if `logits`,
+    /// the output projection.
+    fn advance(&mut self, token: u32, logits: bool) -> Result<(), DeviceError> {
         if self.position >= self.capacity {
             return Err(DeviceError::ContextFull(self.capacity));
         }
         self.reference.embed(token, &mut self.embedding)?;
         self.device
             .write_buffer(&self.decoder.activations().residual, &self.embedding)?;
-        self.decoder.layers(self.position as u32)?;
+        self.decoder.step(self.position as u32, logits)?;
         self.position += 1;
         Ok(())
     }

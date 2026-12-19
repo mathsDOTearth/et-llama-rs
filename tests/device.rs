@@ -21,6 +21,8 @@ use et_llama::device::DeviceModel;
 use et_llama::reference::{ReferenceModel, WeightRounding, greedy};
 use et_llama::tokeniser::{TokenId, Tokeniser};
 use et_llama::weights::ModelWeights;
+use et_llm::decode::DecodeOperator;
+use et_llm::decoder::DecodeSchedule;
 use et_soc1::Device;
 
 /// Value of the environment variable `variable`, if set.
@@ -69,7 +71,8 @@ fn qwen2_reference_with_f16_weights_generates() {
 
 /// The device and the f16-rounded host reference evaluate the same tokens;
 /// their logits must agree closely and their greedy choices must agree
-/// wherever the host's choice is not a near tie.
+/// wherever the host's choice is not a near tie. The device evaluates the
+/// sequence once with each schedule.
 #[test]
 fn qwen2_device_agrees_with_reference() {
     let (Some(model_path), Some(kernel_path)) = (
@@ -98,7 +101,38 @@ fn qwen2_device_agrees_with_reference() {
     let capacity = prompt.len() + generate_count;
     let mut on_device =
         DeviceModel::upload(&model, &device, &kernel, n_shires, capacity).expect("upload");
-    let mut on_host = model.session(capacity);
+    for schedule in [DecodeSchedule::Program, DecodeSchedule::Launches] {
+        eprintln!("schedule {schedule:?}");
+        on_device.reset();
+        on_device.set_schedule(schedule);
+        on_device.clear_profile().expect("profile clears");
+        check_agreement(&model, &tokeniser, &mut on_device, &prompt, generate_count);
+        // Under the program schedule each position is one launch.
+        let profile = on_device.profile().expect("profile reads");
+        let programs = profile.total(DecodeOperator::Program).launches;
+        match schedule {
+            DecodeSchedule::Program => {
+                assert_eq!(profile.launches(), on_device.position() as u64);
+                assert_eq!(programs, on_device.position() as u64);
+            }
+            DecodeSchedule::Launches => {
+                assert_eq!(programs, 0);
+                assert_eq!(profile.phases(), 0);
+            }
+        }
+    }
+}
+
+/// Evaluates `prompt` and `generate_count` greedy tokens on `on_device` and
+/// on a new host session, and checks their agreement.
+fn check_agreement<Tr: et_soc1::transport::Transport>(
+    model: &ReferenceModel,
+    tokeniser: &Tokeniser,
+    on_device: &mut DeviceModel<'_, Tr>,
+    prompt: &[TokenId],
+    generate_count: usize,
+) {
+    let mut on_host = model.session(prompt.len() + generate_count);
 
     // The device's choices drive the sequence.
     let (last, earlier) = prompt.split_last().unwrap();
@@ -141,11 +175,12 @@ fn qwen2_device_agrees_with_reference() {
     let text = tokeniser.decode(&generated);
     eprintln!("device continuation: {text:?}");
     eprintln!("largest logit difference: {largest_difference}");
-    let profile = on_device.profile();
+    let profile = on_device.profile().expect("profile reads");
     eprintln!(
-        "device: {} launches, {} cycles over {} positions",
+        "device: {} launches, {} cycles, {} program phases over {} positions",
         profile.launches(),
         profile.cycles(),
+        profile.phases(),
         on_device.position()
     );
     assert!(text.starts_with(" Paris."), "{text:?}");

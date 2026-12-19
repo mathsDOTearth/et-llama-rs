@@ -17,6 +17,7 @@ use et_llama::reference::{ReferenceModel, ReferenceSession, WeightRounding, gree
 use et_llama::tokeniser::{Tokeniser, Utf8Stream};
 use et_llama::weights::ModelWeights;
 use et_llm::decode::{DecodeOperator, LaunchProfile};
+use et_llm::decoder::DecodeSchedule;
 use et_soc1::Device;
 use et_soc1::transport::Transport;
 
@@ -42,6 +43,8 @@ device options:
                       shire from 0 upwards)
   --compare           evaluate the host reference, with f16 weights, in
                       lock-step and report the agreement of the logits
+  --launches          launch each operator separately instead of running
+                      the operators of a token as one program
 
 host options:
   --cpu               run the host reference implementation instead
@@ -64,6 +67,7 @@ pub struct GenerateOptions {
     device_index: u32,
     shire_count: Option<u32>,
     compare: bool,
+    launches: bool,
     prompt: String,
     token_count: usize,
     context_length: Option<usize>,
@@ -93,6 +97,7 @@ pub fn parse_arguments(arguments: &[String]) -> Result<GenerateOptions, String> 
         device_index: 0,
         shire_count: None,
         compare: false,
+        launches: false,
         prompt: String::new(),
         token_count: DEFAULT_TOKEN_COUNT,
         context_length: None,
@@ -121,6 +126,7 @@ pub fn parse_arguments(arguments: &[String]) -> Result<GenerateOptions, String> 
                 )?);
             }
             "--compare" => options.compare = true,
+            "--launches" => options.launches = true,
             "--prompt" => {
                 options.prompt = remaining.next().ok_or("--prompt requires a value")?.clone();
             }
@@ -144,8 +150,15 @@ pub fn parse_arguments(arguments: &[String]) -> Result<GenerateOptions, String> 
     }
     options.model_path = model_path.ok_or("no model file given")?;
     if options.on_host {
-        if options.compare || options.kernel_path.is_some() || options.shire_count.is_some() {
-            return Err("--compare, --kernel and --shires apply to the device, not --cpu".into());
+        if options.compare
+            || options.launches
+            || options.kernel_path.is_some()
+            || options.shire_count.is_some()
+        {
+            return Err(
+                "--compare, --launches, --kernel and --shires apply to the device, not --cpu"
+                    .into(),
+            );
         }
     } else {
         if options.f16_weights {
@@ -408,9 +421,10 @@ fn report_timings(timings: &Timings) {
     );
 }
 
-/// Reports the device cycles of each operator per evaluated token and, when
-/// the clock frequency is known, the share of the wall-clock time `seconds`
-/// in which the device executed operators.
+/// Reports the device cycles of each operator per evaluated token, as
+/// launches and as program phases, and, when the clock frequency is known,
+/// the share of the wall-clock time `seconds` in which the device executed
+/// launches.
 fn report_profile(
     profile: &LaunchProfile,
     tokens: usize,
@@ -440,12 +454,38 @@ fn report_profile(
             100.0 * total.cycles as f64 / total_cycles
         );
     }
+    if profile.phases() > 0 {
+        let phase_cycles = DecodeOperator::ALL
+            .iter()
+            .map(|&operator| profile.phase_total(operator).cycles)
+            .sum::<u64>()
+            .max(1) as f64;
+        eprintln!(
+            "device: {:.0} program phases and {:.0} phase cycles per token, each phase \
+             including the barrier that follows it",
+            per_token(profile.phases()),
+            per_token(phase_cycles as u64)
+        );
+        for operator in DecodeOperator::ALL {
+            let total = profile.phase_total(operator);
+            if total.phases == 0 {
+                continue;
+            }
+            eprintln!(
+                "  {:<12} {:>5.0} phases {:>13.0} cycles per token ({:>4.1}%)",
+                operator.name(),
+                per_token(total.phases),
+                per_token(total.cycles),
+                100.0 * total.cycles as f64 / phase_cycles
+            );
+        }
+    }
     if let Some(frequency_mhz) = frequency_mhz.filter(|&frequency| frequency > 0)
         && seconds > 0.0
     {
         let device_seconds = profile.cycles() as f64 / (f64::from(frequency_mhz) * 1.0e6);
         eprintln!(
-            "device: operators executed for {device_seconds:.2} s of {seconds:.2} s ({:.0}%) at \
+            "device: launches executed for {device_seconds:.2} s of {seconds:.2} s ({:.0}%) at \
              {frequency_mhz} MHz; the remainder is launch overhead and host work",
             100.0 * device_seconds / seconds
         );
@@ -528,15 +568,21 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
     let upload_start = Instant::now();
     let mut device_model = DeviceModel::upload(&model, &device, &kernel, n_shires, capacity)
         .map_err(|error| error.to_string())?;
+    if options.launches {
+        device_model.set_schedule(DecodeSchedule::Launches);
+    }
     eprintln!(
         "uploaded {:.1} MB of f16 weights and allocated {:.1} MB of cache on device {} \
-         ({n_shires} shires) in {:.2} s",
+         ({n_shires} shires) in {:.2} s; {:?} schedule",
         device_model.weight_bytes() as f64 / 1.0e6,
         device_model.cache_bytes() as f64 / 1.0e6,
         options.device_index,
-        upload_start.elapsed().as_secs_f64()
+        upload_start.elapsed().as_secs_f64(),
+        device_model.schedule()
     );
-    device_model.clear_profile();
+    device_model
+        .clear_profile()
+        .map_err(|error| error.to_string())?;
 
     if options.compare {
         let mut lockstep = Lockstep {
@@ -551,7 +597,7 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         let timings = generate(&mut device_model, &tokeniser, options, &prompt_tokens)?;
         report_timings(&timings);
         report_profile(
-            &device_model.profile(),
+            &device_model.profile().map_err(|error| error.to_string())?,
             device_model.position(),
             timings.prompt_seconds + timings.generation_seconds,
             frequency_mhz,
