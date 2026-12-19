@@ -203,8 +203,9 @@ Milestone 3 is therefore the next gain.
 
 ### 3. Launch cost and fusion
 
-- [ ] Measure the cost of a queued `launch_async` launch as opposed to a
-      synchronous one; the 115 us figure includes a host round trip.
+- [x] Measure the cost of a queued `launch_async` launch as opposed to a
+      synchronous one (et-rs `launch_cost` example, aifoundry3, 2026-12-19;
+      see below).
 - [ ] Fuse operators: RMSNorm into the following matrix-vector product, RoPE
       and the cache append into the QKV product, SwiGLU into the gate/up
       product. The residual addition is already fused into the output and
@@ -216,6 +217,37 @@ Milestone 3 is therefore the next gain.
 
 The measurement decides between fusion alone and a persistent kernel, so it
 should precede most kernel work in milestone 4.
+
+Measured with the empty `null-rs` kernel on aifoundry3 (2026-12-19, 64-byte
+arguments, dependent launches with `BARRIER`):
+
+| Launch | Wall time per launch | Device execution | Remainder |
+|--------|----------------------|------------------|-----------|
+| Synchronous, 1 shire | 108.3 us | 34.0 k cycles (56.6 us) | 51.8 us |
+| Synchronous, 32 shires | 116.5 us | 35.9 k cycles (59.8 us) | 56.7 us |
+| Queued, 32 shires, 2 to 32 in flight | 96.5 to 96.8 us | 35.7 k cycles (59.6 us) | 37 us |
+
+- The device's execution of an empty kernel, from dispatch until the
+  firmware has gathered every shire's completion, costs 34 k to 36 k cycles
+  almost independently of the number of shires: it is firmware messaging,
+  not per-shire work.
+- Of the synchronous remainder, about 22 k cycles (37 us) is firmware time
+  between fetching the command and dispatching it, the `BARRIER` wait
+  included, and about 19 us is the host and PCIe round trip.
+- Queuing hides only the host round trip, and fully from a depth of 2: about
+  20 us of 116.5 us per launch. The firmware turnaround of about 37 us
+  between the completion of one kernel and the dispatch of the next remains,
+  so a separate launch costs at least about 58 k cycles (97 us).
+
+For Qwen2.5 0.5B the 217 launches per token cost 217 x 116.5 us = 25 ms of
+the 49 ms per token, and the operators' own work is about 14.8 M cycles
+(24.6 ms). Queued launches would save about 4 ms (about 22 tokens/s); fusing
+to about 5 launches per layer about 9 ms more. Only a persistent kernel, one
+launch per token whose phases are separated by device-wide barriers,
+approaches the 24.6 ms of work: about 26 to 27 ms, or 37 to 38 tokens/s,
+if each barrier costs a few thousand cycles. The persistent kernel is
+therefore the course for milestone 3, with queued launches as a fallback
+only.
 
 ### 4. Quantised weights and an 8B model
 
