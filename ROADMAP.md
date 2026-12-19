@@ -237,7 +237,11 @@ arguments, dependent launches with `BARRIER`):
 - Queuing hides only the host round trip, and fully from a depth of 2: about
   20 us of 116.5 us per launch. The firmware turnaround of about 37 us
   between the completion of one kernel and the dispatch of the next remains,
-  so a separate launch costs at least about 58 k cycles (97 us).
+  so a separate launch costs at least about 58 k cycles (97 us). Measured
+  directly on the device clock (dispatch at `start_ts + wait_dur`), this gap
+  is 22.0 k to 22.4 k cycles at every depth from 2 to 32 over three runs,
+  close to the fetch-to-dispatch wait of a synchronous launch on 32 shires
+  (22.4 k to 22.9 k cycles).
 
 For Qwen2.5 0.5B the 217 launches per token cost 217 x 116.5 us = 25 ms of
 the 49 ms per token, and the operators' own work is about 14.8 M cycles
