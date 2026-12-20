@@ -340,7 +340,7 @@ may recover part of it.
       The profile now gives `RMS_NORM` 1.07 M cycles per token (14.6%,
       22.3 k per phase) and `ATTENTION` 0.96 M (13.1%), the largest costs
       after the products.
-- [ ] Q4_K and Q6_K (the formats of Q4_K_M files). Done in et-llm 0.7.0
+- [x] Q4_K and Q6_K (the formats of Q4_K_M files), in et-llm 0.7.0
       (unreleased): `MATVEC_Q4_K` and `MATVEC_Q6_K` use the GGUF
       super-blocks as stored, rearranged by `pack_q4_k_matrix` and
       `pack_q6_k_matrix`; on aifoundry3 (2026-12-20) both run at the DRAM
@@ -351,10 +351,42 @@ may recover part of it.
       device, and a mixed product (in Q4_K_M files often the QKV product,
       whose value matrix is Q6_K in about a third of the layers) is
       converted to f16, the host reference under `--compare` rounding
-      exactly those products. Remaining: a run on a Q4_K_M model and a
-      measurement of the cost of the f16 fallback, which, if significant,
-      justifies separate products for mixed concatenations in the et-llm
-      `Decoder`.
+      exactly those products. On aifoundry3 (2026-12-20, Qwen2.5 1.5B
+      Instruct Q4_K_M, 32 shires): 31.0 tokens/s in generation and 37.1 in
+      the prompt, 17.43 M cycles per token, against 15.0 tokens/s and
+      36.86 M cycles with every matrix converted to f16 (`--f16-weights`);
+      1042.0 MB of weights uploaded in 0.65 s (953.3 MB quantised) against
+      3087.8 MB in 1.80 s. With `--compare`, 17 of 17 greedy choices agree
+      with the host reference (largest logit difference 2e-4);
+      `tests/device.rs` gives 3.2e-5 under both schedules.
+
+      | Operator    | Phases per token | Cycles per token | Share | Bytes per cycle |
+      |-------------|------------------|------------------|-------|-----------------|
+      | MATVEC_Q4_K | 84               | 8.98 M           | 52.0% | 82              |
+      | MATVEC_Q6_K | 15               | 2.47 M           | 14.3% | 141             |
+      | RMS_NORM    | 57               | 2.24 M           | 13.0% |                 |
+      | ATTENTION   | 28               | 2.13 M           | 12.3% |                 |
+      | MATVEC_F16  | 14               | 1.01 M           | 5.8%  | 88              |
+      | ROPE_APPEND | 28               | 0.35 M           | 2.0%  |                 |
+      | SWIGLU      | 28               | 0.10 M           | 0.6%  |                 |
+
+      The bytes per cycle are those of the weights each product reads. The
+      14 `MATVEC_F16` phases are the QKV products of the layers whose value
+      matrix is Q6_K (layers 0 to 3, 5, 8, ..., 23 and 25 to 27): 89 MB of
+      f16 where Q4_K and Q6_K would hold 26 MB. Separate quantised products,
+      or one phase over row ranges of differing formats, would save at most
+      about 0.7 M cycles per token (4%). `MATVEC_Q6_K` is dominated by the
+      tied output matrix (151936 x 1536, 191 MB in one phase), which streams
+      at 141 bytes per cycle; the smaller `MATVEC_Q4_K` phases (1.3 to
+      15.5 MB) reach 82. In the decode example, too, Q4_K moves fewer bytes
+      per cycle than Q6_K of the same shape (8960 x 1536: about 81 against
+      96 net of the launch) while evaluating more weights per cycle, which
+      suggests that `MATVEC_Q4_K` is limited by its instructions rather
+      than by DRAM. `RMS_NORM` costs 39 k cycles per phase against 22.8 k at
+      width 896, in proportion to the width (about 400 cycles per input
+      line), consistent with every worker reading the whole residual stream
+      for its sum of squares, one miss at a time; a two-level reduction
+      would bound it by a few lines per worker and one further barrier.
 - [ ] Llama 3.1 8B Q4_K_M, measured against its 27.7 tokens/s ceiling.
 - [ ] The dense Qwen3 models (0.6B to 8B): RMSNorm of each query and key
       head before RoPE, and no bias on the QKV product. The device side is
