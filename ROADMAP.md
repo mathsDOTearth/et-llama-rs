@@ -321,24 +321,26 @@ may recover part of it.
       0.57 s. With `--compare`, 64 of 64 greedy choices agree with the
       host reference; `tests/device.rs` gives a largest logit difference of
       4.0e-5 under both schedules.
-- [ ] Faster Q8_0 products. `MATVEC_Q8_0` takes 6.89 M cycles per token
-      (68.5%), against a floor of about 5.25 M for 525 MB at the measured
-      DRAM ceiling of about 100 bytes per cycle, so it runs at about 76% of
-      the ceiling where the f16 product reaches it. Each worker spends
-      about 440 cycles per 64-byte line against about 335 for f16, since
-      the miss is serialised with about 44 instructions of dequantisation;
-      issuing the loads of the next line before the arithmetic of the
-      current one should overlap the two. The split policy, calibrated on
-      f16, also divides Q8_0 products too little: 896 x 896 takes 66.8 k
-      cycles with 4 splits of 224 columns but 57.7 k with 14 of 64, and
-      9728 x 896 149.5 k unsplit but 135.2 k with 3 splits of 320.
-      For et-llm 0.6.0: the kernel now loads one group of four columns
-      ahead, and the next block's scales at the end of each block
-      (awaiting measurement); the split policy is to be recalibrated from
-      the wider sweeps of the `decode` example once it is measured.
-      `MatrixFormat` and `DecodeOperator` become `#[non_exhaustive]` in the
-      same release, so that Q4_K, Q6_K and later operators can be added in
-      minor releases.
+- [x] Faster Q8_0 products (et-llm 0.6.0). Before: `MATVEC_Q8_0` took
+      6.89 M cycles per token, each worker about 440 cycles per 64-byte
+      line against about 335 for f16, since every miss was serialised with
+      about 44 instructions of dequantisation. The kernel now loads the
+      next four columns, and at the end of a block the next block's scales
+      and inputs, into a second register bank before the arithmetic of the
+      current ones; 896 x 4864 unsplit takes 340.7 k cycles against
+      548.9 k. The split policy now estimates the combining cost of a
+      partial sum as 16 columns in either format rather than one column
+      block, which divides 896 x 896 and 1152 x 896 Q8_0 into 7 splits of
+      128 columns rather than 4 of 224 (52.8 k against 59.2 k, 55.0 k
+      against 58.2 k cycles). On aifoundry3 (2026-12-20): 67.8 tokens/s in
+      generation and 87.3 in the prompt, 7.45 M cycles per token (from
+      10.20 M), of which `MATVEC_Q8_0` 4.92 M (from 6.89 M); 15 of 15
+      greedy choices agree with the host reference. `MatrixFormat` and
+      `DecodeOperator` are `#[non_exhaustive]` from the same release, so
+      that Q4_K, Q6_K and later operators can be added in minor releases.
+      The profile now gives `RMS_NORM` 1.07 M cycles per token (14.6%,
+      22.3 k per phase) and `ATTENTION` 0.96 M (13.1%), the largest costs
+      after the products.
 - [ ] Q4_K and Q6_K (the formats of Q4_K_M files).
 - [ ] Llama 3.1 8B Q4_K_M, measured against its 27.7 tokens/s ceiling.
 - [ ] The dense Qwen3 models (0.6B to 8B): RMSNorm of each query and key
