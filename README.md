@@ -18,8 +18,9 @@ The project builds on:
 ## Status
 
 Milestone 3 complete: one program per token on the device, its phases
-separated by a device-wide barrier (45 tokens/s for Qwen2.5 0.5B in f16 on
-aifoundry3). `et-llama info` assesses a GGUF
+separated by a device-wide barrier. Milestone 4 begun: Q8_0 matrices are
+used as stored (55 tokens/s for Qwen2.5 0.5B Q8_0 on aifoundry3, against 42
+with the weights converted to f16). `et-llama info` assesses a GGUF
 model against the device; `et-llama tokenise` runs the tokeniser; `et-llama
 generate` runs the model on the device, with its Q8_0 matrices used as
 stored and its other weights converted to f16 at load time, or with `--cpu`

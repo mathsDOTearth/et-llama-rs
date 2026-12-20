@@ -312,13 +312,26 @@ may recover part of it.
 
 ### 4. Quantised weights and an 8B model
 
-- [ ] Q8_0 matrix-vector product, dequantising in the kernel.
-      Implemented (et-llm 0.6.0, unreleased: `MATVEC_Q8_0`,
-      `pack_q8_0_matrix`; `et-llama generate` keeps Q8_0 matrices, with
-      `--f16-weights` for the former conversion), awaiting verification and
-      measurement on aifoundry3. The weights of Qwen2.5 0.5B fall from about
-      988 MB to about 525 MB per token, so that the products should take
-      about half their present 8.9M cycles per token.
+- [x] Q8_0 matrix-vector product, dequantising in the kernel (et-llm
+      0.6.0, unreleased: `MATVEC_Q8_0`, `pack_q8_0_matrix`; `et-llama
+      generate` keeps Q8_0 matrices, with `--f16-weights` for the former
+      conversion). On aifoundry3 (2026-12-20, 64 tokens): 55.3 tokens/s
+      against 42.4 with f16 weights, 10.20 M against 13.40 M cycles per
+      token; 525.1 MB of weights uploaded in 0.30 s against 988.2 MB in
+      0.57 s. With `--compare`, 64 of 64 greedy choices agree with the
+      host reference; `tests/device.rs` gives a largest logit difference of
+      4.0e-5 under both schedules.
+- [ ] Faster Q8_0 products. `MATVEC_Q8_0` takes 6.89 M cycles per token
+      (68.5%), against a floor of about 5.25 M for 525 MB at the measured
+      DRAM ceiling of about 100 bytes per cycle, so it runs at about 76% of
+      the ceiling where the f16 product reaches it. Each worker spends
+      about 440 cycles per 64-byte line against about 335 for f16, since
+      the miss is serialised with about 44 instructions of dequantisation;
+      issuing the loads of the next line before the arithmetic of the
+      current one should overlap the two. The split policy, calibrated on
+      f16, also divides Q8_0 products too little: 896 x 896 takes 66.8 k
+      cycles with 4 splits of 224 columns but 57.7 k with 14 of 64, and
+      9728 x 896 149.5 k unsplit but 135.2 k with 3 splits of 320.
 - [ ] Q4_K and Q6_K (the formats of Q4_K_M files).
 - [ ] Llama 3.1 8B Q4_K_M, measured against its 27.7 tokens/s ceiling.
 - [ ] The dense Qwen3 models (0.6B to 8B): RMSNorm of each query and key
