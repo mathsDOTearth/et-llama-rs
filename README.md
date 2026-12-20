@@ -22,10 +22,10 @@ separated by a device-wide barrier. Milestone 4 begun: Q8_0 matrices are
 used as stored (68 tokens/s for Qwen2.5 0.5B Q8_0 on aifoundry3, against 42
 with the weights converted to f16). `et-llama info` assesses a GGUF
 model against the device; `et-llama tokenise` runs the tokeniser; `et-llama
-generate` runs the model on the device, with its Q8_0 matrices used as
-stored and its other weights converted to f16 at load time, or with `--cpu`
-an f32 forward pass on the host, for Llama- and
-Qwen2-architecture models stored as F32, F16, BF16 or Q8_0. The device path
+generate` runs the model on the device, with its Q8_0, Q4_K and Q6_K
+matrices used as stored and its other weights converted to f16 at load time,
+or with `--cpu` an f32 forward pass on the host, for Llama- and
+Qwen2-architecture models stored as F32, F16, BF16, Q8_0, Q4_K or Q6_K. The device path
 requires every model dimension (width, head dimension, feed-forward length,
 vocabulary) to be a multiple of 16.
 
@@ -103,13 +103,16 @@ et-llama generate qwen2.5-0.5b-instruct-q8_0.gguf --parse-special --prompt \
   $'<|im_start|>user\nWrite a haiku about memory bandwidth.<|im_end|>\n<|im_start|>assistant\n'
 ```
 
-The weights are uploaded once: the matrices of a product whose matrices are
-all Q8_0 in the file are kept in Q8_0 (1.0625 bytes per weight, used exactly
-by the `MATVEC_Q8_0` operator), and every other matrix is converted to f16 on
-the host; `--f16-weights` converts every matrix to f16, as before milestone
+The weights are uploaded once: the matrices of a product whose matrices
+share one quantised format in the file are kept in it (Q8_0 at 1.0625 bytes
+per weight, Q4_K at 0.5625 and Q6_K at 0.8203, used exactly by the
+`MATVEC_Q8_0`, `MATVEC_Q4_K` and `MATVEC_Q6_K` operators), and every other
+matrix, including those of a product concatenating differing formats, is
+converted to f16 on the host; `--f16-weights` converts every matrix to f16, as before milestone
 4. The device time of each operator per token is reported at the end.
 `--compare` evaluates the host reference in lock-step, its weights held as
-the device holds them (Q8_0 exactly, the others rounded to f16), and reports
+the device holds them (quantised products exactly, the others rounded to
+f16), and reports
 how many greedy choices agree and the largest difference between the
 logits. Each token is decoded by one launch of the
 `PROGRAM` operator, which runs every operator of the step with a device-wide

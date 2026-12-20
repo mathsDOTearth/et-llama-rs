@@ -76,8 +76,7 @@ follows, and completes the host side before any device work.
 
 - [x] Memory-mapped tensor access (`et_llama::weights`) and conversion of
       F32, F16, BF16 and Q8_0 to f32 (`et_llama::quantisation`). Q4_K and
-      Q6_K follow with the first Q4_K_M model (milestone 4, or milestone 2 if
-      Llama 3.2 1B is chosen there).
+      Q6_K followed in milestone 4.
 - [x] Tokeniser from GGUF metadata (`et_llama::tokeniser`): SentencePiece-style
       (`tokenizer.ggml.model = llama`) and byte-level BPE (`gpt2`, with the
       `qwen2`, `llama-bpe` and `gpt2` pre-tokenisers), special tokens split
@@ -341,7 +340,21 @@ may recover part of it.
       The profile now gives `RMS_NORM` 1.07 M cycles per token (14.6%,
       22.3 k per phase) and `ATTENTION` 0.96 M (13.1%), the largest costs
       after the products.
-- [ ] Q4_K and Q6_K (the formats of Q4_K_M files).
+- [ ] Q4_K and Q6_K (the formats of Q4_K_M files). Done in et-llm 0.7.0
+      (unreleased): `MATVEC_Q4_K` and `MATVEC_Q6_K` use the GGUF
+      super-blocks as stored, rearranged by `pack_q4_k_matrix` and
+      `pack_q6_k_matrix`; on aifoundry3 (2026-12-20) both run at the DRAM
+      ceiling (4096 x 4096 in 145 k and 177 k cycles, about 89 and 104
+      bytes per cycle net of the launch). In et-llama: host conversion of
+      both formats, cross-checked against et-llm's element functions; a
+      product whose matrices share one quantised format keeps it on the
+      device, and a mixed product (in Q4_K_M files often the QKV product,
+      whose value matrix is Q6_K in about a third of the layers) is
+      converted to f16, the host reference under `--compare` rounding
+      exactly those products. Remaining: a run on a Q4_K_M model and a
+      measurement of the cost of the f16 fallback, which, if significant,
+      justifies separate products for mixed concatenations in the et-llm
+      `Decoder`.
 - [ ] Llama 3.1 8B Q4_K_M, measured against its 27.7 tokens/s ceiling.
 - [ ] The dense Qwen3 models (0.6B to 8B): RMSNorm of each query and key
       head before RoPE, and no bias on the QKV product. The device side is

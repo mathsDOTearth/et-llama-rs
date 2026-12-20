@@ -4,7 +4,9 @@
 //! Each test reads its inputs from environment variables and passes without
 //! checking anything when a variable is unset:
 //!
-//! - `ET_LLAMA_QWEN2`: `qwen2.5-0.5b-instruct-q8_0.gguf`;
+//! - `ET_LLAMA_QWEN2`: `qwen2.5-0.5b-instruct-q8_0.gguf`, or a Q4_K_M file
+//!   such as `qwen2.5-1.5b-instruct-q4_k_m.gguf`, whose Q4_K and Q6_K
+//!   products are then checked;
 //! - `ET_LLAMA_DECODE_KERNEL`: the `decode-rs` image of et-llm-k-rs, built
 //!   with `cargo build --release` in `et-llm-k-rs`;
 //! - `ET_LLAMA_DEVICE`: the device index (default 0).
@@ -100,8 +102,8 @@ fn qwen2_device_agrees_with_reference() {
     let generate_count = 24;
     for (storage, rounding, schedules) in [
         (
-            MatrixStorage::Q8_0WherePossible,
-            WeightRounding::F16ExceptQ8_0,
+            MatrixStorage::QuantisedWherePossible,
+            WeightRounding::F16ExceptQuantised,
             &[DecodeSchedule::Program, DecodeSchedule::Launches][..],
         ),
         (
@@ -117,14 +119,14 @@ fn qwen2_device_agrees_with_reference() {
             DeviceModel::upload(&model, &device, &kernel, n_shires, capacity, storage)
                 .expect("upload");
         eprintln!(
-            "{storage:?}: {} of {} weight bytes in Q8_0",
-            on_device.q8_0_bytes(),
+            "{storage:?}: {} of {} weight bytes quantised",
+            on_device.quantised_bytes(),
             on_device.weight_bytes()
         );
-        if storage == MatrixStorage::Q8_0WherePossible {
+        if storage == MatrixStorage::QuantisedWherePossible {
             assert!(
-                on_device.q8_0_bytes() > 0,
-                "the Q8_0 model kept no Q8_0 matrix"
+                on_device.quantised_bytes() > 0,
+                "the quantised model kept no quantised matrix"
             );
         }
         check_schedules(

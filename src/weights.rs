@@ -199,6 +199,20 @@ pub struct Matrix {
     pub output_length: usize,
 }
 
+/// The quantised format shared by every one of `matrices` (Q8_0, Q4_K or
+/// Q6_K), whose product the device then evaluates with the weights as
+/// stored; `None` when the formats differ or are not quantised, the
+/// product then being evaluated in f16. The block length of a format
+/// divides the rows of every matrix in it.
+pub fn shared_quantised_format(matrices: &[&Matrix]) -> Option<HostFormat> {
+    let format = matrices.first()?.format;
+    let quantised = matches!(
+        format,
+        HostFormat::Q8_0 | HostFormat::Q4_K | HostFormat::Q6_K
+    );
+    (quantised && matrices.iter().all(|matrix| matrix.format == format)).then_some(format)
+}
+
 impl Matrix {
     /// Encoded bytes of row `row`.
     pub fn row<'a>(&self, weights: &'a ModelWeights, row: usize) -> &'a [u8] {

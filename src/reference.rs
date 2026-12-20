@@ -28,8 +28,7 @@ use rayon::prelude::*;
 
 use crate::gguf::MetadataValue;
 use crate::model::{ModelConfig, ModelConfigError, OUTPUT_TENSOR, TOKEN_EMBEDDING_TENSOR};
-use crate::quantisation::HostFormat;
-use crate::weights::{Matrix, ModelWeights, WeightsError};
+use crate::weights::{Matrix, ModelWeights, WeightsError, shared_quantised_format};
 
 /// Default base frequency of the rotary position embedding.
 const DEFAULT_ROPE_FREQUENCY_BASE: f32 = 10_000.0;
@@ -145,12 +144,13 @@ pub enum WeightRounding {
     /// accumulated in f64, so that the result differs from the device's only
     /// by the device's f32 accumulation.
     F16,
-    /// Each weight of a Q8_0 matrix is used as stored, and each weight of
-    /// any other matrix is rounded as by [`WeightRounding::F16`], as the
-    /// device holds them when it keeps Q8_0 matrices
-    /// ([`MatrixStorage::Q8_0WherePossible`](crate::device::MatrixStorage::Q8_0WherePossible)).
+    /// Each weight of a product whose matrices share one quantised format
+    /// ([`shared_quantised_format`]) is used as stored, and each weight of
+    /// any other product is rounded as by [`WeightRounding::F16`], as the
+    /// device holds them when it keeps quantised matrices
+    /// ([`MatrixStorage::QuantisedWherePossible`](crate::device::MatrixStorage::QuantisedWherePossible)).
     /// Every product is accumulated in f64.
-    F16ExceptQ8_0,
+    F16ExceptQuantised,
 }
 
 /// Weights of one transformer layer.
@@ -416,8 +416,9 @@ impl ReferenceModel {
     }
 
     /// Computes `output = matrix * input`, rows in parallel, with the weights
-    /// rounded as [`Self::weight_rounding`] specifies.
-    fn multiply(&self, matrix: &Matrix, input: &[f32], output: &mut [f32]) {
+    /// rounded as [`Self::weight_rounding`] specifies for the device product
+    /// `product`, the concatenation of matrices of which `matrix` is one.
+    fn multiply(&self, matrix: &Matrix, product: &[&Matrix], input: &[f32], output: &mut [f32]) {
         debug_assert_eq!(input.len(), matrix.input_length);
         debug_assert_eq!(output.len(), matrix.output_length);
         // None: the stored weights, accumulated in f32; Some(round): the
@@ -425,7 +426,7 @@ impl ReferenceModel {
         let rounded_to_f16 = match self.weight_rounding {
             WeightRounding::Exact => None,
             WeightRounding::F16 => Some(true),
-            WeightRounding::F16ExceptQ8_0 => Some(matrix.format != HostFormat::Q8_0),
+            WeightRounding::F16ExceptQuantised => Some(shared_quantised_format(product).is_none()),
         };
         output
             .par_chunks_mut(ROWS_PER_TASK)
@@ -573,7 +574,12 @@ impl<'model> ReferenceSession<'model> {
             model.rms_norm_epsilon,
             &mut self.normalised,
         );
-        model.multiply(&model.output, &self.normalised, &mut self.logits);
+        model.multiply(
+            &model.output,
+            &[&model.output],
+            &self.normalised,
+            &mut self.logits,
+        );
         Ok(&self.logits)
     }
 
@@ -592,9 +598,10 @@ impl<'model> ReferenceSession<'model> {
                 model.rms_norm_epsilon,
                 &mut self.normalised,
             );
-            model.multiply(&layer.query, &self.normalised, &mut self.query);
-            model.multiply(&layer.key, &self.normalised, &mut self.key);
-            model.multiply(&layer.value, &self.normalised, &mut self.value);
+            let qkv = [&layer.query, &layer.key, &layer.value];
+            model.multiply(&layer.query, &qkv, &self.normalised, &mut self.query);
+            model.multiply(&layer.key, &qkv, &self.normalised, &mut self.key);
+            model.multiply(&layer.value, &qkv, &self.normalised, &mut self.value);
             for (vector, bias) in [
                 (&mut self.query, &layer.query_bias),
                 (&mut self.key, &layer.key_bias),
@@ -614,6 +621,7 @@ impl<'model> ReferenceSession<'model> {
             self.attend(layer_index);
             model.multiply(
                 &layer.attention_output,
+                &[&layer.attention_output],
                 &self.attention,
                 &mut self.projected,
             );
@@ -625,12 +633,13 @@ impl<'model> ReferenceSession<'model> {
                 model.rms_norm_epsilon,
                 &mut self.normalised,
             );
-            model.multiply(&layer.gate, &self.normalised, &mut self.gate);
-            model.multiply(&layer.up, &self.normalised, &mut self.up);
+            let gate_up = [&layer.gate, &layer.up];
+            model.multiply(&layer.gate, &gate_up, &self.normalised, &mut self.gate);
+            model.multiply(&layer.up, &gate_up, &self.normalised, &mut self.up);
             for (gate, up) in self.gate.iter_mut().zip(&self.up) {
                 *gate = silu(*gate) * up;
             }
-            model.multiply(&layer.down, &self.gate, &mut self.projected);
+            model.multiply(&layer.down, &[&layer.down], &self.gate, &mut self.projected);
             add_in_place(&mut self.residual, &self.projected);
         }
         self.position += 1;

@@ -48,7 +48,7 @@ device options:
                       the operators of a token as one program
 
   --f16-weights       convert every matrix to f16 on the device, rather than
-                      keeping Q8_0 matrices as stored
+                      keeping Q8_0, Q4_K and Q6_K matrices as stored
 
 host options:
   --cpu               run the host reference implementation instead
@@ -504,14 +504,14 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
     let rounding = if options.f16_weights {
         WeightRounding::F16
     } else if options.compare {
-        WeightRounding::F16ExceptQ8_0
+        WeightRounding::F16ExceptQuantised
     } else {
         WeightRounding::Exact
     };
     let storage = if options.f16_weights {
         MatrixStorage::F16
     } else {
-        MatrixStorage::Q8_0WherePossible
+        MatrixStorage::QuantisedWherePossible
     };
     let model = ReferenceModel::load(weights)
         .map_err(|error| error.to_string())?
@@ -584,10 +584,10 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         device_model.set_schedule(DecodeSchedule::Launches);
     }
     eprintln!(
-        "uploaded {:.1} MB of weights ({:.1} MB in Q8_0, the rest in f16 and f32) and \
+        "uploaded {:.1} MB of weights ({:.1} MB quantised, the rest in f16 and f32) and \
          allocated {:.1} MB of cache on device {} ({n_shires} shires) in {:.2} s; {:?} schedule",
         device_model.weight_bytes() as f64 / 1.0e6,
-        device_model.q8_0_bytes() as f64 / 1.0e6,
+        device_model.quantised_bytes() as f64 / 1.0e6,
         device_model.cache_bytes() as f64 / 1.0e6,
         options.device_index,
         upload_start.elapsed().as_secs_f64(),

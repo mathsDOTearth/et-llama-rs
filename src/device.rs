@@ -2,8 +2,8 @@
 //! of et-llm (the `decode-rs` kernel image of `et-llm-k-rs`).
 //!
 //! [`DeviceModel::upload`] places the weights of a [`ReferenceModel`] in
-//! device DRAM, Q8_0 matrices as stored and others converted to f16 (see
-//! [`MatrixStorage`]), then evaluates one sequence a token at a
+//! device DRAM, quantised matrices as stored and others converted to f16
+//! (see [`MatrixStorage`]), then evaluates one sequence a token at a
 //! time, with its key/value cache held on the device. The launches of each
 //! token are those of an [`et_llm::decoder::Decoder`]: in every layer, RMS
 //! normalisation, the QKV product, the rotary embedding with the cache
@@ -21,19 +21,20 @@
 //!
 //! # Precision
 //!
-//! The weights of a product whose matrices are all Q8_0 are kept in Q8_0
-//! and used exactly (the operator `MATVEC_Q8_0`); the weights of every other
-//! product are rounded to f16, subnormal results being flushed to zero.
-//! Activations, norm weights, biases and the cache are f32. The host
-//! reference with
-//! [`WeightRounding::F16ExceptQ8_0`](crate::reference::WeightRounding::F16ExceptQ8_0)
-//! treats the weights identically (and with
+//! The weights of a product whose matrices share one quantised format,
+//! Q8_0, Q4_K or Q6_K ([`shared_quantised_format`]), are kept in that
+//! format and used exactly (the operators `MATVEC_Q8_0`, `MATVEC_Q4_K` and
+//! `MATVEC_Q6_K`); the weights of every other product, including a
+//! concatenation of matrices of differing formats (in a Q4_K_M model, often
+//! the QKV product, whose value matrix is Q6_K in some layers), are rounded
+//! to f16, subnormal results being flushed to zero. Activations, norm
+//! weights, biases and the cache are f32. The host reference with
+//! [`WeightRounding::F16ExceptQuantised`](crate::reference::WeightRounding::F16ExceptQuantised)
+//! treats the weights of each product identically (and with
 //! [`WeightRounding::F16`](crate::reference::WeightRounding::F16) when every
 //! matrix is converted, [`MatrixStorage::F16`]), so that the two differ
 //! only in the order of accumulation and in the evaluation of the
-//! exponential function. A product that concatenates matrices of
-//! differing formats, of which some are Q8_0, is converted to f16, and
-//! there the reference uses the Q8_0 weights unrounded.
+//! exponential function.
 //!
 //! # Memory
 //!
@@ -45,10 +46,10 @@
 
 use std::fmt;
 
-use et_llm::abi::{DECODE_BLOCK, Q8_0_BLOCK_COLUMNS};
+use et_llm::abi::DECODE_BLOCK;
 use et_llm::decode::{
     DecodeLauncher, DeviceMatrix, HeadShape, LaunchProfile, MatrixFormat, RopeStyle,
-    pack_f16_matrix, pack_q8_0_matrix, rope_table,
+    pack_f16_matrix, pack_q4_k_matrix, pack_q6_k_matrix, pack_q8_0_matrix, rope_table,
 };
 use et_llm::decoder::{DecodeSchedule, Decoder, DecoderLayer, DecoderShape, DecoderWeights};
 use et_soc1::transport::Transport;
@@ -57,7 +58,7 @@ use rayon::prelude::*;
 
 use crate::quantisation::HostFormat;
 use crate::reference::{self, ReferenceError, ReferenceModel};
-use crate::weights::{Matrix, ModelWeights};
+use crate::weights::{Matrix, ModelWeights, shared_quantised_format};
 
 /// Alignment of each tensor within the weight region: one cache line.
 const TENSOR_ALIGNMENT: u64 = 64;
@@ -111,10 +112,11 @@ impl From<ReferenceError> for DeviceError {
 /// Storage of the weight matrices on the device.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MatrixStorage {
-    /// The matrices of a product are kept in Q8_0 when every one of them is
-    /// Q8_0 in the model file; the others are converted to f16.
+    /// The matrices of a product are kept as stored when they share one
+    /// quantised format (Q8_0, Q4_K or Q6_K) in the model file
+    /// ([`shared_quantised_format`]); the others are converted to f16.
     #[default]
-    Q8_0WherePossible,
+    QuantisedWherePossible,
     /// Every matrix is converted to f16.
     F16,
 }
@@ -123,14 +125,10 @@ impl MatrixStorage {
     /// The device format of the product of the concatenation of
     /// `matrices`.
     fn format(self, matrices: &[&Matrix]) -> MatrixFormat {
-        let all_q8_0 = matrices.iter().all(|matrix| {
-            matrix.format == HostFormat::Q8_0
-                && matrix
-                    .input_length
-                    .is_multiple_of(Q8_0_BLOCK_COLUMNS as usize)
-        });
-        match self {
-            MatrixStorage::Q8_0WherePossible if all_q8_0 => MatrixFormat::Q8_0,
+        match (self, shared_quantised_format(matrices)) {
+            (MatrixStorage::QuantisedWherePossible, Some(HostFormat::Q8_0)) => MatrixFormat::Q8_0,
+            (MatrixStorage::QuantisedWherePossible, Some(HostFormat::Q4_K)) => MatrixFormat::Q4_K,
+            (MatrixStorage::QuantisedWherePossible, Some(HostFormat::Q6_K)) => MatrixFormat::Q6_K,
             _ => MatrixFormat::F16,
         }
     }
@@ -158,8 +156,8 @@ fn rebased(layer: DecoderLayer, base: u64) -> DecoderLayer {
 #[derive(Default)]
 struct WeightLayout {
     bytes: u64,
-    /// Bytes of the matrices held in Q8_0.
-    q8_0_bytes: u64,
+    /// Bytes of the matrices held in a quantised format.
+    quantised_bytes: u64,
 }
 
 impl WeightLayout {
@@ -177,8 +175,8 @@ impl WeightLayout {
     /// offset.
     fn reserve_matrix(&mut self, format: MatrixFormat, rows: usize, cols: usize) -> DeviceMatrix {
         let bytes = format.matrix_bytes(rows as u32, cols as u32);
-        if format == MatrixFormat::Q8_0 {
-            self.q8_0_bytes += bytes;
+        if format != MatrixFormat::F16 {
+            self.quantised_bytes += bytes;
         }
         DeviceMatrix {
             address: self.reserve(bytes),
@@ -194,7 +192,7 @@ pub struct DeviceModel<'a, Tr: Transport> {
     device: &'a Device<Tr>,
     decoder: Decoder<'a, Tr>,
     weight_bytes: u64,
-    q8_0_bytes: u64,
+    quantised_bytes: u64,
     capacity: usize,
     position: usize,
     embedding: Vec<f32>,
@@ -214,9 +212,10 @@ fn whole_blocks(name: &str, value: usize) -> Result<u32, DeviceError> {
 }
 
 /// Writes the rows of `matrices`, which share one column count, in the
-/// layout of `destination`'s format, consecutively from its address: Q8_0
-/// blocks as stored, for Q8_0 matrices, or converted to f16. Each matrix has
-/// a multiple of [`DECODE_BLOCK`] rows, and both layouts place each group
+/// layout of `destination`'s format, consecutively from its address: the
+/// blocks as stored, rearranged by the packing function of the format, for
+/// quantised matrices of that format, or converted to f16. Each matrix has
+/// a multiple of [`DECODE_BLOCK`] rows, and every layout places each group
 /// of [`DECODE_BLOCK`] rows contiguously, so that the concatenation of the
 /// packed matrices is the packed concatenation.
 fn upload_rows<Tr: Transport>(
@@ -232,7 +231,11 @@ fn upload_rows<Tr: Transport>(
     for matrix in matrices {
         debug_assert_eq!(matrix.input_length, cols);
         debug_assert!(matrix.output_length.is_multiple_of(block));
-        debug_assert!(format == MatrixFormat::F16 || matrix.format == HostFormat::Q8_0);
+        debug_assert!(
+            format == MatrixFormat::F16 || shared_quantised_format(&[matrix]).is_some(),
+            "{format:?} product of a {:?} matrix",
+            matrix.format
+        );
         for first_row in (0..matrix.output_length).step_by(UPLOAD_ROWS) {
             let end_row = (first_row + UPLOAD_ROWS).min(matrix.output_length);
             let group_rows: Vec<usize> = (first_row..end_row).step_by(block).collect();
@@ -247,13 +250,20 @@ fn upload_rows<Tr: Transport>(
                         let words = pack_f16_matrix(DECODE_BLOCK, cols as u32, &values)?;
                         Ok(words.iter().flat_map(|word| word.to_le_bytes()).collect())
                     }
-                    MatrixFormat::Q8_0 => {
+                    quantised => {
+                        let pack = match quantised {
+                            MatrixFormat::Q8_0 => pack_q8_0_matrix,
+                            MatrixFormat::Q4_K => pack_q4_k_matrix,
+                            MatrixFormat::Q6_K => pack_q6_k_matrix,
+                            other => {
+                                unreachable!("MatrixStorage::format chooses no {other:?} matrices")
+                            }
+                        };
                         let tensor: Vec<u8> = (group_row..group_row + block)
                             .flat_map(|row| matrix.row(weights, row).iter().copied())
                             .collect();
-                        pack_q8_0_matrix(DECODE_BLOCK, cols as u32, &tensor)
+                        pack(DECODE_BLOCK, cols as u32, &tensor)
                     }
-                    other => unreachable!("MatrixStorage::format chooses no {other:?} matrices"),
                 })
                 .collect::<Result<Vec<Vec<u8>>, _>>()?;
             let offset = format.matrix_bytes((rows_written + first_row) as u32, cols as u32);
@@ -454,7 +464,7 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             device,
             decoder,
             weight_bytes: layout.bytes,
-            q8_0_bytes: layout.q8_0_bytes,
+            quantised_bytes: layout.quantised_bytes,
             capacity,
             position: 0,
             embedding: vec![0.0; e],
@@ -467,9 +477,10 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         self.weight_bytes
     }
 
-    /// Bytes of device DRAM holding the matrices kept in Q8_0.
-    pub fn q8_0_bytes(&self) -> u64 {
-        self.q8_0_bytes
+    /// Bytes of device DRAM holding the matrices kept in a quantised format
+    /// (Q8_0, Q4_K or Q6_K).
+    pub fn quantised_bytes(&self) -> u64 {
+        self.quantised_bytes
     }
 
     /// Bytes of device DRAM holding the key/value cache of every layer.
@@ -578,7 +589,17 @@ mod tests {
         );
         assert_eq!(layout.reserve_vector(1), 64 + 512 + 64 + 576);
         assert_eq!(layout.bytes, 64 + 512 + 64 + 576 + 64);
-        assert_eq!(layout.q8_0_bytes, 544);
+        assert_eq!(layout.quantised_bytes, 544);
+        // 16 x 256 in Q4_K and in Q6_K: one group of super-blocks each.
+        assert_eq!(
+            layout.reserve_matrix(MatrixFormat::Q4_K, 16, 256),
+            DeviceMatrix::q4_k(1280)
+        );
+        assert_eq!(
+            layout.reserve_matrix(MatrixFormat::Q6_K, 16, 256),
+            DeviceMatrix::q6_k(1280 + 2304)
+        );
+        assert_eq!(layout.quantised_bytes, 544 + 2304 + 3360);
     }
 
     #[test]

@@ -8,18 +8,35 @@
 //! - F32 and F16, one element per block;
 //! - BF16, the upper half of an IEEE 754 single-precision number;
 //! - Q8_0, blocks of 32 elements stored as an f16 scale `d` followed by 32
-//!   signed bytes `q`, each element being `d * q`.
+//!   signed bytes `q`, each element being `d * q`;
+//! - Q4_K, super-blocks of 256 elements in 144 bytes: f16 factors `d` and
+//!   `dmin`, twelve bytes of 6-bit scales `sc` and minima `m` for eight
+//!   sub-blocks of 32, and 4-bit values `q`, each element being `d sc q -
+//!   dmin m`;
+//! - Q6_K, super-blocks of 256 elements in 210 bytes: 6-bit values `q` (low
+//!   nibbles, then high bit pairs), sixteen signed 8-bit scales `sc` for
+//!   groups of 16 and an f16 factor `d`, each element being `d sc (q - 32)`.
 //!
-//! The k-quantised formats (Q4_K, Q6_K) are added with the first model that
-//! uses them.
+//! The k-quantised elements are evaluated in f32 in the order of llama.cpp
+//! (`dequantize_row_q4_K`, `dequantize_row_q6_K`).
 
 use crate::gguf::GgmlType;
+use et_llm::decode::q4_k_scale_min;
 
 /// Number of elements in a Q8_0 block.
 pub const Q8_0_BLOCK_ELEMENTS: usize = 32;
 
 /// Bytes of a Q8_0 block: an f16 scale and 32 signed bytes.
 pub const Q8_0_BLOCK_BYTES: usize = 2 + Q8_0_BLOCK_ELEMENTS;
+
+/// Number of elements in a Q4_K or Q6_K super-block.
+pub const K_QUANT_BLOCK_ELEMENTS: usize = 256;
+
+/// Bytes of a Q4_K super-block.
+pub const Q4_K_BLOCK_BYTES: usize = 144;
+
+/// Bytes of a Q6_K super-block.
+pub const Q6_K_BLOCK_BYTES: usize = 210;
 
 /// A weight format that the host can convert to f32.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +45,10 @@ pub enum HostFormat {
     F16,
     Bf16,
     Q8_0,
+    #[allow(non_camel_case_types)]
+    Q4_K,
+    #[allow(non_camel_case_types)]
+    Q6_K,
 }
 
 impl HostFormat {
@@ -38,6 +59,8 @@ impl HostFormat {
             GgmlType::F16 => Some(Self::F16),
             GgmlType::BF16 => Some(Self::Bf16),
             GgmlType::Q8_0 => Some(Self::Q8_0),
+            GgmlType::Q4_K => Some(Self::Q4_K),
+            GgmlType::Q6_K => Some(Self::Q6_K),
             _ => None,
         }
     }
@@ -47,6 +70,7 @@ impl HostFormat {
         match self {
             Self::F32 | Self::F16 | Self::Bf16 => 1,
             Self::Q8_0 => Q8_0_BLOCK_ELEMENTS,
+            Self::Q4_K | Self::Q6_K => K_QUANT_BLOCK_ELEMENTS,
         }
     }
 
@@ -56,6 +80,8 @@ impl HostFormat {
             Self::F32 => 4,
             Self::F16 | Self::Bf16 => 2,
             Self::Q8_0 => Q8_0_BLOCK_BYTES,
+            Self::Q4_K => Q4_K_BLOCK_BYTES,
+            Self::Q6_K => Q6_K_BLOCK_BYTES,
         }
     }
 
@@ -96,6 +122,76 @@ pub fn bf16_to_f32(bits: u16) -> f32 {
 
 fn read_u16(bytes: &[u8], index: usize) -> u16 {
     u16::from_le_bytes([bytes[2 * index], bytes[2 * index + 1]])
+}
+
+/// Converts the Q4_K super-block `block` to `output` (llama.cpp
+/// `dequantize_row_q4_K`).
+fn dequantise_q4_k_block(
+    block: &[u8; Q4_K_BLOCK_BYTES],
+    output: &mut [f32; K_QUANT_BLOCK_ELEMENTS],
+) {
+    let d = f16_to_f32(read_u16(block, 0));
+    let dmin = f16_to_f32(read_u16(block, 1));
+    let scales = &block[4..16];
+    for chunk in 0..4 {
+        let quants = &block[16 + 32 * chunk..48 + 32 * chunk];
+        for half in 0..2 {
+            let (scale, minimum) = q4_k_scale_min(scales, 2 * chunk + half);
+            let (factor, offset) = (d * f32::from(scale), dmin * f32::from(minimum));
+            for (lane, &byte) in quants.iter().enumerate() {
+                let quant = if half == 0 { byte & 0xf } else { byte >> 4 };
+                output[64 * chunk + 32 * half + lane] = factor * f32::from(quant) - offset;
+            }
+        }
+    }
+}
+
+/// Converts the Q6_K super-block `block` to `output` (llama.cpp
+/// `dequantize_row_q6_K`).
+fn dequantise_q6_k_block(
+    block: &[u8; Q6_K_BLOCK_BYTES],
+    output: &mut [f32; K_QUANT_BLOCK_ELEMENTS],
+) {
+    let d = f16_to_f32(read_u16(block, 104));
+    for half in 0..2 {
+        let low = &block[64 * half..64 * half + 64];
+        let high = &block[128 + 32 * half..160 + 32 * half];
+        let scales = &block[192 + 8 * half..200 + 8 * half];
+        for lane in 0..32 {
+            let bits = high[lane];
+            let quants = [
+                (low[lane] & 0xf) | (bits & 3) << 4,
+                (low[lane + 32] & 0xf) | (bits >> 2 & 3) << 4,
+                (low[lane] >> 4) | (bits >> 4 & 3) << 4,
+                (low[lane + 32] >> 4) | (bits >> 6 & 3) << 4,
+            ];
+            for (quarter, &quant) in quants.iter().enumerate() {
+                let scale = f32::from(scales[lane / 16 + 2 * quarter] as i8);
+                let value = (i32::from(quant) - 32) as f32;
+                output[128 * half + 32 * quarter + lane] = d * scale * value;
+            }
+        }
+    }
+}
+
+/// Converts super-block `block` of the k-quantised `row` to `output`.
+fn dequantise_k_quant_block(
+    format: HostFormat,
+    row: &[u8],
+    block: usize,
+    output: &mut [f32; K_QUANT_BLOCK_ELEMENTS],
+) {
+    match format {
+        HostFormat::Q4_K => {
+            let bytes = &row.as_chunks::<Q4_K_BLOCK_BYTES>().0[block];
+            dequantise_q4_k_block(bytes, output);
+        }
+        HostFormat::Q6_K => {
+            let bytes = &row.as_chunks::<Q6_K_BLOCK_BYTES>().0[block];
+            dequantise_q6_k_block(bytes, output);
+        }
+        other => unreachable!("{other:?} is not k-quantised"),
+    }
 }
 
 /// Converts one row in `format` to f32, writing `output.len()` elements.
@@ -139,6 +235,12 @@ pub fn dequantise_row(format: HostFormat, row: &[u8], output: &mut [f32]) {
                 for (element, &quantised) in elements.iter_mut().zip(&block[2..]) {
                     *element = scale * f32::from(quantised as i8);
                 }
+            }
+        }
+        HostFormat::Q4_K | HostFormat::Q6_K => {
+            let blocks = output.as_chunks_mut::<K_QUANT_BLOCK_ELEMENTS>().0;
+            for (block, elements) in blocks.iter_mut().enumerate() {
+                dequantise_k_quant_block(format, row, block, elements);
             }
         }
     }
@@ -193,6 +295,18 @@ pub fn dot_row(format: HostFormat, row: &[u8], input: &[f32]) -> f32 {
                 scale * partial.iter().sum::<f32>()
             })
             .sum(),
+        HostFormat::Q4_K | HostFormat::Q6_K => {
+            let mut weights = [0.0_f32; K_QUANT_BLOCK_ELEMENTS];
+            let mut partial = [0.0_f32; 8];
+            let blocks = input.as_chunks::<K_QUANT_BLOCK_ELEMENTS>().0;
+            for (block, inputs) in blocks.iter().enumerate() {
+                dequantise_k_quant_block(format, row, block, &mut weights);
+                for (lane, (weight, x)) in weights.iter().zip(inputs).enumerate() {
+                    partial[lane % 8] += weight * x;
+                }
+            }
+            partial.iter().sum()
+        }
     }
 }
 
@@ -227,7 +341,14 @@ mod tests {
         assert_eq!(HostFormat::Q8_0.row_bytes(64), Some(68));
         assert_eq!(HostFormat::Q8_0.row_bytes(48), None);
         assert_eq!(HostFormat::F16.row_bytes(7), Some(14));
-        assert_eq!(HostFormat::from_ggml(GgmlType::Q4_K), None);
+        assert_eq!(
+            HostFormat::from_ggml(GgmlType::Q4_K),
+            Some(HostFormat::Q4_K)
+        );
+        assert_eq!(HostFormat::Q4_K.row_bytes(512), Some(288));
+        assert_eq!(HostFormat::Q6_K.row_bytes(512), Some(420));
+        assert_eq!(HostFormat::Q6_K.row_bytes(128), None);
+        assert_eq!(HostFormat::from_ggml(GgmlType(13)), None);
     }
 
     /// Encodes a Q8_0 row from scales and quantised values.
@@ -260,6 +381,58 @@ mod tests {
         let input: Vec<f32> = (0..64).map(|index| (index % 5) as f32 - 2.0).collect();
         let expected: f32 = values.iter().zip(&input).map(|(w, x)| w * x).sum();
         assert_eq!(dot_row(HostFormat::Q8_0, &row, &input), expected);
+    }
+
+    /// Fills `bytes` from a linear congruential generator seeded with `seed`.
+    fn pseudo_random_bytes(seed: u64, bytes: &mut [u8]) {
+        let mut state = seed;
+        for byte in bytes {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            *byte = (state >> 56) as u8;
+        }
+    }
+
+    #[test]
+    fn dequantises_and_multiplies_k_quants() {
+        let input: Vec<f32> = (0..512).map(|index| (index % 7) as f32 - 3.0).collect();
+        for (format, block_bytes) in [
+            (HostFormat::Q4_K, Q4_K_BLOCK_BYTES),
+            (HostFormat::Q6_K, Q6_K_BLOCK_BYTES),
+        ] {
+            let mut row = vec![0_u8; 2 * block_bytes];
+            pseudo_random_bytes(block_bytes as u64, &mut row);
+            // Finite factors: d = 0.125 (0x3000) and, for Q4_K, dmin = 0.25
+            // (0x3400) in the first super-block; d = -0.5 (0xb800) and dmin =
+            // -1 (0xbc00) in the second.
+            for (block, factor) in [0x3000_u16, 0xb800].into_iter().enumerate() {
+                let start = block * block_bytes;
+                let factor_offset = if format == HostFormat::Q4_K { 0 } else { 208 };
+                row[start + factor_offset..start + factor_offset + 2]
+                    .copy_from_slice(&factor.to_le_bytes());
+                if format == HostFormat::Q4_K {
+                    row[start + 2..start + 4].copy_from_slice(&(factor ^ 0x0400).to_le_bytes());
+                }
+            }
+            let mut values = [0.0_f32; 512];
+            dequantise_row(format, &row, &mut values);
+            for (index, &value) in values.iter().enumerate() {
+                let block = &row[index / 256 * block_bytes..][..block_bytes];
+                let expected = match format {
+                    HostFormat::Q4_K => {
+                        et_llm::decode::q4_k_block_value(block.try_into().unwrap(), index % 256)
+                    }
+                    _ => et_llm::decode::q6_k_block_value(block.try_into().unwrap(), index % 256),
+                };
+                assert_eq!(value, expected, "{format:?} element {index}");
+            }
+            let mut partial = [0.0_f32; 8];
+            for (lane, (weight, x)) in values.iter().zip(&input).enumerate() {
+                partial[lane % 8] += weight * x;
+            }
+            assert_eq!(dot_row(format, &row, &input), partial.iter().sum::<f32>());
+        }
     }
 
     #[test]
