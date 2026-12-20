@@ -313,10 +313,68 @@ may recover part of it.
 ### 4. Quantised weights and an 8B model
 
 - [ ] Q8_0 matrix-vector product, dequantising in the kernel.
+      Implemented (et-llm 0.6.0, unreleased: `MATVEC_Q8_0`,
+      `pack_q8_0_matrix`; `et-llama generate` keeps Q8_0 matrices, with
+      `--f16-weights` for the former conversion), awaiting verification and
+      measurement on aifoundry3. The weights of Qwen2.5 0.5B fall from about
+      988 MB to about 525 MB per token, so that the products should take
+      about half their present 8.9M cycles per token.
 - [ ] Q4_K and Q6_K (the formats of Q4_K_M files).
 - [ ] Llama 3.1 8B Q4_K_M, measured against its 27.7 tokens/s ceiling.
+- [ ] The dense Qwen3 models (0.6B to 8B): RMSNorm of each query and key
+      head before RoPE, and no bias on the QKV product.
 
-### 5. Prompt processing
+### 5. Mixture of experts: Qwen3-30B-A3B
+
+A first mixture-of-experts model with conventional attention, so that expert
+routing is proved apart from the new layer types of Qwen 4. In each of its 48
+layers, 8 of 128 experts (intermediate size 768) are chosen per token;
+attention has 32 query and 4 key/value heads of dimension 128. About 3.3B of
+its 30.5B parameters are active per token; the Q4_K_M file, about 19 GB, fits
+in the 32 GB of the device.
+
+- [ ] Router: the gating product (2048 x 128), top-8 selection and softmax,
+      on the device, so that no phase of the program waits for the host.
+- [ ] Expert products: gate/up and down products over the chosen experts in
+      one phase each, the expert weights located from the routing at their
+      fixed stride in the GGUF tensors, and their outputs combined with the
+      routing weights.
+- [ ] Host reference and GGUF loading for `qwen3moe`; agreement with
+      llama.cpp.
+- [ ] Measured against its bandwidth ceiling (about 2 GB of Q4_K_M weights
+      read per token).
+
+### 6. Hybrid attention: Qwen4-35B-A3B
+
+The first open-weight Qwen 4 model (December 2026), a widely followed
+release. 40 layers, in ten repeats of three Gated DeltaNet (linear
+attention) layers followed by one Qwen Sparse Attention layer, each followed
+by a mixture of 256 experts (8 routed and 1 shared, intermediate size 512);
+hidden size 2048, vocabulary 248,320. 35B parameters with 3B active per
+token, plus a 20B n-gram embedding and a 2B multi-token prediction module.
+
+- [ ] Gated DeltaNet decoding step: the short causal convolution (kernel 4),
+      normalised queries and keys, the delta-rule update of a 128 x 128 f32
+      state per value head (32 heads; about 63 MB over 30 layers), and the
+      gated RMSNorm of the output.
+- [ ] Sparse attention layers: 16 query and 2 key/value heads of dimension
+      256, RoPE on 64 of the 256 dimensions (`ROPE_APPEND` accepts both
+      already), and the sigmoid output gate. Below the indexer budget of 2048
+      tokens every token is selected, so dense attention is exact; the
+      indexer itself follows for longer contexts.
+- [ ] The residual stream of 4 branches with a bottleneck of rank 256,
+      formulated from the reference implementation.
+- [ ] The n-gram (bigram and trigram) embedding at layer 2. Its table, about
+      11 GB even at 4 bits, would not fit beside the 21 GB of Q4_K_M weights,
+      so it stays on the host and the rows of each token are sent to the
+      device. The multi-token prediction module is omitted.
+- [ ] Tokeniser for the new vocabulary, host reference and GGUF loading;
+      agreement with llama.cpp.
+- [ ] Measured against its bandwidth ceiling (about 1.8 GB of Q4_K_M
+      weights read per token), and the power of the device measured on
+      aifoundry3, for tokens per second per watt.
+
+### 7. Prompt processing
 
 - [ ] Matrix-matrix products on the tensor unit: FMA16A32 for f16, IMA8A32
       for int8 (encodings already in `et_kernel::tensor_encoding`).
@@ -325,7 +383,7 @@ may recover part of it.
       chunked prompts. The current kernel requires `seq_q == seq_kv` under
       causal masking.
 
-### 6. Application
+### 8. Application
 
 - [ ] Sampler: temperature, top-k, top-p, repetition penalty, seed.
 - [ ] Chat templates from `tokenizer.chat_template`, rendered with

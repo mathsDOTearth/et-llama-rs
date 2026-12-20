@@ -28,6 +28,7 @@ use rayon::prelude::*;
 
 use crate::gguf::MetadataValue;
 use crate::model::{ModelConfig, ModelConfigError, OUTPUT_TENSOR, TOKEN_EMBEDDING_TENSOR};
+use crate::quantisation::HostFormat;
 use crate::weights::{Matrix, ModelWeights, WeightsError};
 
 /// Default base frequency of the rotary position embedding.
@@ -144,6 +145,12 @@ pub enum WeightRounding {
     /// accumulated in f64, so that the result differs from the device's only
     /// by the device's f32 accumulation.
     F16,
+    /// Each weight of a Q8_0 matrix is used as stored, and each weight of
+    /// any other matrix is rounded as by [`WeightRounding::F16`], as the
+    /// device holds them when it keeps Q8_0 matrices
+    /// ([`MatrixStorage::Q8_0WherePossible`](crate::device::MatrixStorage::Q8_0WherePossible)).
+    /// Every product is accumulated in f64.
+    F16ExceptQ8_0,
 }
 
 /// Weights of one transformer layer.
@@ -413,25 +420,34 @@ impl ReferenceModel {
     fn multiply(&self, matrix: &Matrix, input: &[f32], output: &mut [f32]) {
         debug_assert_eq!(input.len(), matrix.input_length);
         debug_assert_eq!(output.len(), matrix.output_length);
-        let rounding = self.weight_rounding;
+        // None: the stored weights, accumulated in f32; Some(round): the
+        // weights, rounded to f16 if `round`, accumulated in f64.
+        let rounded_to_f16 = match self.weight_rounding {
+            WeightRounding::Exact => None,
+            WeightRounding::F16 => Some(true),
+            WeightRounding::F16ExceptQ8_0 => Some(matrix.format != HostFormat::Q8_0),
+        };
         output
             .par_chunks_mut(ROWS_PER_TASK)
             .enumerate()
             .for_each(|(chunk, values)| {
-                let mut row_weights = match rounding {
-                    WeightRounding::Exact => Vec::new(),
-                    WeightRounding::F16 => vec![0.0; matrix.input_length],
+                let mut row_weights = match rounded_to_f16 {
+                    None => Vec::new(),
+                    Some(_) => vec![0.0; matrix.input_length],
                 };
                 for (offset, value) in values.iter_mut().enumerate() {
                     let row = chunk * ROWS_PER_TASK + offset;
-                    *value = match rounding {
-                        WeightRounding::Exact => matrix.dot_row(&self.weights, row, input),
-                        WeightRounding::F16 => {
+                    *value = match rounded_to_f16 {
+                        None => matrix.dot_row(&self.weights, row, input),
+                        Some(round) => {
                             matrix.dequantise_row(&self.weights, row, &mut row_weights);
                             row_weights
                                 .iter()
                                 .zip(input)
-                                .map(|(&weight, &x)| f64::from(f16_round(weight)) * f64::from(x))
+                                .map(|(&weight, &x)| {
+                                    let weight = if round { f16_round(weight) } else { weight };
+                                    f64::from(weight) * f64::from(x)
+                                })
                                 .sum::<f64>() as f32
                         }
                     };

@@ -17,7 +17,7 @@
 
 use std::path::PathBuf;
 
-use et_llama::device::DeviceModel;
+use et_llama::device::{DeviceModel, MatrixStorage};
 use et_llama::reference::{ReferenceModel, WeightRounding, greedy};
 use et_llama::tokeniser::{TokenId, Tokeniser};
 use et_llama::weights::ModelWeights;
@@ -69,10 +69,12 @@ fn qwen2_reference_with_f16_weights_generates() {
     assert!(text.starts_with(" Paris."), "{text:?}");
 }
 
-/// The device and the f16-rounded host reference evaluate the same tokens;
-/// their logits must agree closely and their greedy choices must agree
-/// wherever the host's choice is not a near tie. The device evaluates the
-/// sequence once with each schedule.
+/// The device and the host reference, with the weights rounded as the
+/// device holds them, evaluate the same tokens; their logits must agree
+/// closely and their greedy choices must agree wherever the host's choice is
+/// not a near tie. The device evaluates the sequence with the Q8_0 matrices
+/// kept in Q8_0, under each schedule, and with every matrix converted to
+/// f16, under the program schedule.
 #[test]
 fn qwen2_device_agrees_with_reference() {
     let (Some(model_path), Some(kernel_path)) = (
@@ -84,7 +86,6 @@ fn qwen2_device_agrees_with_reference() {
     let device_index = std::env::var("ET_LLAMA_DEVICE").ok().map_or(0, |index| {
         index.parse().expect("ET_LLAMA_DEVICE is an index")
     });
-    let (model, tokeniser) = load_qwen2(&model_path, WeightRounding::F16);
     let device = Device::open(device_index).expect("device opens");
     let kernel = device
         .load_kernel(&std::fs::read(&kernel_path).expect("kernel image reads"))
@@ -97,16 +98,62 @@ fn qwen2_device_agrees_with_reference() {
         .min(63);
 
     let generate_count = 24;
-    let prompt = tokeniser.encode("The capital of France is", true, false);
-    let capacity = prompt.len() + generate_count;
-    let mut on_device =
-        DeviceModel::upload(&model, &device, &kernel, n_shires, capacity).expect("upload");
-    for schedule in [DecodeSchedule::Program, DecodeSchedule::Launches] {
+    for (storage, rounding, schedules) in [
+        (
+            MatrixStorage::Q8_0WherePossible,
+            WeightRounding::F16ExceptQ8_0,
+            &[DecodeSchedule::Program, DecodeSchedule::Launches][..],
+        ),
+        (
+            MatrixStorage::F16,
+            WeightRounding::F16,
+            &[DecodeSchedule::Program][..],
+        ),
+    ] {
+        let (model, tokeniser) = load_qwen2(&model_path, rounding);
+        let prompt = tokeniser.encode("The capital of France is", true, false);
+        let capacity = prompt.len() + generate_count;
+        let mut on_device =
+            DeviceModel::upload(&model, &device, &kernel, n_shires, capacity, storage)
+                .expect("upload");
+        eprintln!(
+            "{storage:?}: {} of {} weight bytes in Q8_0",
+            on_device.q8_0_bytes(),
+            on_device.weight_bytes()
+        );
+        if storage == MatrixStorage::Q8_0WherePossible {
+            assert!(
+                on_device.q8_0_bytes() > 0,
+                "the Q8_0 model kept no Q8_0 matrix"
+            );
+        }
+        check_schedules(
+            &model,
+            &tokeniser,
+            &mut on_device,
+            &prompt,
+            generate_count,
+            schedules,
+        );
+    }
+}
+
+/// Runs [`check_agreement`] under each of `schedules`, and checks the launch
+/// counts of each.
+fn check_schedules<Tr: et_soc1::transport::Transport>(
+    model: &ReferenceModel,
+    tokeniser: &Tokeniser,
+    on_device: &mut DeviceModel<'_, Tr>,
+    prompt: &[TokenId],
+    generate_count: usize,
+    schedules: &[DecodeSchedule],
+) {
+    for &schedule in schedules {
         eprintln!("schedule {schedule:?}");
         on_device.reset();
         on_device.set_schedule(schedule);
         on_device.clear_profile().expect("profile clears");
-        check_agreement(&model, &tokeniser, &mut on_device, &prompt, generate_count);
+        check_agreement(model, tokeniser, on_device, prompt, generate_count);
         // Under the program schedule each position is one launch.
         let profile = on_device.profile().expect("profile reads");
         let programs = profile.total(DecodeOperator::Program).launches;

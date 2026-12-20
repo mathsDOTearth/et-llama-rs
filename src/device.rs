@@ -1,8 +1,9 @@
 //! Token generation on the ET-SoC-1 with the single-token decoding operators
 //! of et-llm (the `decode-rs` kernel image of `et-llm-k-rs`).
 //!
-//! [`DeviceModel::upload`] converts the weights of a [`ReferenceModel`] to f16
-//! and places them in device DRAM, then evaluates one sequence a token at a
+//! [`DeviceModel::upload`] places the weights of a [`ReferenceModel`] in
+//! device DRAM, Q8_0 matrices as stored and others converted to f16 (see
+//! [`MatrixStorage`]), then evaluates one sequence a token at a
 //! time, with its key/value cache held on the device. The launches of each
 //! token are those of an [`et_llm::decoder::Decoder`]: in every layer, RMS
 //! normalisation, the QKV product, the rotary embedding with the cache
@@ -20,12 +21,19 @@
 //!
 //! # Precision
 //!
-//! The weights of the matrix-vector products are rounded to f16, subnormal
-//! results being flushed to zero; activations, norm weights, biases and the
-//! cache are f32. The host reference with
-//! [`WeightRounding::F16`](crate::reference::WeightRounding::F16) rounds the
-//! weights identically, so that the two differ only in the order of
-//! accumulation and in the evaluation of the exponential function.
+//! The weights of a product whose matrices are all Q8_0 are kept in Q8_0
+//! and used exactly (the operator `MATVEC_Q8_0`); the weights of every other
+//! product are rounded to f16, subnormal results being flushed to zero.
+//! Activations, norm weights, biases and the cache are f32. The host
+//! reference with
+//! [`WeightRounding::F16ExceptQ8_0`](crate::reference::WeightRounding::F16ExceptQ8_0)
+//! treats the weights identically (and with
+//! [`WeightRounding::F16`](crate::reference::WeightRounding::F16) when every
+//! matrix is converted, [`MatrixStorage::F16`]), so that the two differ
+//! only in the order of accumulation and in the evaluation of the
+//! exponential function. A product that concatenates matrices of
+//! differing formats, of which some are Q8_0, is converted to f16, and
+//! there the reference uses the Q8_0 weights unrounded.
 //!
 //! # Memory
 //!
@@ -37,15 +45,17 @@
 
 use std::fmt;
 
-use et_llm::abi::{DECODE_BLOCK, f16_matrix_bytes};
+use et_llm::abi::{DECODE_BLOCK, Q8_0_BLOCK_COLUMNS};
 use et_llm::decode::{
-    DecodeLauncher, HeadShape, LaunchProfile, RopeStyle, pack_f16_matrix, rope_table,
+    DecodeLauncher, DeviceMatrix, HeadShape, LaunchProfile, MatrixFormat, RopeStyle,
+    pack_f16_matrix, pack_q8_0_matrix, rope_table,
 };
 use et_llm::decoder::{DecodeSchedule, Decoder, DecoderLayer, DecoderShape, DecoderWeights};
 use et_soc1::transport::Transport;
 use et_soc1::{Device, DeviceRegion, LoadedKernel};
 use rayon::prelude::*;
 
+use crate::quantisation::HostFormat;
 use crate::reference::{self, ReferenceError, ReferenceModel};
 use crate::weights::{Matrix, ModelWeights};
 
@@ -98,17 +108,45 @@ impl From<ReferenceError> for DeviceError {
     }
 }
 
+/// Storage of the weight matrices on the device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MatrixStorage {
+    /// The matrices of a product are kept in Q8_0 when every one of them is
+    /// Q8_0 in the model file; the others are converted to f16.
+    #[default]
+    Q8_0WherePossible,
+    /// Every matrix is converted to f16.
+    F16,
+}
+
+impl MatrixStorage {
+    /// The device format of the product of the concatenation of
+    /// `matrices`.
+    fn format(self, matrices: &[&Matrix]) -> MatrixFormat {
+        let all_q8_0 = matrices.iter().all(|matrix| {
+            matrix.format == HostFormat::Q8_0
+                && matrix
+                    .input_length
+                    .is_multiple_of(Q8_0_BLOCK_COLUMNS as usize)
+        });
+        match self {
+            MatrixStorage::Q8_0WherePossible if all_q8_0 => MatrixFormat::Q8_0,
+            _ => MatrixFormat::F16,
+        }
+    }
+}
+
 /// `layer` with every weight offset increased by `base`; the cache
 /// addresses are unchanged.
 fn rebased(layer: DecoderLayer, base: u64) -> DecoderLayer {
     DecoderLayer {
         attention_norm: base + layer.attention_norm,
-        qkv: base + layer.qkv,
+        qkv: layer.qkv.offset(base),
         qkv_bias: layer.qkv_bias.map(|offset| base + offset),
-        attention_output: base + layer.attention_output,
+        attention_output: layer.attention_output.offset(base),
         feed_forward_norm: base + layer.feed_forward_norm,
-        gate_up: base + layer.gate_up,
-        down: base + layer.down,
+        gate_up: layer.gate_up.offset(base),
+        down: layer.down.offset(base),
         ..layer
     }
 }
@@ -118,6 +156,8 @@ fn rebased(layer: DecoderLayer, base: u64) -> DecoderLayer {
 #[derive(Default)]
 struct WeightLayout {
     bytes: u64,
+    /// Bytes of the matrices held in Q8_0.
+    q8_0_bytes: u64,
 }
 
 impl WeightLayout {
@@ -131,8 +171,17 @@ impl WeightLayout {
         self.reserve(length as u64 * 4)
     }
 
-    fn reserve_matrix(&mut self, rows: usize, cols: usize) -> u64 {
-        self.reserve(f16_matrix_bytes(rows as u32, cols as u32))
+    /// Reserves a `rows x cols` matrix in `format`; returns it at its
+    /// offset.
+    fn reserve_matrix(&mut self, format: MatrixFormat, rows: usize, cols: usize) -> DeviceMatrix {
+        let bytes = format.matrix_bytes(rows as u32, cols as u32);
+        if format == MatrixFormat::Q8_0 {
+            self.q8_0_bytes += bytes;
+        }
+        DeviceMatrix {
+            address: self.reserve(bytes),
+            format,
+        }
     }
 }
 
@@ -143,6 +192,7 @@ pub struct DeviceModel<'a, Tr: Transport> {
     device: &'a Device<Tr>,
     decoder: Decoder<'a, Tr>,
     weight_bytes: u64,
+    q8_0_bytes: u64,
     capacity: usize,
     position: usize,
     embedding: Vec<f32>,
@@ -161,38 +211,50 @@ fn whole_blocks(name: &str, value: usize) -> Result<u32, DeviceError> {
         })
 }
 
-/// Converts the rows of `matrices`, which share one column count, to the f16
-/// layout of the decoding operators and writes them consecutively from
-/// `address`. Each matrix has a multiple of [`DECODE_BLOCK`] rows, so that
-/// the concatenation of the packed matrices is the packed concatenation.
-fn upload_f16_rows<Tr: Transport>(
+/// Writes the rows of `matrices`, which share one column count, in the
+/// layout of `destination`'s format, consecutively from its address: Q8_0
+/// blocks as stored, for Q8_0 matrices, or converted to f16. Each matrix has
+/// a multiple of [`DECODE_BLOCK`] rows, and both layouts place each group
+/// of [`DECODE_BLOCK`] rows contiguously, so that the concatenation of the
+/// packed matrices is the packed concatenation.
+fn upload_rows<Tr: Transport>(
     device: &Device<Tr>,
     weights: &ModelWeights,
     matrices: &[&Matrix],
-    address: u64,
+    destination: DeviceMatrix,
 ) -> Result<(), DeviceError> {
     let block = DECODE_BLOCK as usize;
+    let format = destination.format;
     let cols = matrices[0].input_length;
     let mut rows_written = 0;
     for matrix in matrices {
         debug_assert_eq!(matrix.input_length, cols);
         debug_assert!(matrix.output_length.is_multiple_of(block));
+        debug_assert!(format == MatrixFormat::F16 || matrix.format == HostFormat::Q8_0);
         for first_row in (0..matrix.output_length).step_by(UPLOAD_ROWS) {
             let end_row = (first_row + UPLOAD_ROWS).min(matrix.output_length);
             let group_rows: Vec<usize> = (first_row..end_row).step_by(block).collect();
             let groups = group_rows
                 .into_par_iter()
-                .map(|group_row| {
-                    let mut values = vec![0.0_f32; block * cols];
-                    for (offset, row_values) in values.chunks_exact_mut(cols).enumerate() {
-                        matrix.dequantise_row(weights, group_row + offset, row_values);
+                .map(|group_row| match format {
+                    MatrixFormat::F16 => {
+                        let mut values = vec![0.0_f32; block * cols];
+                        for (offset, row_values) in values.chunks_exact_mut(cols).enumerate() {
+                            matrix.dequantise_row(weights, group_row + offset, row_values);
+                        }
+                        let words = pack_f16_matrix(DECODE_BLOCK, cols as u32, &values)?;
+                        Ok(words.iter().flat_map(|word| word.to_le_bytes()).collect())
                     }
-                    pack_f16_matrix(DECODE_BLOCK, cols as u32, &values)
+                    MatrixFormat::Q8_0 => {
+                        let tensor: Vec<u8> = (group_row..group_row + block)
+                            .flat_map(|row| matrix.row(weights, row).iter().copied())
+                            .collect();
+                        pack_q8_0_matrix(DECODE_BLOCK, cols as u32, &tensor)
+                    }
                 })
-                .collect::<Result<Vec<Vec<u32>>, _>>()?;
-            let destination =
-                address + f16_matrix_bytes((rows_written + first_row) as u32, cols as u32);
-            device.upload_slice(&groups.concat(), destination)?;
+                .collect::<Result<Vec<Vec<u8>>, _>>()?;
+            let offset = format.matrix_bytes((rows_written + first_row) as u32, cols as u32);
+            device.upload_slice(&groups.concat(), destination.address + offset)?;
         }
         rows_written += matrix.output_length;
     }
@@ -200,10 +262,11 @@ fn upload_f16_rows<Tr: Transport>(
 }
 
 impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
-    /// Places the weights of `reference` on `device` and allocates a cache
-    /// of `capacity` positions (rounded up to a multiple of [`DECODE_BLOCK`]
-    /// on the device). `kernel` is the loaded `decode-rs` image, whose
-    /// operators run on shires `0 .. n_shires`.
+    /// Places the weights of `reference` on `device`, the matrices stored as
+    /// `storage` specifies, and allocates a cache of `capacity` positions
+    /// (rounded up to a multiple of [`DECODE_BLOCK`] on the device).
+    /// `kernel` is the loaded `decode-rs` image, whose operators run on
+    /// shires `0 .. n_shires`.
     ///
     /// The weights are converted on the host, in parallel; the model's
     /// [`WeightRounding`](crate::reference::WeightRounding) does not affect
@@ -220,6 +283,7 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         kernel: &'a LoadedKernel,
         n_shires: u32,
         capacity: usize,
+        storage: MatrixStorage,
     ) -> Result<Self, DeviceError> {
         let launcher = DecodeLauncher::new(device, kernel, n_shires)?;
         let config = reference.config();
@@ -288,7 +352,11 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         let rope_values = rope_table(&rope.inverse_frequencies, context);
         let rope_offset = layout.reserve_vector(rope_values.len());
         let output_norm_offset = layout.reserve_vector(e);
-        let output_offset = layout.reserve_matrix(vocabulary_size as usize, e);
+        let output = layout.reserve_matrix(
+            storage.format(&[reference.output()]),
+            vocabulary_size as usize,
+            e,
+        );
         let has_bias = |layer: &reference::Layer| {
             layer.query_bias.is_some() || layer.key_bias.is_some() || layer.value_bias.is_some()
         };
@@ -296,12 +364,20 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             .iter()
             .map(|layer| DecoderLayer {
                 attention_norm: layout.reserve_vector(e),
-                qkv: layout.reserve_matrix(qkv_length as usize, e),
+                qkv: layout.reserve_matrix(
+                    storage.format(&[&layer.query, &layer.key, &layer.value]),
+                    qkv_length as usize,
+                    e,
+                ),
                 qkv_bias: has_bias(layer).then(|| layout.reserve_vector(qkv_length as usize)),
-                attention_output: layout.reserve_matrix(e, attention_length as usize),
+                attention_output: layout.reserve_matrix(
+                    storage.format(&[&layer.attention_output]),
+                    e,
+                    attention_length as usize,
+                ),
                 feed_forward_norm: layout.reserve_vector(e),
-                gate_up: layout.reserve_matrix(2 * f, e),
-                down: layout.reserve_matrix(e, f),
+                gate_up: layout.reserve_matrix(storage.format(&[&layer.gate, &layer.up]), 2 * f, e),
+                down: layout.reserve_matrix(storage.format(&[&layer.down]), e, f),
                 key_cache: 0,
                 value_cache: 0,
             })
@@ -313,12 +389,13 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         let weights = reference.weights();
         device.upload_slice(&rope_values, base + rope_offset)?;
         device.upload_slice(reference.output_norm(), base + output_norm_offset)?;
-        upload_f16_rows(device, weights, &[reference.output()], base + output_offset)?;
+        let output = output.offset(base);
+        upload_rows(device, weights, &[reference.output()], output)?;
         let mut device_layers = Vec::with_capacity(layers.len());
         for (layer, offsets) in layers.iter().zip(&layer_offsets) {
             let mut placed = rebased(*offsets, base);
             device.upload_slice(&layer.attention_norm, placed.attention_norm)?;
-            upload_f16_rows(
+            upload_rows(
                 device,
                 weights,
                 &[&layer.query, &layer.key, &layer.value],
@@ -338,15 +415,15 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
                 }
                 device.upload_slice(&bias, address)?;
             }
-            upload_f16_rows(
+            upload_rows(
                 device,
                 weights,
                 &[&layer.attention_output],
                 placed.attention_output,
             )?;
             device.upload_slice(&layer.feed_forward_norm, placed.feed_forward_norm)?;
-            upload_f16_rows(device, weights, &[&layer.gate, &layer.up], placed.gate_up)?;
-            upload_f16_rows(device, weights, &[&layer.down], placed.down)?;
+            upload_rows(device, weights, &[&layer.gate, &layer.up], placed.gate_up)?;
+            upload_rows(device, weights, &[&layer.down], placed.down)?;
             placed.key_cache = device.alloc(shape.cache_bytes())?.addr;
             placed.value_cache = device.alloc(shape.cache_bytes())?.addr;
             device_layers.push(placed);
@@ -361,7 +438,7 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             },
             layers: device_layers,
             output_norm: base + output_norm_offset,
-            output: base + output_offset,
+            output,
         };
         let mut decoder = Decoder::new(launcher, decoder_shape, weights)?;
         decoder.set_schedule(DecodeSchedule::Program);
@@ -370,6 +447,7 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             device,
             decoder,
             weight_bytes: layout.bytes,
+            q8_0_bytes: layout.q8_0_bytes,
             capacity,
             position: 0,
             embedding: vec![0.0; e],
@@ -380,6 +458,11 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
     /// Bytes of device DRAM holding the weights and the rotary table.
     pub fn weight_bytes(&self) -> u64 {
         self.weight_bytes
+    }
+
+    /// Bytes of device DRAM holding the matrices kept in Q8_0.
+    pub fn q8_0_bytes(&self) -> u64 {
+        self.q8_0_bytes
     }
 
     /// Bytes of device DRAM holding the key/value cache of every layer.
@@ -476,9 +559,19 @@ mod tests {
     fn lays_out_aligned_tensors() {
         let mut layout = WeightLayout::default();
         assert_eq!(layout.reserve_vector(3), 0);
-        assert_eq!(layout.reserve_matrix(16, 16), 64);
+        assert_eq!(
+            layout.reserve_matrix(MatrixFormat::F16, 16, 16),
+            DeviceMatrix::f16(64)
+        );
         assert_eq!(layout.reserve_vector(16), 64 + 512);
-        assert_eq!(layout.bytes, 64 + 512 + 64);
+        // 16 x 32 in Q8_0: 544 bytes, padded to 576.
+        assert_eq!(
+            layout.reserve_matrix(MatrixFormat::Q8_0, 16, 32),
+            DeviceMatrix::q8_0(64 + 512 + 64)
+        );
+        assert_eq!(layout.reserve_vector(1), 64 + 512 + 64 + 576);
+        assert_eq!(layout.bytes, 64 + 512 + 64 + 576 + 64);
+        assert_eq!(layout.q8_0_bytes, 544);
     }
 
     #[test]
@@ -495,18 +588,19 @@ mod tests {
     fn rebasing_moves_weights_only() {
         let layer = DecoderLayer {
             attention_norm: 0,
-            qkv: 64,
+            qkv: DeviceMatrix::q8_0(64),
             qkv_bias: Some(128),
-            attention_output: 192,
+            attention_output: DeviceMatrix::f16(192),
             feed_forward_norm: 256,
-            gate_up: 320,
-            down: 384,
+            gate_up: DeviceMatrix::q8_0(320),
+            down: DeviceMatrix::q8_0(384),
             key_cache: 7,
             value_cache: 9,
         };
         let placed = rebased(layer, 0x1000);
         assert_eq!(placed.qkv_bias, Some(0x1080));
-        assert_eq!(placed.down, 0x1000 + 384);
+        assert_eq!(placed.down, DeviceMatrix::q8_0(0x1000 + 384));
+        assert_eq!(placed.attention_output, DeviceMatrix::f16(0x1000 + 192));
         assert_eq!((placed.key_cache, placed.value_cache), (7, 9));
     }
 }
