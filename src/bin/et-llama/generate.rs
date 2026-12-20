@@ -443,7 +443,7 @@ fn report_profile(
         per_token(profile.launches()),
         per_token(profile.cycles())
     );
-    for operator in DecodeOperator::ALL {
+    for &operator in DecodeOperator::ALL {
         let total = profile.total(operator);
         if total.launches == 0 {
             continue;
@@ -468,7 +468,7 @@ fn report_profile(
             per_token(profile.phases()),
             per_token(phase_cycles as u64)
         );
-        for operator in DecodeOperator::ALL {
+        for &operator in DecodeOperator::ALL {
             let total = profile.phase_total(operator);
             if total.phases == 0 {
                 continue;

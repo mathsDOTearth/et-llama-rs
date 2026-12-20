@@ -143,6 +143,8 @@ fn rebased(layer: DecoderLayer, base: u64) -> DecoderLayer {
         attention_norm: base + layer.attention_norm,
         qkv: layer.qkv.offset(base),
         qkv_bias: layer.qkv_bias.map(|offset| base + offset),
+        query_norm: layer.query_norm.map(|offset| base + offset),
+        key_norm: layer.key_norm.map(|offset| base + offset),
         attention_output: layer.attention_output.offset(base),
         feed_forward_norm: base + layer.feed_forward_norm,
         gate_up: layer.gate_up.offset(base),
@@ -251,6 +253,7 @@ fn upload_rows<Tr: Transport>(
                             .collect();
                         pack_q8_0_matrix(DECODE_BLOCK, cols as u32, &tensor)
                     }
+                    other => unreachable!("MatrixStorage::format chooses no {other:?} matrices"),
                 })
                 .collect::<Result<Vec<Vec<u8>>, _>>()?;
             let offset = format.matrix_bytes((rows_written + first_row) as u32, cols as u32);
@@ -370,6 +373,10 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
                     e,
                 ),
                 qkv_bias: has_bias(layer).then(|| layout.reserve_vector(qkv_length as usize)),
+                // The per-head query and key norms of Qwen3 are not yet read
+                // from the GGUF file.
+                query_norm: None,
+                key_norm: None,
                 attention_output: layout.reserve_matrix(
                     storage.format(&[&layer.attention_output]),
                     e,
@@ -590,6 +597,8 @@ mod tests {
             attention_norm: 0,
             qkv: DeviceMatrix::q8_0(64),
             qkv_bias: Some(128),
+            query_norm: Some(160),
+            key_norm: None,
             attention_output: DeviceMatrix::f16(192),
             feed_forward_norm: 256,
             gate_up: DeviceMatrix::q8_0(320),
@@ -599,6 +608,7 @@ mod tests {
         };
         let placed = rebased(layer, 0x1000);
         assert_eq!(placed.qkv_bias, Some(0x1080));
+        assert_eq!((placed.query_norm, placed.key_norm), (Some(0x10A0), None));
         assert_eq!(placed.down, DeviceMatrix::q8_0(0x1000 + 384));
         assert_eq!(placed.attention_output, DeviceMatrix::f16(0x1000 + 192));
         assert_eq!((placed.key_cache, placed.value_cache), (7, 9));

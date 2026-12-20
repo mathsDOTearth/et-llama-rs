@@ -332,10 +332,22 @@ may recover part of it.
       f16, also divides Q8_0 products too little: 896 x 896 takes 66.8 k
       cycles with 4 splits of 224 columns but 57.7 k with 14 of 64, and
       9728 x 896 149.5 k unsplit but 135.2 k with 3 splits of 320.
+      For et-llm 0.6.0: the kernel now loads one group of four columns
+      ahead, and the next block's scales at the end of each block
+      (awaiting measurement); the split policy is to be recalibrated from
+      the wider sweeps of the `decode` example once it is measured.
+      `MatrixFormat` and `DecodeOperator` become `#[non_exhaustive]` in the
+      same release, so that Q4_K, Q6_K and later operators can be added in
+      minor releases.
 - [ ] Q4_K and Q6_K (the formats of Q4_K_M files).
 - [ ] Llama 3.1 8B Q4_K_M, measured against its 27.7 tokens/s ceiling.
 - [ ] The dense Qwen3 models (0.6B to 8B): RMSNorm of each query and key
-      head before RoPE, and no bias on the QKV product.
+      head before RoPE, and no bias on the QKV product. The device side is
+      in et-llm 0.6.0 (`DecoderLayer::query_norm` and `key_norm`, and
+      `RMS_NORM` over several vectors); the QKV bias is already optional.
+      Remaining: reading `attn_q_norm` and `attn_k_norm` and the Qwen3
+      metadata from the GGUF file, the host reference, and a check against
+      llama.cpp.
 
 ### 5. Mixture of experts: Qwen3-30B-A3B
 
