@@ -42,8 +42,8 @@ and dependencies run one way only.
 
 | Component | Crate |
 |-----------|-------|
-| Generic transformer operators: matrix-vector products with quantised weights, RMSNorm, RoPE, SwiGLU, residual addition, key/value-cache append, decode and prefill attention | et-llm-rs (host launchers and ABI), et-llm-k-rs (kernels) |
-| Model-specific fused or persistent kernels, should milestone 3 call for them | et-llama-k-rs, in this repository, built from its own directory |
+| Generic transformer operators: matrix-vector products with quantised weights, RMSNorm, RoPE, SwiGLU, residual addition, key/value-cache append, decode and prefill attention; the decoding step, and programs that run it in one launch | et-llm-rs (host launchers and ABI), et-llm-k-rs (kernels) |
+| Model-specific kernels, should a later milestone call for them | et-llama-k-rs, in this repository, built from its own directory |
 | GGUF loading, tokeniser, model runtime, sampler, chat templates, HTTP server, demonstration programme | et-llama-rs (this crate) |
 
 While an operator is developed, the `[patch.crates-io]` section of
@@ -208,20 +208,34 @@ Milestone 3 is therefore the next gain.
       see below).
 - [x] Move the decoding step (the per-layer launch sequence) and the launch
       profile to et-llm-rs, as `et_llm::decoder` and
-      `et_llm::decode::LaunchProfile` (et-llm 0.5.0, unreleased; et-llama
-      patched to the local et-llm meanwhile), so that separate launches and a
-      persistent kernel share one definition of the sequence.
-- [ ] Fuse operators: RMSNorm into the following matrix-vector product, RoPE
-      and the cache append into the QKV product, SwiGLU into the gate/up
-      product. The residual addition is already fused into the output and
-      down products (milestone 2). This leaves about 4 launches per layer.
-- [ ] If launches remain too costly, a persistent kernel: one launch per
-      token (or per layer), its phases separated by a device-wide barrier.
-      That barrier is an SDK addition (et-k-rs 0.8.0): a counter and epoch in
-      L3, extending the flag protocol the attention kernel already uses.
+      `et_llm::decode::LaunchProfile` (et-llm 0.5.0), so that separate
+      launches and a persistent kernel share one definition of the sequence.
+- [x] A persistent kernel: one launch per token, logits included, its phases
+      separated by a device-wide barrier (et-llm 0.5.0, `PROGRAM`, operator
+      9, through `Decoder::step` with `DecodeSchedule::Program`; the default
+      of `et-llama generate`, with `--launches` for one launch per operator).
+      The barrier is in et-llm-k-rs rather than et-k-rs, and is built from
+      the shire synchronisation hardware rather than memory: a fast local
+      barrier in each shire, credits to collectors on shire 0, a second
+      local barrier among the collectors, and credits to release. The
+      counter and epoch in L3 first planned timed out intermittently on
+      hardware. Verified on aifoundry3, 2026-12-19; see below.
+- [x] `RMS_NORM` and `ROPE_APPEND` distributed over every worker rather than
+      worker 0 alone, with unchanged results (et-llm 0.5.0, verified on
+      aifoundry3, 2026-12-20).
+- [ ] ~~Fuse operators: RMSNorm into the following matrix-vector product,
+      RoPE and the cache append into the QKV product, SwiGLU into the
+      gate/up product.~~ Not pursued: with a phase costing about 1.5 k
+      cycles rather than a launch's 58 k or more, fusion would save about 96
+      phases, about 0.14 M of 11.4 M cycles per token (about 1%). Fusing
+      RMSNorm would not remove its reduction, which every worker of the
+      product would still compute; with the halves rotation of Qwen2, the
+      two elements of a rotated pair fall in row groups of different
+      workers; and SwiGLU is under 1% of the step. The residual addition is
+      already fused into the output and down products (milestone 2).
 
-The measurement decides between fusion alone and a persistent kernel, so it
-should precede most kernel work in milestone 4.
+The measurement decided between fusion alone and a persistent kernel, so it
+preceded the kernel work.
 
 Measured with the empty `null-rs` kernel on aifoundry3 (2026-12-19, 64-byte
 arguments, dependent launches with `BARRIER`):
@@ -257,6 +271,44 @@ approaches the 24.6 ms of work: about 26 to 27 ms, or 37 to 38 tokens/s,
 if each barrier costs a few thousand cycles. The persistent kernel is
 therefore the course for milestone 3, with queued launches as a fallback
 only.
+
+Measured with the persistent kernel on aifoundry3 (et-llm 0.5.0, 32 shires,
+Qwen2.5 0.5B, f16 weights):
+
+- The barrier costs about 800 cycles (512 on one shire; about 2.6 k when
+  values pass through memory between barriers), and a program phase about
+  1.3 k to 1.7 k cycles, against at least 58 k cycles for a separate launch.
+- One program per token (2026-12-19): 38.6 tokens/s in generation and 45.4
+  in the prompt, 16.2 M device cycles per token, against 21.3 and 21.7
+  tokens/s and 24.2 M cycles with one launch per operator. The difference
+  of 8.0 M cycles is 217 launches at about 37 k cycles each. Both schedules
+  give identical logits, and greedy decoding agrees with the host reference
+  on 15 of 15 choices.
+- With `RMS_NORM` and `ROPE_APPEND` on every worker (2026-12-20): 45.0
+  tokens/s in generation and 57.9 in the prompt, 11.4 M cycles per token;
+  `RMS_NORM` 22.8 k cycles per phase (from 53 k) and `ROPE_APPEND` 11.9 k
+  (from 86 k). The device executes for 97% of the wall-clock time, against
+  79% with launches.
+
+| Operator    | Phases per token | Cycles per token | Share | Cycles per phase |
+|-------------|------------------|------------------|-------|------------------|
+| MATVEC_F16  | 96               | 8.87 M           | 78.5% | 92 k             |
+| RMS_NORM    | 48               | 1.09 M           | 9.7%  | 22.8 k           |
+| ATTENTION   | 24               | 0.97 M           | 8.6%  | 40 k             |
+| ROPE_APPEND | 24               | 0.29 M           | 2.5%  | 11.9 k           |
+| SWIGLU      | 24               | 0.08 M           | 0.7%  | 3.4 k            |
+
+Each phase includes the barrier that follows it. The profile averages over
+every token evaluated, prompt tokens included, which apply no output
+projection.
+
+The matrix-vector products read about 988 MB of f16 weights per token at
+close to the measured DRAM ceiling, so the next substantial gain is fewer
+bytes per weight (milestone 4). Of the remainder, `RMS_NORM` still costs
+about 360 cycles per input line on each worker, probably because every
+worker evicts and refetches the same input lines from DRAM; invalidating
+device-written activations only as far as L3, or a two-level reduction,
+may recover part of it.
 
 ### 4. Quantised weights and an 8B model
 
