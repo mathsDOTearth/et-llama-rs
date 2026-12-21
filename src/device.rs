@@ -24,10 +24,14 @@
 //! The weights of a product whose matrices share one quantised format,
 //! Q8_0, Q4_K or Q6_K ([`shared_quantised_format`]), are kept in that
 //! format and used exactly (the operators `MATVEC_Q8_0`, `MATVEC_Q4_K` and
-//! `MATVEC_Q6_K`); the weights of every other product, including a
-//! concatenation of matrices of differing formats (in a Q4_K_M model, often
-//! the QKV product, whose value matrix is Q6_K in some layers), are rounded
-//! to f16, subnormal results being flushed to zero. Activations, norm
+//! `MATVEC_Q6_K`); the weights of every other product are rounded to f16,
+//! subnormal results being flushed to zero. The query, key and value
+//! matrices are products of their own in this sense: each keeps its format,
+//! and consecutive matrices of one format are packed as their concatenation
+//! and computed as one product, so that a layer of a Q4_K_M model whose
+//! value matrix is Q6_K and whose query and key matrices are Q4_K costs two
+//! products ([`et_llm::decoder::qkv_products`]). The gate and up matrices
+//! form one product, as f16 when their formats differ. Activations, norm
 //! weights, biases and the cache are f32. The host reference with
 //! [`WeightRounding::F16ExceptQuantised`](crate::reference::WeightRounding::F16ExceptQuantised)
 //! treats the weights of each product identically (and with
@@ -139,7 +143,9 @@ impl MatrixStorage {
 fn rebased(layer: DecoderLayer, base: u64) -> DecoderLayer {
     DecoderLayer {
         attention_norm: base + layer.attention_norm,
-        qkv: layer.qkv.offset(base),
+        query: layer.query.offset(base),
+        key: layer.key.offset(base),
+        value: layer.value.offset(base),
         qkv_bias: layer.qkv_bias.map(|offset| base + offset),
         query_norm: layer.query_norm.map(|offset| base + offset),
         key_norm: layer.key_norm.map(|offset| base + offset),
@@ -182,6 +188,29 @@ impl WeightLayout {
             address: self.reserve(bytes),
             format,
         }
+    }
+
+    /// Reserves consecutive matrices of `cols` columns, given by their
+    /// formats and rows, every maximal run of matrices of one format as one
+    /// packed matrix, so that each matrix of a run begins where the packed
+    /// rows of its predecessor end; returns the matrices at their offsets.
+    fn reserve_runs(
+        &mut self,
+        matrices: &[(MatrixFormat, usize)],
+        cols: usize,
+    ) -> Vec<DeviceMatrix> {
+        let mut placed = Vec::with_capacity(matrices.len());
+        for run in matrices.chunk_by(|left, right| left.0 == right.0) {
+            let format = run[0].0;
+            let run_rows = run.iter().map(|&(_, rows)| rows).sum();
+            let packed = self.reserve_matrix(format, run_rows, cols);
+            let mut first_row = 0;
+            for &(_, rows) in run {
+                placed.push(packed.offset(format.matrix_bytes(first_row as u32, cols as u32)));
+                first_row += rows;
+            }
+        }
+        placed
     }
 }
 
@@ -375,28 +404,36 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         };
         let layer_offsets: Vec<DecoderLayer> = layers
             .iter()
-            .map(|layer| DecoderLayer {
-                attention_norm: layout.reserve_vector(e),
-                qkv: layout.reserve_matrix(
-                    storage.format(&[&layer.query, &layer.key, &layer.value]),
-                    qkv_length as usize,
-                    e,
-                ),
-                qkv_bias: has_bias(layer).then(|| layout.reserve_vector(qkv_length as usize)),
-                // The per-head query and key norms of Qwen3 are not yet read
-                // from the GGUF file.
-                query_norm: None,
-                key_norm: None,
-                attention_output: layout.reserve_matrix(
-                    storage.format(&[&layer.attention_output]),
-                    e,
-                    attention_length as usize,
-                ),
-                feed_forward_norm: layout.reserve_vector(e),
-                gate_up: layout.reserve_matrix(storage.format(&[&layer.gate, &layer.up]), 2 * f, e),
-                down: layout.reserve_matrix(storage.format(&[&layer.down]), e, f),
-                key_cache: 0,
-                value_cache: 0,
+            .map(|layer| {
+                let attention_norm = layout.reserve_vector(e);
+                let projections = [&layer.query, &layer.key, &layer.value]
+                    .map(|matrix| (storage.format(&[matrix]), matrix.output_length));
+                let qkv = layout.reserve_runs(&projections, e);
+                DecoderLayer {
+                    attention_norm,
+                    query: qkv[0],
+                    key: qkv[1],
+                    value: qkv[2],
+                    qkv_bias: has_bias(layer).then(|| layout.reserve_vector(qkv_length as usize)),
+                    // The per-head query and key norms of Qwen3 are not yet
+                    // read from the GGUF file.
+                    query_norm: None,
+                    key_norm: None,
+                    attention_output: layout.reserve_matrix(
+                        storage.format(&[&layer.attention_output]),
+                        e,
+                        attention_length as usize,
+                    ),
+                    feed_forward_norm: layout.reserve_vector(e),
+                    gate_up: layout.reserve_matrix(
+                        storage.format(&[&layer.gate, &layer.up]),
+                        2 * f,
+                        e,
+                    ),
+                    down: layout.reserve_matrix(storage.format(&[&layer.down]), e, f),
+                    key_cache: 0,
+                    value_cache: 0,
+                }
             })
             .collect();
         let weight_region = device.alloc(layout.bytes)?;
@@ -412,12 +449,13 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         for (layer, offsets) in layers.iter().zip(&layer_offsets) {
             let mut placed = rebased(*offsets, base);
             device.upload_slice(&layer.attention_norm, placed.attention_norm)?;
-            upload_rows(
-                device,
-                weights,
-                &[&layer.query, &layer.key, &layer.value],
-                placed.qkv,
-            )?;
+            for (matrix, destination) in [
+                (&layer.query, placed.query),
+                (&layer.key, placed.key),
+                (&layer.value, placed.value),
+            ] {
+                upload_rows(device, weights, &[matrix], destination)?;
+            }
             if let Some(address) = placed.qkv_bias {
                 let mut bias = Vec::with_capacity(qkv_length as usize);
                 for (vector, length) in [
@@ -603,6 +641,37 @@ mod tests {
     }
 
     #[test]
+    fn reserves_runs_of_one_format_contiguously() {
+        let mut layout = WeightLayout::default();
+        layout.reserve_vector(1);
+        // Q4_K query and key, Q6_K value, of 256 columns: 16 rows take 2304
+        // bytes in Q4_K and 3360 in Q6_K.
+        let placed = layout.reserve_runs(
+            &[
+                (MatrixFormat::Q4_K, 32),
+                (MatrixFormat::Q4_K, 16),
+                (MatrixFormat::Q6_K, 16),
+            ],
+            256,
+        );
+        assert_eq!(
+            placed,
+            [
+                DeviceMatrix::q4_k(64),
+                DeviceMatrix::q4_k(64 + 2 * 2304),
+                DeviceMatrix::q6_k(64 + 3 * 2304)
+            ]
+        );
+        assert_eq!(layout.bytes, 64 + 3 * 2304 + 3392);
+        assert_eq!(layout.quantised_bytes, 3 * 2304 + 3360);
+        // One format: one run, packed as the concatenation.
+        let mut layout = WeightLayout::default();
+        let placed = layout.reserve_runs(&[(MatrixFormat::F16, 32), (MatrixFormat::F16, 16)], 16);
+        assert_eq!(placed, [DeviceMatrix::f16(0), DeviceMatrix::f16(1024)]);
+        assert_eq!(layout.bytes, 1536);
+    }
+
+    #[test]
     fn requires_whole_blocks() {
         assert_eq!(whole_blocks("x", 896).unwrap(), 896);
         assert!(matches!(
@@ -616,7 +685,9 @@ mod tests {
     fn rebasing_moves_weights_only() {
         let layer = DecoderLayer {
             attention_norm: 0,
-            qkv: DeviceMatrix::q8_0(64),
+            query: DeviceMatrix::q4_k(64),
+            key: DeviceMatrix::q4_k(80),
+            value: DeviceMatrix::q6_k(96),
             qkv_bias: Some(128),
             query_norm: Some(160),
             key_norm: None,
@@ -629,6 +700,14 @@ mod tests {
         };
         let placed = rebased(layer, 0x1000);
         assert_eq!(placed.qkv_bias, Some(0x1080));
+        assert_eq!(
+            (placed.query, placed.key, placed.value),
+            (
+                DeviceMatrix::q4_k(0x1000 + 64),
+                DeviceMatrix::q4_k(0x1000 + 80),
+                DeviceMatrix::q6_k(0x1000 + 96)
+            )
+        );
         assert_eq!((placed.query_norm, placed.key_norm), (Some(0x10A0), None));
         assert_eq!(placed.down, DeviceMatrix::q8_0(0x1000 + 384));
         assert_eq!(placed.attention_output, DeviceMatrix::f16(0x1000 + 192));

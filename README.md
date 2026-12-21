@@ -108,8 +108,11 @@ The weights are uploaded once: the matrices of a product whose matrices
 share one quantised format in the file are kept in it (Q8_0 at 1.0625 bytes
 per weight, Q4_K at 0.5625 and Q6_K at 0.8203, used exactly by the
 `MATVEC_Q8_0`, `MATVEC_Q4_K` and `MATVEC_Q6_K` operators), and every other
-matrix, including those of a product concatenating differing formats, is
-converted to f16 on the host; `--f16-weights` converts every matrix to f16, as before milestone
+matrix, including those of a gate and up product of differing formats, is
+converted to f16 on the host. The query, key and value matrices each keep
+their own format: in a Q4_K_M file whose value matrix is Q6_K in some
+layers, those layers run their projection as a Q4_K product and a Q6_K
+one. `--f16-weights` converts every matrix to f16, as before milestone
 4. The device time of each operator per token is reported at the end.
 `--compare` evaluates the host reference in lock-step, its weights held as
 the device holds them (quantised products exactly, the others rounded to

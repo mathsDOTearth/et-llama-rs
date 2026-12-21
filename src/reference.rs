@@ -149,7 +149,9 @@ pub enum WeightRounding {
     /// any other product is rounded as by [`WeightRounding::F16`], as the
     /// device holds them when it keeps quantised matrices
     /// ([`MatrixStorage::QuantisedWherePossible`](crate::device::MatrixStorage::QuantisedWherePossible)).
-    /// Every product is accumulated in f64.
+    /// The query, key and value matrices are products of their own in this
+    /// sense; the gate and up matrices form one. Every product is
+    /// accumulated in f64.
     F16ExceptQuantised,
 }
 
@@ -598,10 +600,14 @@ impl<'model> ReferenceSession<'model> {
                 model.rms_norm_epsilon,
                 &mut self.normalised,
             );
-            let qkv = [&layer.query, &layer.key, &layer.value];
-            model.multiply(&layer.query, &qkv, &self.normalised, &mut self.query);
-            model.multiply(&layer.key, &qkv, &self.normalised, &mut self.key);
-            model.multiply(&layer.value, &qkv, &self.normalised, &mut self.value);
+            // The device keeps each of the three matrices in its own format.
+            for (matrix, output) in [
+                (&layer.query, &mut self.query),
+                (&layer.key, &mut self.key),
+                (&layer.value, &mut self.value),
+            ] {
+                model.multiply(matrix, &[matrix], &self.normalised, output);
+            }
             for (vector, bias) in [
                 (&mut self.query, &layer.query_bias),
                 (&mut self.key, &layer.key_bias),
