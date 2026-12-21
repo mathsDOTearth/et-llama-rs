@@ -387,6 +387,31 @@ may recover part of it.
       line), consistent with every worker reading the whole residual stream
       for its sum of squares, one miss at a time; a two-level reduction
       would bound it by a few lines per worker and one further barrier.
+
+      Subsequent changes on aifoundry3 (2026-12-21, same model and prompt,
+      16 tokens): whole row groups in et-llm (the last, partial round of a
+      product split, the others whole) gave 34.1 tokens/s and 15.67 M
+      cycles per token; the cooperative RMS normalisation 38.1 tokens/s and
+      13.82 M; attention split over positions 40.4 tokens/s and 13.39 M.
+      Keeping the query, key and value matrices in their own formats (the
+      mixed layers run a Q4_K product for Q and K and a Q6_K one for V in
+      place of one f16 product) gave 41.5 tokens/s and 12.97 M cycles per
+      token, with 980.1 MB of weights uploaded (979.5 MB quantised) against
+      1042.0 MB; `tests/device.rs` gives 2.4e-5 under both schedules
+      (2.6e-5 before), with the same continuation. The mixed layers' two
+      phases cost 23.1 k (Q4_K, 1792 x 1536, 1.55 MB) and 22.7 k cycles
+      (Q6_K, 256 x 1536, 0.32 MB) against 73.4 k for the f16 product: the
+      small value product costs as much as the larger one, its time being
+      the latency of a phase rather than its bytes.
+
+      | Operator    | Phases per token | Cycles per token | Share |
+      |-------------|------------------|------------------|-------|
+      | MATVEC_Q4_K | 98               | 7.56 M           | 59.0% |
+      | MATVEC_Q6_K | 29               | 2.77 M           | 21.6% |
+      | ATTENTION   | 28               | 1.57 M           | 12.2% |
+      | RMS_NORM    | 57               | 0.46 M           | 3.6%  |
+      | ROPE_APPEND | 28               | 0.37 M           | 2.8%  |
+      | SWIGLU      | 28               | 0.09 M           | 0.7%  |
 - [ ] Llama 3.1 8B Q4_K_M, measured against its 27.7 tokens/s ceiling.
 - [ ] The dense Qwen3 models (0.6B to 8B): RMSNorm of each query and key
       head before RoPE, and no bias on the QKV product. The device side is
