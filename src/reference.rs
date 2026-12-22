@@ -23,7 +23,7 @@
 
 use std::fmt;
 
-use et_llm::decode::f16_round;
+use et_llm::decode::{KvCacheFormat, f16_round};
 use rayon::prelude::*;
 
 use crate::gguf::MetadataValue;
@@ -187,6 +187,7 @@ pub struct ReferenceModel {
     key_length: usize,
     value_length: usize,
     weight_rounding: WeightRounding,
+    cache_format: KvCacheFormat,
 }
 
 impl ReferenceModel {
@@ -283,6 +284,7 @@ impl ReferenceModel {
             key_length,
             value_length,
             weight_rounding: WeightRounding::Exact,
+            cache_format: KvCacheFormat::F32,
         })
     }
 
@@ -297,6 +299,21 @@ impl ReferenceModel {
     /// Rounding applied to the weights of matrix-vector products.
     pub fn weight_rounding(&self) -> WeightRounding {
         self.weight_rounding
+    }
+
+    /// The model with its key/value cache held in `format`: each key, after
+    /// the rotary embedding, and each value is appended as
+    /// [`KvCacheFormat::round`] gives it. The device model takes the same
+    /// format ([`DeviceModel::upload`](crate::device::DeviceModel::upload)),
+    /// so that the two hold identical caches.
+    pub fn with_cache_format(mut self, format: KvCacheFormat) -> Self {
+        self.cache_format = format;
+        self
+    }
+
+    /// Element format of the key/value cache.
+    pub fn cache_format(&self) -> KvCacheFormat {
+        self.cache_format
     }
 
     /// The model with the rotary embedding derived without the frequency
@@ -637,8 +654,9 @@ impl<'model> ReferenceSession<'model> {
                 .rope
                 .apply(&mut self.query, model.key_length, position);
             model.rope.apply(&mut self.key, model.key_length, position);
-            self.keys[layer_index].extend_from_slice(&self.key);
-            self.values[layer_index].extend_from_slice(&self.value);
+            let format = model.cache_format;
+            self.keys[layer_index].extend(self.key.iter().map(|&key| format.round(key)));
+            self.values[layer_index].extend(self.value.iter().map(|&value| format.round(value)));
 
             self.attend(layer_index);
             model.multiply(

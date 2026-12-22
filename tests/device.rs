@@ -23,7 +23,7 @@ use et_llama::device::{DeviceModel, MatrixStorage};
 use et_llama::reference::{ReferenceModel, WeightRounding, greedy};
 use et_llama::tokeniser::{TokenId, Tokeniser};
 use et_llama::weights::ModelWeights;
-use et_llm::decode::DecodeOperator;
+use et_llm::decode::{DecodeOperator, KvCacheFormat};
 use et_llm::decoder::DecodeSchedule;
 use et_soc1::Device;
 
@@ -75,8 +75,10 @@ fn qwen2_reference_with_f16_weights_generates() {
 /// device holds them, evaluate the same tokens; their logits must agree
 /// closely and their greedy choices must agree wherever the host's choice is
 /// not a near tie. The device evaluates the sequence with the Q8_0 matrices
-/// kept in Q8_0, under each schedule, and with every matrix converted to
-/// f16, under the program schedule.
+/// kept in Q8_0, under each schedule, with every matrix converted to f16,
+/// under the program schedule, and with the Q8_0 matrices and an f16
+/// key/value cache (rounded identically in the reference), under the program
+/// schedule.
 #[test]
 fn qwen2_device_agrees_with_reference() {
     let (Some(model_path), Some(kernel_path)) = (
@@ -100,28 +102,38 @@ fn qwen2_device_agrees_with_reference() {
         .min(63);
 
     let generate_count = 24;
-    for (storage, rounding, schedules) in [
+    for (storage, rounding, cache_format, schedules) in [
         (
             MatrixStorage::QuantisedWherePossible,
             WeightRounding::F16ExceptQuantised,
+            KvCacheFormat::F32,
             &[DecodeSchedule::Program, DecodeSchedule::Launches][..],
         ),
         (
             MatrixStorage::F16,
             WeightRounding::F16,
+            KvCacheFormat::F32,
+            &[DecodeSchedule::Program][..],
+        ),
+        (
+            MatrixStorage::QuantisedWherePossible,
+            WeightRounding::F16ExceptQuantised,
+            KvCacheFormat::F16,
             &[DecodeSchedule::Program][..],
         ),
     ] {
         let (model, tokeniser) = load_qwen2(&model_path, rounding);
+        let model = model.with_cache_format(cache_format);
         let prompt = tokeniser.encode("The capital of France is", true, false);
         let capacity = prompt.len() + generate_count;
         let mut on_device =
             DeviceModel::upload(&model, &device, &kernel, n_shires, capacity, storage)
                 .expect("upload");
         eprintln!(
-            "{storage:?}: {} of {} weight bytes quantised",
+            "{storage:?}, {cache_format:?} cache: {} of {} weight bytes quantised, {} cache bytes",
             on_device.quantised_bytes(),
-            on_device.weight_bytes()
+            on_device.weight_bytes(),
+            on_device.cache_bytes()
         );
         if storage == MatrixStorage::QuantisedWherePossible {
             assert!(

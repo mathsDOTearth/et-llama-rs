@@ -775,6 +775,11 @@ may recover part of it.
       matrix-vector products, for which the split over positions and the
       prefetch lead would be re-measured at long context. A prompt-progress
       report on standard error would make long prompt evaluations visible.
+      The f16 cache is implemented (et-llm 0.9.0, unreleased:
+      `KvCacheFormat::F16`; `--kv-cache f16`, the reference rounding each
+      key after RoPE and each value as the device does, with subnormal
+      results flushed); its hardware check and the A/B against f32 at 4095
+      positions are pending.
 - [ ] The dense Qwen3 models (0.6B to 8B): RMSNorm of each query and key
       head before RoPE, and no bias on the QKV product. The device side is
       in et-llm 0.6.0 (`DecoderLayer::query_norm` and `key_norm`, and

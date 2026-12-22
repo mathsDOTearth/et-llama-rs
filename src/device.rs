@@ -308,7 +308,9 @@ fn upload_rows<Tr: Transport>(
 impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
     /// Places the weights of `reference` on `device`, the matrices stored as
     /// `storage` specifies, and allocates a cache of `capacity` positions
-    /// (rounded up to a multiple of [`DECODE_BLOCK`] on the device).
+    /// (rounded up to a multiple of [`DECODE_BLOCK`] on the device) in the
+    /// reference's
+    /// [`cache_format`](crate::reference::ReferenceModel::cache_format).
     /// `kernel` is the loaded `decode-rs` image, whose operators run on
     /// shires `0 .. n_shires`.
     ///
@@ -369,6 +371,7 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             kv_heads: config.kv_head_count as u32,
             head_dim,
             context,
+            cache_format: reference.cache_format(),
         };
         let qkv_length = shape.qkv_elements() as u32;
         let attention_length = shape.query_elements() as u32;

@@ -16,7 +16,9 @@ use et_llama::device::{DeviceModel, MatrixStorage};
 use et_llama::reference::{ReferenceModel, ReferenceSession, WeightRounding, greedy};
 use et_llama::tokeniser::{Tokeniser, Utf8Stream};
 use et_llama::weights::ModelWeights;
-use et_llm::decode::{DecodeOperator, LaunchProfile, MatrixShape, MatvecSplitPolicy, PhaseTotal};
+use et_llm::decode::{
+    DecodeOperator, KvCacheFormat, LaunchProfile, MatrixShape, MatvecSplitPolicy, PhaseTotal,
+};
 use et_llm::decoder::{DecodeSchedule, StepPhaseTotal};
 use et_soc1::Device;
 use et_soc1::transport::Transport;
@@ -38,6 +40,11 @@ options:
                       diagnostic: derive the rotary embedding without the
                       frequency factors of rope_freqs.weight (Llama 3), to
                       show whether a comparison is sensitive to them
+  --kv-cache <f32|f16>
+                      element format of the key/value cache (default: f32);
+                      f16 halves the cache and the bytes that attention
+                      reads, on the device and, with --cpu, in the host
+                      reference, which rounds as the device does
 
 device options:
   --kernel <path>     the decode-rs image of et-llm-k-rs (default: the
@@ -123,6 +130,7 @@ pub struct GenerateOptions {
     parse_special: bool,
     show_tokens: bool,
     ignore_rope_factors: bool,
+    cache_format: KvCacheFormat,
 }
 
 fn parse_number<T: std::str::FromStr>(
@@ -188,6 +196,7 @@ pub fn parse_arguments(arguments: &[String]) -> Result<GenerateOptions, String> 
         parse_special: false,
         show_tokens: false,
         ignore_rope_factors: false,
+        cache_format: KvCacheFormat::F32,
     };
     let mut model_path = None;
     while let Some(argument) = remaining.next() {
@@ -252,6 +261,14 @@ pub fn parse_arguments(arguments: &[String]) -> Result<GenerateOptions, String> 
             "--parse-special" => options.parse_special = true,
             "--show-tokens" => options.show_tokens = true,
             "--ignore-rope-factors" => options.ignore_rope_factors = true,
+            "--kv-cache" => {
+                options.cache_format = match remaining.next().map(String::as_str) {
+                    Some("f32") => KvCacheFormat::F32,
+                    Some("f16") => KvCacheFormat::F16,
+                    Some(other) => return Err(format!("--kv-cache {other:?} is not f32 or f16")),
+                    None => return Err("--kv-cache requires a value".into()),
+                };
+            }
             option if option.starts_with("--") => return Err(format!("unknown option {option}")),
             path if model_path.is_none() => model_path = Some(PathBuf::from(path)),
             extra => return Err(format!("unexpected argument {extra:?}")),
@@ -702,6 +719,7 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
     let model = ReferenceModel::load(weights)
         .map_err(|error| error.to_string())?
         .with_weight_rounding(rounding)
+        .with_cache_format(options.cache_format)
         .with_rope_frequency_factors(!options.ignore_rope_factors)
         .map_err(|error| error.to_string())?;
     if options.ignore_rope_factors {
@@ -786,11 +804,12 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
     );
     eprintln!(
         "uploaded {:.1} MB of weights ({:.1} MB quantised, the rest in f16 and f32) and \
-         allocated {:.1} MB of cache on device {} ({n_shires} shires) in {:.2} s; {:?} \
+         allocated {:.1} MB of {:?} cache on device {} ({n_shires} shires) in {:.2} s; {:?} \
          schedule, prefetch lead {} bytes (matrix-vector), {} bytes (attention)",
         device_model.weight_bytes() as f64 / 1.0e6,
         device_model.quantised_bytes() as f64 / 1.0e6,
         device_model.cache_bytes() as f64 / 1.0e6,
+        options.cache_format,
         options.device_index,
         upload_start.elapsed().as_secs_f64(),
         device_model.schedule(),
