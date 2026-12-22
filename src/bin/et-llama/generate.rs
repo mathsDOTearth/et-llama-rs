@@ -53,7 +53,7 @@ device options:
   --attention-prefetch-lead <bytes>
                       prefetch the keys and values of each attention into
                       L2 this many bytes ahead of the key loads (default:
-                      0, no prefetch)
+                      512; 0 disables the prefetch)
 
   --f16-weights       convert every matrix to f16 on the device, rather than
                       keeping Q8_0, Q4_K and Q6_K matrices as stored
@@ -71,6 +71,13 @@ const DEFAULT_TOKEN_COUNT: usize = 128;
 /// Q4_K_M, leads of 256 to 1024 bytes take 0.986 to 0.987 of the cycles per
 /// token without prefetch, and 2048 bytes 1.012.
 const DEFAULT_PREFETCH_LEAD_BYTES: u32 = 512;
+
+/// Lead, in bytes, of the L2 prefetch of the keys and values in attention
+/// when `--attention-prefetch-lead` is absent. On aifoundry3, with Qwen2.5
+/// 1.5B Q4_K_M, leads of 256 to 1024 bytes reduce the attention phases from
+/// 1.56M to 0.82M cycles per token and the token to 0.940 of its cycles
+/// without prefetch; 2048 bytes 0.941.
+const DEFAULT_ATTENTION_PREFETCH_LEAD_BYTES: u32 = 512;
 
 /// Environment variable naming the decode-rs image when `--kernel` is absent.
 const KERNEL_VARIABLE: &str = "ET_LLAMA_DECODE_KERNEL";
@@ -623,8 +630,11 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
             .prefetch_lead_bytes
             .unwrap_or(DEFAULT_PREFETCH_LEAD_BYTES),
     );
-    device_model
-        .set_attention_prefetch_lead_bytes(options.attention_prefetch_lead_bytes.unwrap_or(0));
+    device_model.set_attention_prefetch_lead_bytes(
+        options
+            .attention_prefetch_lead_bytes
+            .unwrap_or(DEFAULT_ATTENTION_PREFETCH_LEAD_BYTES),
+    );
     eprintln!(
         "uploaded {:.1} MB of weights ({:.1} MB quantised, the rest in f16 and f32) and \
          allocated {:.1} MB of cache on device {} ({n_shires} shires) in {:.2} s; {:?} \

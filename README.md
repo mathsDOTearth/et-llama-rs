@@ -129,7 +129,9 @@ of its loads (default 512; 0 disables it). On aifoundry3, with Qwen2.5
 1.5B Q4_K_M, the default takes 0.986 of the cycles per token without
 prefetch (12.56M against 12.74M). `--attention-prefetch-lead` has each
 attention request its keys and values into L2 that many bytes ahead of
-its key loads (default 0, no prefetch). `--cpu` runs the host reference alone, in f32
+its key loads (default 512; 0 disables it). With Qwen2.5 1.5B Q4_K_M the
+default reduces attention from 1.56M to 0.82M cycles per token, and the
+token from 12.46M to 11.71M cycles (45.9 tokens/s against 43.0). `--cpu` runs the host reference alone, in f32
 or, with `--f16-weights`, with f16-rounded weights.
 
 ## `et-llama tokenise`
