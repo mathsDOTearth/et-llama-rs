@@ -347,7 +347,7 @@ may recover part of it.
       22.3 k per phase) and `ATTENTION` 0.96 M (13.1%), the largest costs
       after the products.
 - [x] Q4_K and Q6_K (the formats of Q4_K_M files), in et-llm 0.7.0
-      (unreleased): `MATVEC_Q4_K` and `MATVEC_Q6_K` use the GGUF
+      (published 2026-12-22): `MATVEC_Q4_K` and `MATVEC_Q6_K` use the GGUF
       super-blocks as stored, rearranged by `pack_q4_k_matrix` and
       `pack_q6_k_matrix`; on aifoundry3 (2026-12-20) both run at the DRAM
       ceiling (4096 x 4096 in 145 k and 177 k cycles, about 89 and 104
@@ -464,9 +464,37 @@ may recover part of it.
 - [x] et-llm 0.7.0 published (2026-12-22, tag et-llm-v0.7.0), and
       et-llama built against it from crates.io (`et-llm-rs = "0.7"`, the
       `[patch.crates-io]` entries commented out).
-- [ ] Qwen2.5 0.5B Q8_0 measured again: 67.8 tokens/s was measured before
-      the cooperative RMS normalisation, the attention split and the
-      prefetches.
+- [x] Qwen2.5 0.5B Q8_0 measured again, since 67.8 tokens/s was measured
+      before the cooperative RMS normalisation, the attention split and the
+      prefetches. On aifoundry3 (2026-12-22, et-llm 0.7.0 sources, the
+      haiku prompt, 32 shires, default leads of 512 bytes): 82.9 tokens/s
+      in generation and 104.0 in the prompt, 6.13 M cycles per token,
+      against 67.8, 87.3 and 7.45 M with et-llm 0.6.0. With `--compare`,
+      15 of 15 greedy choices agree with the host reference (largest logit
+      difference 1e-4); `tests/device.rs` gives 2.9e-5 under both
+      schedules, and 4.0e-5 with f16 weights.
+
+      | Operator    | Phases per token | Cycles per token | Share | et-llm 0.6.0 |
+      |-------------|------------------|------------------|-------|--------------|
+      | MATVEC_Q8_0 | 96               | 4.86 M           | 81.0% | 4.92 M       |
+      | ATTENTION   | 24               | 0.42 M           | 7.0%  | 0.96 M       |
+      | RMS_NORM    | 48               | 0.36 M           | 6.1%  | 1.07 M       |
+      | ROPE_APPEND | 24               | 0.28 M           | 4.7%  |              |
+      | SWIGLU      | 24               | 0.07 M           | 1.2%  |              |
+
+      The leads chosen on Qwen2.5 1.5B suit this model too. For the
+      weights, leads of 0, 256, 512 and 1024 bytes give 6.32 M, 6.17 M,
+      6.13 M and 6.16 M cycles per token (`MATVEC_Q8_0` 5.05 M without
+      prefetch, 4.86 M at 512); for the keys and values, 0, 512 and 1024
+      bytes give 6.44 M, 6.13 M and 6.13 M (`ATTENTION` 0.74 M without
+      prefetch, 0.42 M at 512). The products read 524.8 MB per token in
+      4.86 M cycles, about 108 bytes per cycle: above the 99 of the Q4_K_M
+      products of Qwen2.5 1.5B and the 103 at which the stream probe
+      peaked. Bytes per cycle at the Minion clock depend on that clock,
+      which appears to vary between runs, so the difference may be partly
+      one of clock rather than of memory traffic. The other operators and
+      the barriers take about 1.27 M cycles; were they free, a token would
+      take 4.86 M cycles, about 123 tokens/s at 600 MHz.
 - [ ] Llama 3.1 8B Q4_K_M, measured against its ceiling: 27.7 tokens/s
       nominally, about 13 tokens/s at the measured streaming rate.
 - [ ] The dense Qwen3 models (0.6B to 8B): RMSNorm of each query and key
