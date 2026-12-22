@@ -531,14 +531,46 @@ may recover part of it.
       12.2-12.3 tokens/s in each), Q4_K being fastest at 1024 (33.79 M
       against 34.67 M without prefetch) and Q6_K without prefetch (9.46 M
       against 9.58-9.75 M).
-- [ ] Q4_K product rate. In Llama 3.1 8B the Q4_K products read 97 bytes
-      per cycle against 125 for Q6_K. The decode example should time the
-      products of the 8B shapes (4096 x 4096, 28672 x 4096 and 4096 x
-      14336, in both formats) to establish whether the difference lies in
-      the Q4_K kernel (instruction issue between serialised misses) or in
-      the shapes, and whether a prefetch lead per format (Q4_K 1024 bytes,
-      Q6_K none: about 2% in the sweep above, within the variation of
-      single runs) is warranted.
+- [x] Q4_K product rate, measured in isolation (2026-12-22). In Llama 3.1
+      8B the Q4_K products read 97 bytes per cycle against 125 for Q6_K.
+      The decode example timed the 8B shapes in both formats, each a
+      single launch with its weights evicted (median of three, lead 0,
+      launcher split policy):
+
+      | Shape         | Q4_K cycles | B/cycle | Q6_K cycles | B/cycle |
+      |---------------|-------------|---------|-------------|---------|
+      | 4096 x 4096   | 127.9k      | 73.8    | 173.6k      | 79.3    |
+      | 1024 x 4096   | 72.4k       | 32.6    | 81.6k       | 42.1    |
+      | 28672 x 4096  | 765.9k      | 86.2    | 1053.6k     | 91.4    |
+      | 4096 x 14336  | 461.1k      | 71.6    | 561.8k      | 85.7    |
+
+      Shape for shape, Q6_K moves 6 to 20% more bytes per cycle on the
+      large products (not the 29% of the profile), and Q4_K completes the
+      same weights in 0.73 to 0.89 of the Q6_K cycles, so the Q4_K kernel
+      is close to the bandwidth bound except on the down projection
+      (14336 columns), where it is 14 to 17% below Q6_K. The profile's gap
+      is not reproduced by any one shape; the remainder lies in the mix of
+      shapes (the 431 MB output projection, one phase of 8016 row groups,
+      is not timed here) or in effects within the program. Single launches
+      carry a floor of about 60k cycles (256 x 1536 Q4_K: 63.8k cycles for
+      0.22 MB), which dominates the smaller shapes and prevents a
+      comparison of absolute rates with the profile.
+
+      The split policy is within 3.3% of the best swept width on every
+      8B shape (4096 x 14336 Q4_K: 4 splits of 3584, 460.2k cycles,
+      against 7 of 2048, 445.5k; about 0.24M cycles per token over 16
+      phases). A prefetch lead per format is not warranted: at the 8B
+      shapes a lead costs 1 to 13% (1 to 9% at 512 bytes) in seven of
+      the eight products, and only the Q4_K down projection gains (0.974
+      at 512 bytes); the et-llama sweep agrees (leads 0 to 2048 within
+      1.6%). The default of 512 bytes stays, for the gains of the 0.5B and
+      1.5B shapes.
+- [ ] Per-phase cycles of the program. The program record totals cycles
+      by operator, so the profile cannot attribute the 97 and 125 bytes
+      per cycle to shapes. A record per phase slot (or per weight
+      shape) would give the in-program rate of each 8B product, the
+      output projection included, without the launch floor of the
+      decode example.
 - [ ] Rotary frequency factors checked at long context. Agreement with
       llama.cpp at 44 positions does not test the factors of
       `rope_freqs.weight`, which scale only the low-frequency pairs, whose
