@@ -778,8 +778,26 @@ may recover part of it.
       The f16 cache is implemented (et-llm 0.9.0, unreleased:
       `KvCacheFormat::F16`; `--kv-cache f16`, the reference rounding each
       key after RoPE and each value as the device does, with subnormal
-      results flushed); its hardware check and the A/B against f32 at 4095
-      positions are pending.
+      results flushed) and verified on hardware (2026-12-22). Llama 3.1 8B
+      Q4_K_M, the retrieval prompt of 4121 tokens, 26 generated, lead 512:
+
+      | cache | cache MB | cycles/token | attention    | prompt tok/s | generation tok/s |
+      |-------|----------|--------------|--------------|--------------|------------------|
+      | f32   | 1090.5   | 54.82 M      | 9.55 M 17.5% | 10.9         | 8.8              |
+      | f16   | 545.3    | 51.23 M      | 5.82 M 11.4% | 11.7         | 9.8              |
+
+      Both give the same correct answer. Attention takes 0.61 of its f32
+      cycles (the decode example's 32:8 d128, 4000 of 4096: 0.62), but its
+      rate falls from about 57 to about 47 bytes per cycle (averaged over
+      the 2074 positions of a mean token), so the f16 operator is no longer
+      bound by DRAM alone; lead 512 remains the best of 0, 512, 1024 and
+      2048 in the decode example. With `--compare` the 8B agrees in 24 of
+      24 greedy choices (largest logit difference 0.0020), and the device
+      test (Qwen2.5 0.5B Q8_0) passes with a tolerance of 0.03 (1.2e-2
+      measured against 2.9e-5 with f32: host and device round values near
+      an f16 rounding boundary differently). Remaining: the rate of the f16
+      operator and the split over positions at long context, and the
+      prompt-progress report.
 - [ ] The dense Qwen3 models (0.6B to 8B): RMSNorm of each query and key
       head before RoPE, and no bias on the QKV product. The device side is
       in et-llm 0.6.0 (`DecoderLayer::query_norm` and `key_norm`, and
