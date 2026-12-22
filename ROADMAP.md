@@ -785,6 +785,7 @@ may recover part of it.
       |-------|----------|--------------|--------------|--------------|------------------|
       | f32   | 1090.5   | 54.82 M      | 9.55 M 17.5% | 10.9         | 8.8              |
       | f16   | 545.3    | 51.23 M      | 5.82 M 11.4% | 11.7         | 9.8              |
+      | f16, value tiles and value prefetch with the output | 545.3 | 49.71 M | 4.40 M 8.9% | 12.0 | 10.5 |
 
       Both give the same correct answer. Attention takes 0.61 of its f32
       cycles (the decode example's 32:8 d128, 4000 of 4096: 0.62), but its
@@ -795,10 +796,25 @@ may recover part of it.
       24 greedy choices (largest logit difference 0.0020), and the device
       test (Qwen2.5 0.5B Q8_0) passes with a tolerance of 0.03 (1.2e-2
       measured against 2.9e-5 with f32: host and device round values near
-      an f16 rounding boundary differently). Remaining: the rate of the f16
-      operator and the split over positions at long context, and the
-      prompt-progress report. f16 is the default of `et-llama generate`
-      (as in llama.cpp); `--kv-cache f32` keeps the f32 cache.
+      an f16 rounding boundary differently). f16 is the default of
+      `et-llama generate` (as in llama.cpp); `--kv-cache f32` keeps the
+      f32 cache.
+
+      The rate of the f16 operator was then raised in et-llm (0.9.0,
+      unreleased, 2026-12-22). The value loop accumulates four output
+      lines per pass over the positions, so each value line is loaded once
+      per item rather than once per output line it holds (twice for an
+      f16 line); only the first query head of each group issues the L2
+      prefetch (`AttentionPrefetchScope::FirstHead`); and the value rows
+      are prefetched ahead of the value loop rather than during the scores
+      (`AttentionValuePrefetch::WithOutput`), so that a long context does
+      not request every value line of a shire before the first is used.
+      In the decode example (32:8 d128, 4000 of 4096, f16, lead 512) the
+      attention takes 324.6 k cycles against 437.5 k with the settings of
+      0.8.0 (0.74). In et-llama (third row above) it takes 0.76 of its
+      former cycles, about 62 bytes per cycle against about 47, with the
+      same answer. Remaining: the split over positions at long context and
+      the prompt-progress report.
 - [ ] The dense Qwen3 models (0.6B to 8B): RMSNorm of each query and key
       head before RoPE, and no bias on the QKV product. The device side is
       in et-llm 0.6.0 (`DecoderLayer::query_norm` and `key_norm`, and
