@@ -660,6 +660,53 @@ may recover part of it.
       phase over row ranges of differing formats) would remove 14 phases,
       at most about 0.25 M cycles per token (2%) in 1.5B and less in 8B,
       where the value phase is 43.8k cycles.
+- [x] Split width of the gate and up projection in the program
+      (2026-12-22). et-llm gained `MatvecSplitPolicy::LastRound` (the full
+      rounds of row groups whole, those of the last round split at a given
+      width, in as many rounds of items as they need) and split policies
+      per shape, and et-llama `--matvec-split <rows>x<cols>=<split>`. The
+      decode example checks the new layout (28672 x 1024 in Q4_K and Q6_K,
+      1024 whole row groups and 768 in 4 splits: pass). Single runs on
+      aifoundry3 with `--phase-profile` and the haiku prompt, each
+      generating the same 26 (8B) or 16 (1.5B) tokens:
+
+      | Model | Shape         | Split               | Cycles per phase | B/cycle | Cycles per token |
+      |-------|---------------|---------------------|------------------|---------|------------------|
+      | 8B    | 28672 x 4096  | auto (unsplit)      | 677.9k           | 97.4    | 47.28 M          |
+      | 8B    | 28672 x 4096  | last:1024           | 670.9k           | 98.5    | 47.29 M          |
+      | 8B    | 28672 x 4096  | last:2048           | 676.2k           | 97.7    | 47.32 M          |
+      | 8B    | 28672 x 4096  | 2 splits of 2048    | 663.9k           | 99.5    | 46.96 M          |
+      | 1.5B  | 17920 x 1536  | auto (last:256)     | 169.3k           | 91.5    | 11.81 M          |
+      | 1.5B  | 17920 x 1536  | unsplit             | 220.0k           | 70.4    | 13.23 M          |
+      | 1.5B  | 17920 x 1536  | last:512            | 181.0k           | 85.5    | 12.14 M          |
+      | 1.5B  | 17920 x 1536  | last:768            | 189.8k           | 81.6    | 12.39 M          |
+
+      The hypothesis of the per-phase item is refuted for 8B. Balancing
+      the 1792 row groups exactly (one whole and three quarters per
+      worker, `last:1024`) gains 1.0%, not the 14% that the imbalance of
+      the unsplit product (two row groups on 768 workers, one on the other
+      256) would cost were each worker's time its own. The 768 streams of
+      the second round already draw close to the saturated DRAM rate, as
+      `MATVEC_SATURATION_GROUPS` assumes, so the idle workers cost little.
+      The best split, two of 2048 columns over every row group, gains 2.1%
+      on the phase (0.33 M cycles, 0.7%, per token), against an 11% loss
+      in the decode example (869.4k against 782.0k), so the default is not
+      changed on a single run. The gate and up projection of 8B thus runs
+      at the rate of about 1024 streams of its layout, and the 116 bytes
+      per cycle of the output projection come from another property of
+      that phase (its format, or its 7.8 row groups per worker), still to
+      be identified.
+
+      In 1.5B the 96 row groups of the second round are far from
+      saturating the DRAM, and the finest split is best: the policy's
+      choice (6 splits of 256 columns, the Q4_K granularity) beats 3 and 2
+      splits and is 1.42 M cycles per token faster than unsplit. The
+      remaining loss is the imbalance at that granularity: 576 workers
+      take 1 + 1/6 row groups against a mean of 1.094, about 6.6% (11k
+      cycles) of the phase, which matches the 13k cycles by which the
+      phase exceeds 20k cycles plus its bytes at 113.7 bytes per cycle.
+      Splits below one Q4_K super-block of 256 columns would be needed to
+      recover it, at most about 0.3 M cycles per token (2.5%).
 - [ ] Rotary frequency factors checked at long context. Agreement with
       llama.cpp at 44 positions does not test the factors of
       `rope_freqs.weight`, which scale only the low-frequency pairs, whose
