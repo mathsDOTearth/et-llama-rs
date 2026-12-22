@@ -707,11 +707,74 @@ may recover part of it.
       phase exceeds 20k cycles plus its bytes at 113.7 bytes per cycle.
       Splits below one Q4_K super-block of 256 columns would be needed to
       recover it, at most about 0.3 M cycles per token (2.5%).
-- [ ] Rotary frequency factors checked at long context. Agreement with
-      llama.cpp at 44 positions does not test the factors of
+- [x] Rotary frequency factors checked at long context (2026-12-22).
+      Agreement with llama.cpp at 44 positions did not test the factors of
       `rope_freqs.weight`, which scale only the low-frequency pairs, whose
-      angles remain small at such positions. A prompt of several thousand
-      tokens, compared with `llama-simple`, would.
+      angles remain small at such positions. The factors of Llama 3.1 8B
+      agree with the Llama 3 formula (factor 8, low 1, high 4, original
+      context 8192) to within 1.9e-7; 35 of the 64 pairs (29 to 63) are
+      scaled. The test `llama31_rotary_frequency_factors` (with
+      `ET_LLAMA_LLAMA31_8B`) checks each inverse frequency against the
+      formula, and against the unscaled values under
+      `ReferenceModel::with_rope_frequency_factors(false)`. The largest
+      change of angle that the factors make is 0.039 rad at position 44,
+      0.889 rad at 1000 (7 pairs above 0.5 rad), 3.557 rad at 4000 (15
+      pairs) and 7.115 rad at 8000 (18 pairs).
+
+      `scripts/long_context_prompt.py` writes a retrieval prompt in the
+      Llama 3 chat template: 480 lockers, each holding an object of a
+      colour drawn by a fixed linear congruential generator, and a question
+      about lockers 3, 241 and 478. Its 4095 tokens are identical in
+      et-llama and `llama-tokenize`. Greedy decoding of Llama 3.1 8B
+      Q4_K_M:
+
+      | Run                                  | Prompt (4095 tokens)      | Generation         | Output                    |
+      |--------------------------------------|---------------------------|--------------------|---------------------------|
+      | `llama-simple` (cray, CPU)           | 45.85 s (89.3 tokens/s)   | 9.46 tokens/s      | reference, 26 tokens      |
+      | et-llama `--cpu` (cray)              | 1125.60 s (3.6 tokens/s)  | 3.1 tokens/s       | identical                 |
+      | et-llama, device (aifoundry3)        | 371.81 s (11.0 tokens/s)  | 8.8 tokens/s       | identical                 |
+      | device, `--ignore-rope-factors`      | 371.8 s (11.0 tokens/s)   | 8.8 tokens/s       | differs (token 198)       |
+
+      The reference output, "Locker 3: one white fishing rod.", "Locker
+      241: one green notebook." and "Locker 478: one purple padlock.",
+      separated by blank lines (token 271) and followed by the end of turn,
+      is correct. Without the factors the three answers remain correct but
+      the greedy choice of the separators becomes a single newline (token
+      198), so the comparison is sensitive to the factors at this length
+      and the factors of et-llama (host and device, whose RoPE table is
+      derived from the same inverse frequencies) are those of llama.cpp.
+      The new option `--ignore-rope-factors` of `generate` performs the
+      ablation.
+
+      The device run gives the first long-context profile (54.28 M cycles
+      per token over the 4121 steps, against 47.36 M with the haiku
+      prompt; 4619.5 MB of weights, 1086.3 MB of f32 key/value cache):
+
+      | Phase          | Cycles per token | Share |
+      |----------------|------------------|-------|
+      | MATVEC_Q4_K    | 35.40 M          | 65.5% |
+      | ATTENTION      | 9.44 M           | 17.5% |
+      | MATVEC_Q6_K    | 7.86 M           | 14.5% |
+      | RMS_NORM       | 0.74 M           | 1.4%  |
+      | ROPE_APPEND    | 0.49 M           | 0.9%  |
+      | SWIGLU         | 0.14 M           | 0.3%  |
+
+      With the haiku prompt attention takes 1.02 M cycles and the Q6_K
+      products 10.06 M; the Q6_K total is lower here because the output
+      projection runs on 27 of the 4121 steps. Attention becomes the second cost: at a mean position
+      of about 2060 it reads 2060 x 262,144 = 540 MB of key/value cache per
+      token, about 57 bytes per cycle against about 100 for the
+      matrix-vector products, and its cost grows linearly with position
+      (about 19 M cycles per token at 4100 positions at the same rate).
+- [ ] Long-context attention. At 4095 positions attention takes 17.5% of
+      the cycles of a token at about 57 bytes per cycle (above). Two
+      independent gains: an f16 key/value cache (the default of llama.cpp)
+      halves the bytes read and the 262,144 bytes per position of 8B,
+      requiring f16 loads in the attention operator of et-llm and an f16
+      append in `ROPE_APPEND`; and a rate closer to that of the
+      matrix-vector products, for which the split over positions and the
+      prefetch lead would be re-measured at long context. A prompt-progress
+      report on standard error would make long prompt evaluations visible.
 - [ ] The dense Qwen3 models (0.6B to 8B): RMSNorm of each query and key
       head before RoPE, and no bias on the QKV product. The device side is
       in et-llm 0.6.0 (`DecoderLayer::query_norm` and `key_norm`, and
