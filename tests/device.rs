@@ -245,8 +245,20 @@ fn check_agreement<Tr: et_soc1::transport::Transport>(
         on_device.position()
     );
     assert!(text.starts_with(" Paris."), "{text:?}");
+    // The host and the device compute each key and value in f32 in different
+    // orders of accumulation, with relative differences of about 1e-6. With
+    // an f16 cache an element within that distance of a rounding boundary is
+    // rounded to adjacent f16 values by the two (a relative difference of
+    // up to 2^-11), so the logits agree less closely than with an f32 cache,
+    // although both apply the same rounding. Qwen2.5 0.5B Q8_0 measured
+    // 2.9e-5 with an f32 cache and 1.2e-2 with an f16 cache.
+    let tolerance = match model.cache_format() {
+        KvCacheFormat::F32 => 0.01,
+        KvCacheFormat::F16 => 0.03,
+    };
     assert!(
-        largest_difference < 0.01,
-        "largest logit difference {largest_difference}"
+        largest_difference < tolerance,
+        "largest logit difference {largest_difference} (tolerance {tolerance} with an {:?} cache)",
+        model.cache_format()
     );
 }
