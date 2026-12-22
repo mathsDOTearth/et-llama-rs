@@ -6,7 +6,7 @@ model, hold a conversation from the command line, and serve an
 Ollama-compatible HTTP API.
 
 This document records the plan as of December 2026, after et-rs 0.7.0 and
-et-llm 0.6.0, with et-llm 0.7.0 in development.
+et-llm 0.7.0.
 
 ## What bounds performance
 
@@ -461,9 +461,9 @@ may recover part of it.
       so this model runs at about 75% of the practical bound of the device.
       Further gains on it are of a few per cent each, and the remaining
       items of this milestone take precedence.
-- [ ] et-llm 0.7.0 published, and et-llama built against it from
-      crates.io (`et-llm-rs = "0.7"`, the `[patch.crates-io]` entries
-      commented out).
+- [x] et-llm 0.7.0 published (2026-12-22, tag et-llm-v0.7.0), and
+      et-llama built against it from crates.io (`et-llm-rs = "0.7"`, the
+      `[patch.crates-io]` entries commented out).
 - [ ] Qwen2.5 0.5B Q8_0 measured again: 67.8 tokens/s was measured before
       the cooperative RMS normalisation, the attention split and the
       prefetches.
