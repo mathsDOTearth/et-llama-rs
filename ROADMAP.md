@@ -495,8 +495,55 @@ may recover part of it.
       one of clock rather than of memory traffic. The other operators and
       the barriers take about 1.27 M cycles; were they free, a token would
       take 4.86 M cycles, about 123 tokens/s at 600 MHz.
-- [ ] Llama 3.1 8B Q4_K_M, measured against its ceiling: 27.7 tokens/s
-      nominally, about 13 tokens/s at the measured streaming rate.
+- [x] Llama 3.1 8B Q4_K_M, measured against its ceiling: 27.7 tokens/s
+      nominally, about 13 tokens/s at the measured streaming rate. No
+      change was needed: the model runs as downloaded (bartowski's
+      Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf), with the frequency factors
+      of `rope_freqs.weight` and the untied Q6_K output matrix. On
+      aifoundry3 (2026-12-22, et-llm 0.7.0, the haiku prompt in the Llama 3
+      chat template, 32 shires, default leads of 512 bytes): 12.1 tokens/s
+      in generation and 13.2 in the prompt, 47.36 M cycles per token (12.7
+      tokens/s at 600 MHz); 4617.5 MB of weights uploaded in 2.99 s. With
+      `--compare`, 27 of 27 greedy choices agree with the host reference
+      (largest logit difference below 5e-5), and the 26 generated tokens
+      are those of llama.cpp's `llama-simple` (CPU, 12.6 tokens/s in its
+      evaluation on the development host).
+
+      | Operator    | Phases per token | Cycles per token | Share | Weights | Bytes per cycle |
+      |-------------|------------------|------------------|-------|---------|-----------------|
+      | MATVEC_Q4_K | 112              | 34.71 M          | 73.6% | 3360 MB | 97              |
+      | MATVEC_Q6_K | 33               | 10.06 M          | 21.3% | 1257 MB | 125             |
+      | ATTENTION   | 32               | 1.02 M           | 2.2%  |         |                 |
+      | RMS_NORM    | 65               | 0.74 M           | 1.6%  |         |                 |
+      | ROPE_APPEND | 32               | 0.49 M           | 1.0%  |         |                 |
+      | SWIGLU      | 32               | 0.14 M           | 0.3%  |         |                 |
+
+      The products take 94.9% of the cycles, reading 4616 MB per token at
+      103 bytes per cycle, so the model runs at about 93% of the bound of
+      13 tokens/s by wall-clock time. The Q6_K products (the output matrix,
+      and the down and value matrices of 16 layers) read 125 bytes per
+      cycle (141 in the first measurement of Qwen2.5 1.5B), so about 100
+      bytes per cycle is not a hard ceiling of the memory system; at that
+      rate the Q4_K products would take about 26.9 M cycles rather than
+      34.7 M. The weight prefetch makes little difference at these sizes:
+      leads of 0, 512, 1024 and 2048 bytes give 46.67 M, 46.79 M, 46.07 M
+      and 46.41 M cycles per token (single runs of 15 evaluated tokens,
+      12.2-12.3 tokens/s in each), Q4_K being fastest at 1024 (33.79 M
+      against 34.67 M without prefetch) and Q6_K without prefetch (9.46 M
+      against 9.58-9.75 M).
+- [ ] Q4_K product rate. In Llama 3.1 8B the Q4_K products read 97 bytes
+      per cycle against 125 for Q6_K. The decode example should time the
+      products of the 8B shapes (4096 x 4096, 28672 x 4096 and 4096 x
+      14336, in both formats) to establish whether the difference lies in
+      the Q4_K kernel (instruction issue between serialised misses) or in
+      the shapes, and whether a prefetch lead per format (Q4_K 1024 bytes,
+      Q6_K none: about 2% in the sweep above, within the variation of
+      single runs) is warranted.
+- [ ] Rotary frequency factors checked at long context. Agreement with
+      llama.cpp at 44 positions does not test the factors of
+      `rope_freqs.weight`, which scale only the low-frequency pairs, whose
+      angles remain small at such positions. A prompt of several thousand
+      tokens, compared with `llama-simple`, would.
 - [ ] The dense Qwen3 models (0.6B to 8B): RMSNorm of each query and key
       head before RoPE, and no bias on the QKV product. The device side is
       in et-llm 0.6.0 (`DecoderLayer::query_norm` and `key_norm`, and
