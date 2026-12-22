@@ -16,8 +16,8 @@ use et_llama::device::{DeviceModel, MatrixStorage};
 use et_llama::reference::{ReferenceModel, ReferenceSession, WeightRounding, greedy};
 use et_llama::tokeniser::{Tokeniser, Utf8Stream};
 use et_llama::weights::ModelWeights;
-use et_llm::decode::{DecodeOperator, LaunchProfile};
-use et_llm::decoder::DecodeSchedule;
+use et_llm::decode::{DecodeOperator, LaunchProfile, MatrixShape, PhaseTotal};
+use et_llm::decoder::{DecodeSchedule, StepPhaseTotal};
 use et_soc1::Device;
 use et_soc1::transport::Transport;
 
@@ -54,6 +54,10 @@ device options:
                       prefetch the keys and values of each attention into
                       L2 this many bytes ahead of the key loads (default:
                       512; 0 disables the prefetch)
+  --phase-profile     record the cycles of each phase of the token programs
+                      and report them by operator and matrix shape, with
+                      the bytes per cycle of each matrix-vector product
+                      (not with --launches)
 
   --f16-weights       convert every matrix to f16 on the device, rather than
                       keeping Q8_0, Q4_K and Q6_K matrices as stored
@@ -96,6 +100,7 @@ pub struct GenerateOptions {
     launches: bool,
     prefetch_lead_bytes: Option<u32>,
     attention_prefetch_lead_bytes: Option<u32>,
+    phase_profile: bool,
     prompt: String,
     token_count: usize,
     context_length: Option<usize>,
@@ -128,6 +133,7 @@ pub fn parse_arguments(arguments: &[String]) -> Result<GenerateOptions, String> 
         launches: false,
         prefetch_lead_bytes: None,
         attention_prefetch_lead_bytes: None,
+        phase_profile: false,
         prompt: String::new(),
         token_count: DEFAULT_TOKEN_COUNT,
         context_length: None,
@@ -171,6 +177,7 @@ pub fn parse_arguments(arguments: &[String]) -> Result<GenerateOptions, String> 
                     "a number of bytes",
                 )?);
             }
+            "--phase-profile" => options.phase_profile = true,
             "--prompt" => {
                 options.prompt = remaining.next().ok_or("--prompt requires a value")?.clone();
             }
@@ -198,16 +205,20 @@ pub fn parse_arguments(arguments: &[String]) -> Result<GenerateOptions, String> 
             || options.launches
             || options.prefetch_lead_bytes.is_some()
             || options.attention_prefetch_lead_bytes.is_some()
+            || options.phase_profile
             || options.kernel_path.is_some()
             || options.shire_count.is_some()
         {
             return Err(
-                "--compare, --launches, --prefetch-lead, --attention-prefetch-lead, --kernel \
-                 and --shires apply to the device, not --cpu"
+                "--compare, --launches, --prefetch-lead, --attention-prefetch-lead, \
+                 --phase-profile, --kernel and --shires apply to the device, not --cpu"
                     .into(),
             );
         }
     } else {
+        if options.phase_profile && options.launches {
+            return Err("--phase-profile records the phases of programs, not --launches".into());
+        }
         if options.kernel_path.is_none() {
             options.kernel_path = std::env::var_os(KERNEL_VARIABLE).map(PathBuf::from);
         }
@@ -536,6 +547,79 @@ fn report_profile(
     }
 }
 
+/// Totals of the phases of one operator and matrix shape.
+struct PhaseGroup {
+    operator: DecodeOperator,
+    matrix: Option<MatrixShape>,
+    /// Phase indices of the program with this operator and matrix.
+    slots: usize,
+    total: PhaseTotal,
+}
+
+/// Reports the cycles per evaluated token of the phases of the token
+/// programs grouped by operator and matrix shape, in order of first
+/// appearance in the program, and for each matrix-vector product the bytes
+/// of weights read per cycle.
+fn report_phase_profile(phases: &[StepPhaseTotal], tokens: usize) {
+    if tokens == 0 || phases.is_empty() {
+        return;
+    }
+    let mut groups: Vec<PhaseGroup> = Vec::new();
+    for entry in phases.iter().filter(|entry| entry.total.phases > 0) {
+        match groups
+            .iter_mut()
+            .find(|group| group.operator == entry.operator && group.matrix == entry.matrix)
+        {
+            Some(group) => {
+                group.slots += 1;
+                group.total.phases += entry.total.phases;
+                group.total.cycles += entry.total.cycles;
+            }
+            None => groups.push(PhaseGroup {
+                operator: entry.operator,
+                matrix: entry.matrix,
+                slots: 1,
+                total: entry.total,
+            }),
+        }
+    }
+    let per_token = |value: u64| value as f64 / tokens as f64;
+    let total_cycles = groups
+        .iter()
+        .map(|group| group.total.cycles)
+        .sum::<u64>()
+        .max(1);
+    eprintln!(
+        "device: {:.0} phase cycles per token by operator and matrix ({} phases per \
+         program), each phase including the barrier that follows it",
+        per_token(total_cycles),
+        phases.len()
+    );
+    for group in &groups {
+        let PhaseTotal { phases, cycles } = group.total;
+        let matrix = group.matrix.map_or(String::new(), |matrix| {
+            format!("{:?} {} x {}", matrix.format, matrix.rows, matrix.cols)
+        });
+        let rate = group.matrix.map_or(String::new(), |matrix| {
+            format!(
+                ", {:>6.1} MB {:>6.1} B/cycle",
+                per_token(matrix.bytes() * phases) / 1.0e6,
+                (matrix.bytes() * phases) as f64 / cycles.max(1) as f64
+            )
+        });
+        eprintln!(
+            "  {:<12} {matrix:<20} {:>4} slots {:>6.1} phases {:>11.0} cycles per token \
+             ({:>4.1}%), {:>9.0} per phase{rate}",
+            group.operator.name(),
+            group.slots,
+            per_token(phases),
+            per_token(cycles),
+            100.0 * cycles as f64 / total_cycles as f64,
+            cycles as f64 / phases.max(1) as f64
+        );
+    }
+}
+
 pub fn run(options: &GenerateOptions) -> Result<(), String> {
     let load_start = Instant::now();
     let weights = ModelWeights::open(&options.model_path)
@@ -648,6 +732,7 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         device_model.matvec_prefetch_lead_bytes(),
         device_model.attention_prefetch_lead_bytes()
     );
+    device_model.set_phase_profile(options.phase_profile);
     device_model
         .clear_profile()
         .map_err(|error| error.to_string())?;
@@ -670,6 +755,14 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
             timings.prompt_seconds + timings.generation_seconds,
             frequency_mhz,
         );
+        if options.phase_profile {
+            report_phase_profile(
+                &device_model
+                    .phase_profile()
+                    .map_err(|error| error.to_string())?,
+                device_model.position(),
+            );
+        }
     }
     Ok(())
 }

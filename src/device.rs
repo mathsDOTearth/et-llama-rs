@@ -55,7 +55,9 @@ use et_llm::decode::{
     DecodeLauncher, DeviceMatrix, HeadShape, LaunchProfile, MatrixFormat, RopeStyle,
     pack_f16_matrix, pack_q4_k_matrix, pack_q6_k_matrix, pack_q8_0_matrix, rope_table,
 };
-use et_llm::decoder::{DecodeSchedule, Decoder, DecoderLayer, DecoderShape, DecoderWeights};
+use et_llm::decoder::{
+    DecodeSchedule, Decoder, DecoderLayer, DecoderShape, DecoderWeights, StepPhaseTotal,
+};
 use et_soc1::transport::Transport;
 use et_soc1::{Device, DeviceRegion, LoadedKernel};
 use rayon::prelude::*;
@@ -597,6 +599,23 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
     /// [`DeviceError::Device`] when the program record cannot be read.
     pub fn profile(&self) -> Result<LaunchProfile, DeviceError> {
         Ok(self.decoder.profile()?)
+    }
+
+    /// Sets whether the programs of later tokens record the cycles of each
+    /// phase (see `Decoder::set_phase_profile` of et-llm); off by default.
+    pub fn set_phase_profile(&mut self, enabled: bool) {
+        self.decoder.set_phase_profile(enabled);
+    }
+
+    /// Phases and cycles of each phase of the token programs run with the
+    /// phase record, with the operator and matrix of each phase, since the
+    /// model was uploaded or the profile was last cleared.
+    ///
+    /// # Errors
+    ///
+    /// [`DeviceError::Device`] when the phase record cannot be read.
+    pub fn phase_profile(&self) -> Result<Vec<StepPhaseTotal>, DeviceError> {
+        Ok(self.decoder.phase_profile()?)
     }
 
     /// Clears the cycle totals.

@@ -34,6 +34,6 @@ rayon = "1.12.0"
 # Development against unpublished SDK or et-llm changes: clone et-rs beside this
 # project (as ../et-rs) and uncomment the entries required.
 [patch.crates-io]
-# et-abi = { path = "../et-rs/et-abi" }
-# et-rs = { path = "../et-rs/et-rs" }
-# et-llm-rs = { path = "../et-rs/et-llm-rs" }
+et-abi = { path = "../et-rs/et-abi" }
+et-rs = { path = "../et-rs/et-rs" }
+et-llm-rs = { path = "../et-rs/et-llm-rs" }
