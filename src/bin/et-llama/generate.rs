@@ -16,7 +16,7 @@ use et_llama::device::{DeviceModel, MatrixStorage};
 use et_llama::reference::{ReferenceModel, ReferenceSession, WeightRounding, greedy};
 use et_llama::tokeniser::{Tokeniser, Utf8Stream};
 use et_llama::weights::ModelWeights;
-use et_llm::decode::{DecodeOperator, LaunchProfile, MatrixShape, PhaseTotal};
+use et_llm::decode::{DecodeOperator, LaunchProfile, MatrixShape, MatvecSplitPolicy, PhaseTotal};
 use et_llm::decoder::{DecodeSchedule, StepPhaseTotal};
 use et_soc1::Device;
 use et_soc1::transport::Transport;
@@ -58,6 +58,17 @@ device options:
                       and report them by operator and matrix shape, with
                       the bytes per cycle of each matrix-vector product
                       (not with --launches)
+  --matvec-split <rows>x<cols>=<split>
+                      divide the columns of every rows x cols matrix-vector
+                      product as <split> gives, in place of et-llm's policy:
+                      auto, unsplit, <columns> (every row group in splits of
+                      that many columns) or last:<columns> (the row groups of
+                      the full rounds of 32 per shire whole, those of the
+                      last round in splits of that many columns); columns
+                      are multiples of 256 for Q4_K and Q6_K, 32 for Q8_0
+                      and 16 for f16. May be repeated for other shapes, for
+                      example --matvec-split 28672x4096=last:1024 for the
+                      gate and up projection of Llama 3.1 8B
 
   --f16-weights       convert every matrix to f16 on the device, rather than
                       keeping Q8_0, Q4_K and Q6_K matrices as stored
@@ -101,6 +112,7 @@ pub struct GenerateOptions {
     prefetch_lead_bytes: Option<u32>,
     attention_prefetch_lead_bytes: Option<u32>,
     phase_profile: bool,
+    matvec_splits: Vec<(u32, u32, MatvecSplitPolicy)>,
     prompt: String,
     token_count: usize,
     context_length: Option<usize>,
@@ -119,6 +131,36 @@ fn parse_number<T: std::str::FromStr>(
         .map_err(|_| format!("{option} {value:?} is not {what}"))
 }
 
+/// Parses the value of `--matvec-split`, `<rows>x<cols>=<split>`, into the
+/// shape and its policy.
+fn parse_matvec_split(value: &str) -> Result<(u32, u32, MatvecSplitPolicy), String> {
+    let malformed = || {
+        format!(
+            "--matvec-split {value:?} is not <rows>x<cols>=<split>, with <split> auto, \
+             unsplit, <columns> or last:<columns>"
+        )
+    };
+    let (shape, split) = value.split_once('=').ok_or_else(malformed)?;
+    let (rows, cols) = shape.split_once('x').ok_or_else(malformed)?;
+    let rows = rows.trim().parse().map_err(|_| malformed())?;
+    let cols = cols.trim().parse().map_err(|_| malformed())?;
+    let columns = |text: &str| -> Result<u32, String> {
+        match text.parse() {
+            Ok(columns) if columns > 0 => Ok(columns),
+            _ => Err(malformed()),
+        }
+    };
+    let policy = match split.trim() {
+        "auto" => MatvecSplitPolicy::Auto,
+        "unsplit" => MatvecSplitPolicy::Unsplit,
+        split => match split.strip_prefix("last:") {
+            Some(last) => MatvecSplitPolicy::LastRound(columns(last)?),
+            None => MatvecSplitPolicy::Columns(columns(split)?),
+        },
+    };
+    Ok((rows, cols, policy))
+}
+
 /// Parses the arguments that follow the command name.
 pub fn parse_arguments(arguments: &[String]) -> Result<GenerateOptions, String> {
     let mut remaining = arguments.iter();
@@ -134,6 +176,7 @@ pub fn parse_arguments(arguments: &[String]) -> Result<GenerateOptions, String> 
         prefetch_lead_bytes: None,
         attention_prefetch_lead_bytes: None,
         phase_profile: false,
+        matvec_splits: Vec::new(),
         prompt: String::new(),
         token_count: DEFAULT_TOKEN_COUNT,
         context_length: None,
@@ -178,6 +221,14 @@ pub fn parse_arguments(arguments: &[String]) -> Result<GenerateOptions, String> 
                 )?);
             }
             "--phase-profile" => options.phase_profile = true,
+            "--matvec-split" => {
+                let split =
+                    parse_matvec_split(remaining.next().ok_or("--matvec-split requires a value")?)?;
+                options
+                    .matvec_splits
+                    .retain(|&(rows, cols, _)| (rows, cols) != (split.0, split.1));
+                options.matvec_splits.push(split);
+            }
             "--prompt" => {
                 options.prompt = remaining.next().ok_or("--prompt requires a value")?.clone();
             }
@@ -206,12 +257,14 @@ pub fn parse_arguments(arguments: &[String]) -> Result<GenerateOptions, String> 
             || options.prefetch_lead_bytes.is_some()
             || options.attention_prefetch_lead_bytes.is_some()
             || options.phase_profile
+            || !options.matvec_splits.is_empty()
             || options.kernel_path.is_some()
             || options.shire_count.is_some()
         {
             return Err(
                 "--compare, --launches, --prefetch-lead, --attention-prefetch-lead, \
-                 --phase-profile, --kernel and --shires apply to the device, not --cpu"
+                 --phase-profile, --matvec-split, --kernel and --shires apply to the device, \
+                 not --cpu"
                     .into(),
             );
         }
@@ -732,6 +785,10 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         device_model.matvec_prefetch_lead_bytes(),
         device_model.attention_prefetch_lead_bytes()
     );
+    for &(rows, cols, policy) in &options.matvec_splits {
+        device_model.set_matvec_split_override(rows, cols, Some(policy));
+        eprintln!("matrix-vector products of {rows} x {cols}: split {policy:?}");
+    }
     device_model.set_phase_profile(options.phase_profile);
     device_model
         .clear_profile()
@@ -765,4 +822,38 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matvec_split_values_parse() {
+        assert_eq!(
+            parse_matvec_split("28672x4096=last:1024"),
+            Ok((28672, 4096, MatvecSplitPolicy::LastRound(1024)))
+        );
+        assert_eq!(
+            parse_matvec_split("17920x1536=768"),
+            Ok((17920, 1536, MatvecSplitPolicy::Columns(768)))
+        );
+        assert_eq!(
+            parse_matvec_split("4096x14336=unsplit"),
+            Ok((4096, 14336, MatvecSplitPolicy::Unsplit))
+        );
+        assert_eq!(
+            parse_matvec_split("4096x4096=auto"),
+            Ok((4096, 4096, MatvecSplitPolicy::Auto))
+        );
+        for malformed in [
+            "28672x4096",
+            "28672=last:1024",
+            "ax4096=auto",
+            "1x1=last:0",
+            "1x1=x",
+        ] {
+            assert!(parse_matvec_split(malformed).is_err(), "{malformed}");
+        }
+    }
 }

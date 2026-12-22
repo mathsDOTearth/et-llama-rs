@@ -52,8 +52,8 @@ use std::fmt;
 
 use et_llm::abi::DECODE_BLOCK;
 use et_llm::decode::{
-    DecodeLauncher, DeviceMatrix, HeadShape, LaunchProfile, MatrixFormat, RopeStyle,
-    pack_f16_matrix, pack_q4_k_matrix, pack_q6_k_matrix, pack_q8_0_matrix, rope_table,
+    DecodeLauncher, DeviceMatrix, HeadShape, LaunchProfile, MatrixFormat, MatvecSplitPolicy,
+    RopeStyle, pack_f16_matrix, pack_q4_k_matrix, pack_q6_k_matrix, pack_q8_0_matrix, rope_table,
 };
 use et_llm::decoder::{
     DecodeSchedule, Decoder, DecoderLayer, DecoderShape, DecoderWeights, StepPhaseTotal,
@@ -573,6 +573,21 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         self.decoder
             .launcher()
             .set_matvec_prefetch_lead_bytes(lead_bytes);
+    }
+
+    /// Sets the column split of the `rows x cols` matrix-vector products of
+    /// later tokens, in every format, in place of et-llm's policy; `None`
+    /// restores it (see `DecodeLauncher::set_matvec_split_override` of
+    /// et-llm).
+    pub fn set_matvec_split_override(
+        &mut self,
+        rows: u32,
+        cols: u32,
+        policy: Option<MatvecSplitPolicy>,
+    ) {
+        self.decoder
+            .launcher()
+            .set_matvec_split_override(rows, cols, policy);
     }
 
     /// Lead, in bytes, of the L2 prefetch of the keys and values in
