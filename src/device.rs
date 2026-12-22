@@ -573,6 +573,21 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             .set_matvec_prefetch_lead_bytes(lead_bytes);
     }
 
+    /// Lead, in bytes, of the L2 prefetch of the keys and values in
+    /// attention; zero (the default) disables it.
+    pub fn attention_prefetch_lead_bytes(&self) -> u32 {
+        self.decoder.launcher().attention_prefetch_lead_bytes()
+    }
+
+    /// Sets the lead of the L2 prefetch of the keys and values for the
+    /// attentions of later tokens; zero disables it (see
+    /// `DecodeLauncher::set_attention_prefetch_lead_bytes` of et-llm).
+    pub fn set_attention_prefetch_lead_bytes(&mut self, lead_bytes: u32) {
+        self.decoder
+            .launcher()
+            .set_attention_prefetch_lead_bytes(lead_bytes);
+    }
+
     /// Launches and device cycles per operator, and phases and cycles per
     /// operator within programs, since the model was uploaded or the profile
     /// was last cleared.

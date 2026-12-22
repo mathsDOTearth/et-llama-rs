@@ -84,6 +84,7 @@ et-llama generate <model.gguf> [--prompt <text>] [--tokens <count>]
                                [--kernel <path>] [--device <index>]
                                [--shires <count>] [--compare]
                                [--launches] [--prefetch-lead <bytes>]
+                               [--attention-prefetch-lead <bytes>]
                                [--f16-weights]
                                [--cpu [--f16-weights]]
 ```
@@ -126,7 +127,9 @@ instead, for comparison. `--prefetch-lead` has each matrix-vector
 product request its weights into L2 by PrefetchVA that many bytes ahead
 of its loads (default 512; 0 disables it). On aifoundry3, with Qwen2.5
 1.5B Q4_K_M, the default takes 0.986 of the cycles per token without
-prefetch (12.56M against 12.74M). `--cpu` runs the host reference alone, in f32
+prefetch (12.56M against 12.74M). `--attention-prefetch-lead` has each
+attention request its keys and values into L2 that many bytes ahead of
+its key loads (default 0, no prefetch). `--cpu` runs the host reference alone, in f32
 or, with `--f16-weights`, with f16-rounded weights.
 
 ## `et-llama tokenise`
