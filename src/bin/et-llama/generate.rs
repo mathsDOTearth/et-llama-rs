@@ -46,6 +46,10 @@ device options:
                       agreement of the logits
   --launches          launch each operator separately instead of running
                       the operators of a token as one program
+  --prefetch-lead <bytes>
+                      prefetch the weights of each matrix-vector product
+                      into L2 this many bytes ahead of their loads
+                      (default: 0, no prefetch)
 
   --f16-weights       convert every matrix to f16 on the device, rather than
                       keeping Q8_0, Q4_K and Q6_K matrices as stored
@@ -73,6 +77,7 @@ pub struct GenerateOptions {
     shire_count: Option<u32>,
     compare: bool,
     launches: bool,
+    prefetch_lead_bytes: Option<u32>,
     prompt: String,
     token_count: usize,
     context_length: Option<usize>,
@@ -103,6 +108,7 @@ pub fn parse_arguments(arguments: &[String]) -> Result<GenerateOptions, String> 
         shire_count: None,
         compare: false,
         launches: false,
+        prefetch_lead_bytes: None,
         prompt: String::new(),
         token_count: DEFAULT_TOKEN_COUNT,
         context_length: None,
@@ -132,6 +138,13 @@ pub fn parse_arguments(arguments: &[String]) -> Result<GenerateOptions, String> 
             }
             "--compare" => options.compare = true,
             "--launches" => options.launches = true,
+            "--prefetch-lead" => {
+                options.prefetch_lead_bytes = Some(parse_number(
+                    "--prefetch-lead",
+                    remaining.next(),
+                    "a number of bytes",
+                )?);
+            }
             "--prompt" => {
                 options.prompt = remaining.next().ok_or("--prompt requires a value")?.clone();
             }
@@ -157,11 +170,13 @@ pub fn parse_arguments(arguments: &[String]) -> Result<GenerateOptions, String> 
     if options.on_host {
         if options.compare
             || options.launches
+            || options.prefetch_lead_bytes.is_some()
             || options.kernel_path.is_some()
             || options.shire_count.is_some()
         {
             return Err(
-                "--compare, --launches, --kernel and --shires apply to the device, not --cpu"
+                "--compare, --launches, --prefetch-lead, --kernel and --shires apply to the \
+                 device, not --cpu"
                     .into(),
             );
         }
@@ -583,15 +598,20 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
     if options.launches {
         device_model.set_schedule(DecodeSchedule::Launches);
     }
+    if let Some(lead_bytes) = options.prefetch_lead_bytes {
+        device_model.set_matvec_prefetch_lead_bytes(lead_bytes);
+    }
     eprintln!(
         "uploaded {:.1} MB of weights ({:.1} MB quantised, the rest in f16 and f32) and \
-         allocated {:.1} MB of cache on device {} ({n_shires} shires) in {:.2} s; {:?} schedule",
+         allocated {:.1} MB of cache on device {} ({n_shires} shires) in {:.2} s; {:?} \
+         schedule, matrix-vector prefetch lead {} bytes",
         device_model.weight_bytes() as f64 / 1.0e6,
         device_model.quantised_bytes() as f64 / 1.0e6,
         device_model.cache_bytes() as f64 / 1.0e6,
         options.device_index,
         upload_start.elapsed().as_secs_f64(),
-        device_model.schedule()
+        device_model.schedule(),
+        device_model.matvec_prefetch_lead_bytes()
     );
     device_model
         .clear_profile()

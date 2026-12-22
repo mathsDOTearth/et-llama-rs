@@ -83,7 +83,8 @@ et-llama generate <model.gguf> [--prompt <text>] [--tokens <count>]
                                [--show-tokens]
                                [--kernel <path>] [--device <index>]
                                [--shires <count>] [--compare]
-                               [--launches] [--f16-weights]
+                               [--launches] [--prefetch-lead <bytes>]
+                               [--f16-weights]
                                [--cpu [--f16-weights]]
 ```
 
@@ -121,7 +122,9 @@ how many greedy choices agree and the largest difference between the
 logits. Each token is decoded by one launch of the
 `PROGRAM` operator, which runs every operator of the step with a device-wide
 barrier between them; `--launches` launches each operator separately
-instead, for comparison. `--cpu` runs the host reference alone, in f32
+instead, for comparison. `--prefetch-lead` has each matrix-vector
+product request its weights into L2 by PrefetchVA that many bytes ahead
+of its loads (default 0, no prefetch). `--cpu` runs the host reference alone, in f32
 or, with `--f16-weights`, with f16-rounded weights.
 
 ## `et-llama tokenise`

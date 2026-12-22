@@ -558,6 +558,21 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         self.decoder.set_schedule(schedule);
     }
 
+    /// Lead, in bytes, of the rolling L2 prefetch of the matrix-vector
+    /// weights; zero (the default) disables it.
+    pub fn matvec_prefetch_lead_bytes(&self) -> u32 {
+        self.decoder.launcher().matvec_prefetch_lead_bytes()
+    }
+
+    /// Sets the lead of the rolling L2 prefetch of the matrix-vector
+    /// weights for the products of later tokens; zero disables it (see
+    /// `DecodeLauncher::set_matvec_prefetch_lead_bytes` of et-llm).
+    pub fn set_matvec_prefetch_lead_bytes(&mut self, lead_bytes: u32) {
+        self.decoder
+            .launcher()
+            .set_matvec_prefetch_lead_bytes(lead_bytes);
+    }
+
     /// Launches and device cycles per operator, and phases and cycles per
     /// operator within programs, since the model was uploaded or the profile
     /// was last cleared.
