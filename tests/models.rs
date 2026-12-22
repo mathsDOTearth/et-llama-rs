@@ -5,11 +5,14 @@
 //!
 //! - `ET_LLAMA_STORIES`: `stories260K.gguf` (TinyStories, SentencePiece, F32);
 //! - `ET_LLAMA_QWEN2`: `qwen2.5-0.5b-instruct-q8_0.gguf` (byte-level BPE,
-//!   Q8_0, attention biases).
+//!   Q8_0, attention biases);
+//! - `ET_LLAMA_LLAMA31_8B`: `Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf` (rotary
+//!   frequency factors of `rope_freqs.weight`).
 //!
 //! ```text
 //! ET_LLAMA_STORIES=~/models/stories260K.gguf \
 //! ET_LLAMA_QWEN2=~/models/qwen2.5-0.5b-instruct-q8_0.gguf \
+//! ET_LLAMA_LLAMA31_8B=~/models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf \
 //!     cargo test --release --test models -- --nocapture
 //! ```
 //!
@@ -120,4 +123,66 @@ fn qwen2_tokenises_and_generates() {
     let generated = continue_greedily(&model, &tokeniser, &prompt, 8);
     let text = tokeniser.decode(&generated);
     assert!(text.starts_with(" Paris."), "{text:?}");
+}
+
+/// Frequency factor of rotary pair `pair` under the Llama 3 scaling of the
+/// published Llama 3.1 configuration (`rope_scaling`: factor 8, low and high
+/// frequency factors 1 and 4, original context 8192), from which the
+/// converter of llama.cpp computes `rope_freqs.weight`.
+fn llama31_frequency_factor(inverse_frequency: f64) -> f64 {
+    const FACTOR: f64 = 8.0;
+    const LOW_FREQUENCY_FACTOR: f64 = 1.0;
+    const HIGH_FREQUENCY_FACTOR: f64 = 4.0;
+    const ORIGINAL_CONTEXT: f64 = 8192.0;
+    let wavelength = 2.0 * std::f64::consts::PI / inverse_frequency;
+    if wavelength < ORIGINAL_CONTEXT / HIGH_FREQUENCY_FACTOR {
+        1.0
+    } else if wavelength > ORIGINAL_CONTEXT / LOW_FREQUENCY_FACTOR {
+        FACTOR
+    } else {
+        let smooth = (ORIGINAL_CONTEXT / wavelength - LOW_FREQUENCY_FACTOR)
+            / (HIGH_FREQUENCY_FACTOR - LOW_FREQUENCY_FACTOR);
+        1.0 / ((1.0 - smooth) / FACTOR + smooth)
+    }
+}
+
+/// The rotary inverse frequencies of Llama 3.1 8B are those of base 500000
+/// over 128 dimensions divided by the Llama 3 frequency factors, pair for
+/// pair, and without the factors those of base 500000 alone.
+#[test]
+fn llama31_rotary_frequency_factors() {
+    let Some(path) = model_path("ET_LLAMA_LLAMA31_8B") else {
+        return;
+    };
+    let (model, _) = load(&path);
+    let rope = model.rope();
+    assert_eq!(rope.rotated_dimensions, 128);
+    assert_eq!(rope.inverse_frequencies.len(), 64);
+    let unscaled = |pair: usize| 500000f64.powf(-2.0 * pair as f64 / 128.0);
+    let mut scaled_pairs = 0;
+    for (pair, &inverse_frequency) in rope.inverse_frequencies.iter().enumerate() {
+        let factor = llama31_frequency_factor(unscaled(pair));
+        let expected = unscaled(pair) / factor;
+        let relative = (f64::from(inverse_frequency) - expected).abs() / expected;
+        assert!(
+            relative < 1e-5,
+            "pair {pair}: {inverse_frequency} against {expected} (factor {factor})"
+        );
+        if factor > 1.0 {
+            scaled_pairs += 1;
+        }
+    }
+    // The pairs of wavelength above 2048 positions, 29 to 63.
+    assert_eq!(scaled_pairs, 35);
+
+    let model = model
+        .with_rope_frequency_factors(false)
+        .expect("rotary embedding derives without the factors");
+    for (pair, &inverse_frequency) in model.rope().inverse_frequencies.iter().enumerate() {
+        let relative = (f64::from(inverse_frequency) - unscaled(pair)).abs() / unscaled(pair);
+        assert!(
+            relative < 1e-5,
+            "pair {pair} without factors: {inverse_frequency}"
+        );
+    }
 }

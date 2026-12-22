@@ -267,7 +267,7 @@ impl ReferenceModel {
             });
         }
 
-        let rope = Self::derive_rope(&weights, &config, rope_style)?;
+        let rope = Self::derive_rope(&weights, &config, rope_style, true)?;
         Ok(Self {
             weights,
             config,
@@ -299,12 +299,24 @@ impl ReferenceModel {
         self.weight_rounding
     }
 
-    /// Derives the rotary position embedding from the metadata and the
-    /// optional `rope_freqs.weight` tensor (frequency factors, Llama 3).
+    /// The model with the rotary embedding derived without the frequency
+    /// factors of `rope_freqs.weight` (every factor 1), or with them again.
+    /// A diagnostic: it shows whether a comparison with another
+    /// implementation is sensitive to the factors. Models without the tensor
+    /// are unaffected.
+    pub fn with_rope_frequency_factors(mut self, apply: bool) -> Result<Self, ReferenceError> {
+        self.rope = Self::derive_rope(&self.weights, &self.config, self.rope.style, apply)?;
+        Ok(self)
+    }
+
+    /// Derives the rotary position embedding from the metadata and, when
+    /// `apply_factors` is set, the optional `rope_freqs.weight` tensor
+    /// (frequency factors, Llama 3).
     fn derive_rope(
         weights: &ModelWeights,
         config: &ModelConfig,
         style: RopeStyle,
+        apply_factors: bool,
     ) -> Result<Rope, ReferenceError> {
         let key_length = config.key_length as usize;
         let rotated_dimensions = config
@@ -339,7 +351,11 @@ impl ReferenceModel {
             }
         };
         let pair_count = rotated_dimensions / 2;
-        let factors = weights.optional_vector("rope_freqs.weight", pair_count)?;
+        let factors = if apply_factors {
+            weights.optional_vector("rope_freqs.weight", pair_count)?
+        } else {
+            None
+        };
         let base = config
             .rope_frequency_base
             .unwrap_or(DEFAULT_ROPE_FREQUENCY_BASE);

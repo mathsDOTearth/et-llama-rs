@@ -34,6 +34,10 @@ options:
                       within the model's context length)
   --parse-special     recognise control tokens, such as <|im_start|>, in the prompt
   --show-tokens       print the prompt tokens to standard error
+  --ignore-rope-factors
+                      diagnostic: derive the rotary embedding without the
+                      frequency factors of rope_freqs.weight (Llama 3), to
+                      show whether a comparison is sensitive to them
 
 device options:
   --kernel <path>     the decode-rs image of et-llm-k-rs (default: the
@@ -118,6 +122,7 @@ pub struct GenerateOptions {
     context_length: Option<usize>,
     parse_special: bool,
     show_tokens: bool,
+    ignore_rope_factors: bool,
 }
 
 fn parse_number<T: std::str::FromStr>(
@@ -182,6 +187,7 @@ pub fn parse_arguments(arguments: &[String]) -> Result<GenerateOptions, String> 
         context_length: None,
         parse_special: false,
         show_tokens: false,
+        ignore_rope_factors: false,
     };
     let mut model_path = None;
     while let Some(argument) = remaining.next() {
@@ -245,6 +251,7 @@ pub fn parse_arguments(arguments: &[String]) -> Result<GenerateOptions, String> 
             }
             "--parse-special" => options.parse_special = true,
             "--show-tokens" => options.show_tokens = true,
+            "--ignore-rope-factors" => options.ignore_rope_factors = true,
             option if option.starts_with("--") => return Err(format!("unknown option {option}")),
             path if model_path.is_none() => model_path = Some(PathBuf::from(path)),
             extra => return Err(format!("unexpected argument {extra:?}")),
@@ -694,7 +701,12 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
     };
     let model = ReferenceModel::load(weights)
         .map_err(|error| error.to_string())?
-        .with_weight_rounding(rounding);
+        .with_weight_rounding(rounding)
+        .with_rope_frequency_factors(!options.ignore_rope_factors)
+        .map_err(|error| error.to_string())?;
+    if options.ignore_rope_factors {
+        eprintln!("rotary embedding without the frequency factors of rope_freqs.weight");
+    }
     eprintln!(
         "loaded {} ({} layers, vocabulary {}) in {:.2} s",
         options.model_path.display(),
