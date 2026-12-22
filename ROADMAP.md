@@ -6,23 +6,29 @@ model, hold a conversation from the command line, and serve an
 Ollama-compatible HTTP API.
 
 This document records the plan as of December 2026, after et-rs 0.7.0 and
-et-llm 0.4.0.
+et-llm 0.6.0, with et-llm 0.7.0 in development.
 
 ## What bounds performance
 
 Generating a token reads every weight once (a sequence of matrix-vector
 products), so token generation is bound by DRAM bandwidth, not by compute.
-The ET-SoC-1 card provides 128 GB/s and about 34 GB of user DRAM. The
-`et-llama info` command computes the resulting ceilings; for an empty
-key/value cache they are:
+The ET-SoC-1 card provides 128 GB/s nominally and about 34 GB of user DRAM.
+The `et-llama info` command computes the resulting nominal ceilings. The rate
+measured on aifoundry3 is lower: streaming reads from every Minion saturate at
+about 100 bytes per cycle (the et-llm stream probe, and the quantised products
+of Qwen2.5 1.5B, which read their weights at 99 bytes per cycle), about
+60 GB/s at 600 MHz. For an empty key/value cache:
 
-| Model (GGUF)               | Weights read per token | Ceiling        |
-|----------------------------|------------------------|----------------|
-| Qwen2.5 0.5B Instruct Q8_0 | 525 MB                 | 244 tokens/s   |
-| Llama 3.2 1B Instruct Q4_K_M | 800 MB               | 160 tokens/s   |
-| Llama 3.1 8B Instruct Q4_K_M | 4.62 GB              | 27.7 tokens/s  |
-| Llama 3.1 8B, F16          | about 16 GB            | about 8 tokens/s |
-| Llama 3.1 8B, F32          | about 32 GB            | about 4 tokens/s, with about 2 GB left for the cache |
+| Model (GGUF)                  | Weights read per token | Nominal ceiling  | At 60 GB/s       |
+|-------------------------------|------------------------|------------------|------------------|
+| Qwen2.5 0.5B Instruct Q8_0    | 525 MB                 | 244 tokens/s     | 114 tokens/s     |
+| Llama 3.2 1B Instruct Q4_K_M  | 800 MB                 | 160 tokens/s     | 75 tokens/s      |
+| Qwen2.5 1.5B Instruct Q4_K_M  | 980 MB                 | 131 tokens/s     | 61 tokens/s      |
+| Llama 3.1 8B Instruct Q4_K_M  | 4.62 GB                | 27.7 tokens/s    | 13 tokens/s      |
+| Llama 3.1 8B, F16             | about 16 GB            | about 8 tokens/s | about 3.8 tokens/s |
+| Llama 3.1 8B, F32             | about 32 GB            | about 4 tokens/s | about 1.9 tokens/s |
+
+At F32 about 2 GB of DRAM would remain for the cache.
 
 Two consequences follow:
 
@@ -123,8 +129,8 @@ Operators, published in et-llm 0.3.0 (2026-12-18) as one kernel image,
 - [x] Decode attention: one query position against the cache, with
       grouped-query attention, the query heads of a group sharing each
       key/value block. Splitting a long cache over Minions (the
-      publish/combine protocol of et-llm 0.2.0) is deferred until long
-      contexts are measured.
+      publish/combine protocol of et-llm 0.2.0) followed in milestone 4
+      (attention split over positions, 2026-12-21).
 
 First measurements on aifoundry3 (32 shires, from the et-llm `decode`
 example): a 9728 x 896 product reads its weights at 50 GB/s, but the 896-row
@@ -312,7 +318,7 @@ may recover part of it.
 ### 4. Quantised weights and an 8B model
 
 - [x] Q8_0 matrix-vector product, dequantising in the kernel (et-llm
-      0.6.0, unreleased: `MATVEC_Q8_0`, `pack_q8_0_matrix`; `et-llama
+      0.6.0, published 2026-12-20: `MATVEC_Q8_0`, `pack_q8_0_matrix`; `et-llama
       generate` keeps Q8_0 matrices, with `--f16-weights` for the former
       conversion). On aifoundry3 (2026-12-20, 64 tokens): 55.3 tokens/s
       against 42.4 with f16 weights, 10.20 M against 13.40 M cycles per
@@ -387,6 +393,12 @@ may recover part of it.
       line), consistent with every worker reading the whole residual stream
       for its sum of squares, one miss at a time; a two-level reduction
       would bound it by a few lines per worker and one further barrier.
+      Later measurements qualified the inference about `MATVEC_Q4_K`: the
+      instruction count mattered (the shorter value step below), but the
+      et-llm stream probe (2026-12-22) showed that each Minion's misses are
+      serialised, about 0.3 bytes per cycle per stream, and that an L2
+      prefetch doubles the rate of one stream; hence the rolling prefetch
+      below.
 
       Subsequent changes on aifoundry3 (2026-12-21, same model and prompt,
       16 tokens): whole row groups in et-llm (the last, partial round of a
@@ -412,7 +424,51 @@ may recover part of it.
       | RMS_NORM    | 57               | 0.46 M           | 3.6%  |
       | ROPE_APPEND | 28               | 0.37 M           | 2.8%  |
       | SWIGLU      | 28               | 0.09 M           | 0.7%  |
-- [ ] Llama 3.1 8B Q4_K_M, measured against its 27.7 tokens/s ceiling.
+
+      A shorter Q4_K value step in et-llm (72 instructions per 64-byte
+      entry against 80: one shift per byte for both nibbles, isolated by
+      FANDI.PI) gave 42.3 tokens/s and 12.73 M cycles per token;
+      `MATVEC_Q4_K` 7.33 M (58.3%) against 7.56 M, the other operators
+      within 1% of the previous run. `tests/device.rs` gives the same
+      continuation and 2.4e-5, its 28 positions under the program schedule
+      costing 371.8 M cycles against 378.5 M.
+
+      A rolling L2 prefetch of the weights in the matrix-vector products
+      (et-llm 0.7.0: each worker requests its lines by PrefetchVA a set lead
+      ahead of its loads; `--prefetch-lead`, default 512 bytes) gave 42.8
+      tokens/s and 12.56 M cycles per token against 12.74 M without it
+      (2026-12-22); leads of 256 and 1024 bytes were within 0.1%, and 2048
+      bytes slower (12.89 M). The same prefetch of the keys and values in
+      attention (`--attention-prefetch-lead`, default 512 bytes, also the
+      launcher's default) reduced `ATTENTION` from 1.56 M to 0.82 M cycles
+      per token, and gave 45.9 tokens/s and 11.72 M cycles per token against
+      43.0 tokens/s and 12.46 M without it in the same session. The
+      continuation is the same at every lead.
+
+      | Operator    | Phases per token | Cycles per token | Share |
+      |-------------|------------------|------------------|-------|
+      | MATVEC_Q4_K | 98               | 7.11 M           | 61.5% |
+      | MATVEC_Q6_K | 29               | 2.77 M           | 23.9% |
+      | ATTENTION   | 28               | 0.82 M           | 7.1%  |
+      | RMS_NORM    | 57               | 0.46 M           | 3.9%  |
+      | ROPE_APPEND | 28               | 0.32 M           | 2.8%  |
+      | SWIGLU      | 28               | 0.09 M           | 0.8%  |
+
+      The two quantised products read 979.5 MB per token in 9.88 M cycles,
+      about 99 bytes per cycle: the measured streaming ceiling. The other
+      operators and the barriers take about 1.84 M cycles; were they free,
+      a token would take about 9.9 M cycles, about 61 tokens/s at 600 MHz,
+      so this model runs at about 75% of the practical bound of the device.
+      Further gains on it are of a few per cent each, and the remaining
+      items of this milestone take precedence.
+- [ ] et-llm 0.7.0 published, and et-llama built against it from
+      crates.io (`et-llm-rs = "0.7"`, the `[patch.crates-io]` entries
+      commented out).
+- [ ] Qwen2.5 0.5B Q8_0 measured again: 67.8 tokens/s was measured before
+      the cooperative RMS normalisation, the attention split and the
+      prefetches.
+- [ ] Llama 3.1 8B Q4_K_M, measured against its ceiling: 27.7 tokens/s
+      nominally, about 13 tokens/s at the measured streaming rate.
 - [ ] The dense Qwen3 models (0.6B to 8B): RMSNorm of each query and key
       head before RoPE, and no bias on the QKV product. The device side is
       in et-llm 0.6.0 (`DecoderLayer::query_norm` and `key_norm`, and
