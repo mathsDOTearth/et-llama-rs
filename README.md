@@ -85,7 +85,7 @@ et-llama generate <model.gguf> [--prompt <text>] [--tokens <count>]
                                [--shires <count>] [--compare]
                                [--launches] [--prefetch-lead <bytes>]
                                [--attention-prefetch-lead <bytes>]
-                               [--f16-weights]
+                               [--kv-cache <f16|f32>] [--f16-weights]
                                [--cpu [--f16-weights]]
 ```
 
@@ -131,8 +131,15 @@ prefetch (12.56M against 12.74M). `--attention-prefetch-lead` has each
 attention request its keys and values into L2 that many bytes ahead of
 its key loads (default 512; 0 disables it). With Qwen2.5 1.5B Q4_K_M the
 default reduces attention from 1.56M to 0.82M cycles per token, and the
-token from 12.46M to 11.71M cycles (45.9 tokens/s against 43.0). `--cpu` runs the host reference alone, in f32
-or, with `--f16-weights`, with f16-rounded weights.
+token from 12.46M to 11.71M cycles (45.9 tokens/s against 43.0).
+`--kv-cache` sets the element format of the key/value cache, f16 by
+default (as in llama.cpp) or f32; the host reference of `--compare` and
+`--cpu` rounds each key and value to f16 as the device does. With Llama 3.1
+8B Q4_K_M and a prompt of 4121 tokens the f16 cache takes 545 MB against
+1090 MB, and 51.23M cycles per token against 54.82M (attention 5.82M
+against 9.55M), with the same output. `--cpu` runs the host reference
+alone, with exact weights or, with `--f16-weights`, with f16-rounded
+weights.
 
 ## `et-llama tokenise`
 

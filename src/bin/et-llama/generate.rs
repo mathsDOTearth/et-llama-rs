@@ -40,11 +40,11 @@ options:
                       diagnostic: derive the rotary embedding without the
                       frequency factors of rope_freqs.weight (Llama 3), to
                       show whether a comparison is sensitive to them
-  --kv-cache <f32|f16>
-                      element format of the key/value cache (default: f32);
-                      f16 halves the cache and the bytes that attention
-                      reads, on the device and, with --cpu, in the host
-                      reference, which rounds as the device does
+  --kv-cache <f16|f32>
+                      element format of the key/value cache (default: f16,
+                      as in llama.cpp), on the device and in the host
+                      reference, which rounds as the device does; f32
+                      doubles the cache and the bytes that attention reads
 
 device options:
   --kernel <path>     the decode-rs image of et-llm-k-rs (default: the
@@ -196,7 +196,7 @@ pub fn parse_arguments(arguments: &[String]) -> Result<GenerateOptions, String> 
         parse_special: false,
         show_tokens: false,
         ignore_rope_factors: false,
-        cache_format: KvCacheFormat::F32,
+        cache_format: KvCacheFormat::F16,
     };
     let mut model_path = None;
     while let Some(argument) = remaining.next() {

@@ -797,7 +797,8 @@ may recover part of it.
       measured against 2.9e-5 with f32: host and device round values near
       an f16 rounding boundary differently). Remaining: the rate of the f16
       operator and the split over positions at long context, and the
-      prompt-progress report.
+      prompt-progress report. f16 is the default of `et-llama generate`
+      (as in llama.cpp); `--kv-cache f32` keeps the f32 cache.
 - [ ] The dense Qwen3 models (0.6B to 8B): RMSNorm of each query and key
       head before RoPE, and no bias on the QKV product. The device side is
       in et-llm 0.6.0 (`DecoderLayer::query_norm` and `key_norm`, and

@@ -16,8 +16,9 @@
 //! ```
 //!
 //! Weights are read in place from the memory-mapped file and converted to f32
-//! as they are used; activations and the key/value cache are held in f32. The
-//! implementation favours clarity over speed: it is the oracle against which
+//! as they are used; activations are held in f32, and the key/value cache in
+//! f32 or, with [`ReferenceModel::with_cache_format`], in f16 rounded as the
+//! device rounds it. The implementation favours clarity over speed: it is the oracle against which
 //! the device implementation is checked. Matrix-vector products are
 //! distributed over the host's cores by rayon.
 
