@@ -512,27 +512,30 @@ may recover part of it.
       | Operator    | Phases per token | Cycles per token | Share | Weights | Bytes per cycle |
       |-------------|------------------|------------------|-------|---------|-----------------|
       | MATVEC_Q4_K | 112              | 34.71 M          | 73.6% | 3360 MB | 97              |
-      | MATVEC_Q6_K | 33               | 10.06 M          | 21.3% | 1257 MB | 125             |
+      | MATVEC_Q6_K | 33               | 10.06 M          | 21.3% | 1090 MB | 108             |
       | ATTENTION   | 32               | 1.02 M           | 2.2%  |         |                 |
       | RMS_NORM    | 65               | 0.74 M           | 1.6%  |         |                 |
       | ROPE_APPEND | 32               | 0.49 M           | 1.0%  |         |                 |
       | SWIGLU      | 32               | 0.14 M           | 0.3%  |         |                 |
 
-      The products take 94.9% of the cycles, reading 4616 MB per token at
-      103 bytes per cycle, so the model runs at about 93% of the bound of
-      13 tokens/s by wall-clock time. The Q6_K products (the output matrix,
-      and the down and value matrices of 16 layers) read 125 bytes per
-      cycle (141 in the first measurement of Qwen2.5 1.5B), so about 100
-      bytes per cycle is not a hard ceiling of the memory system; at that
-      rate the Q4_K products would take about 26.9 M cycles rather than
-      34.7 M. The weight prefetch makes little difference at these sizes:
+      The products take 94.9% of the cycles, so the model runs at about
+      93% of the bound of 13 tokens/s by wall-clock time. The profile
+      averages over the 44 evaluated tokens, of which only 27 (the last of
+      the prompt and the 26 generated) compute logits, so the 431 MB output
+      projection counts 0.61 times per token: the products read 4450 MB per
+      evaluated token at 99.6 bytes per cycle, and the Q6_K products (the
+      output matrix, and the down and value matrices of 16 layers) 1090 MB
+      at 108. (First recorded here as 1257 MB at 125 bytes per cycle, with
+      the output projection counted in every step; corrected with the
+      per-phase record below.) The weight prefetch makes little difference at these sizes:
       leads of 0, 512, 1024 and 2048 bytes give 46.67 M, 46.79 M, 46.07 M
       and 46.41 M cycles per token (single runs of 15 evaluated tokens,
       12.2-12.3 tokens/s in each), Q4_K being fastest at 1024 (33.79 M
       against 34.67 M without prefetch) and Q6_K without prefetch (9.46 M
       against 9.58-9.75 M).
 - [x] Q4_K product rate, measured in isolation (2026-12-22). In Llama 3.1
-      8B the Q4_K products read 97 bytes per cycle against 125 for Q6_K.
+      8B the Q4_K products read 97 bytes per cycle against 125 for Q6_K
+      (corrected to 108 by the per-phase record below).
       The decode example timed the 8B shapes in both formats, each a
       single launch with its weights evicted (median of three, lead 0,
       launcher split policy):
@@ -565,12 +568,59 @@ may recover part of it.
       at 512 bytes); the et-llama sweep agrees (leads 0 to 2048 within
       1.6%). The default of 512 bytes stays, for the gains of the 0.5B and
       1.5B shapes.
-- [ ] Per-phase cycles of the program. The program record totals cycles
-      by operator, so the profile cannot attribute the 97 and 125 bytes
-      per cycle to shapes. A record per phase slot (or per weight
-      shape) would give the in-program rate of each 8B product, the
-      output projection included, without the launch floor of the
-      decode example.
+- [x] Per-phase cycles of the program (2026-12-22). The program keeps a
+      second record, one entry per phase index (et-llm `ProgramArgs::
+      phase_record`), and `--phase-profile` reports it by operator and
+      matrix shape. The record costs nothing measurable: the barrier probe
+      finds one phase per entry, the entries summing to the operator
+      record, and programs of 1, 16 and 256 phases within -1960 to +1627
+      cycles of their time without it. Llama 3.1 8B Q4_K_M on aifoundry3
+      (the haiku prompt, default leads of 512 bytes, 47.28 M cycles per
+      token, 12.2 tokens/s in generation):
+
+      | Product          | Format | Shape          | Phases per token | Cycles per phase | Cycles per token | Share | B/cycle |
+      |------------------|--------|----------------|------------------|------------------|------------------|-------|---------|
+      | q, k             | Q4_K   | 5120 x 4096    | 16               | 135.3k           | 2.16 M           | 4.6%  | 87.2    |
+      | v                | Q6_K   | 1024 x 4096    | 16               | 43.8k            | 0.70 M           | 1.5%  | 78.5    |
+      | q, k, v          | Q4_K   | 6144 x 4096    | 16               | 156.0k           | 2.50 M           | 5.3%  | 90.7    |
+      | o                | Q4_K   | 4096 x 4096    | 32               | 99.0k            | 3.17 M           | 6.7%  | 95.3    |
+      | gate, up         | Q4_K   | 28672 x 4096   | 32               | 677.6k           | 21.68 M          | 46.1% | 97.5    |
+      | down             | Q4_K   | 4096 x 14336   | 16               | 315.4k           | 5.05 M           | 10.7% | 104.7   |
+      | down             | Q6_K   | 4096 x 14336   | 16               | 445.7k           | 7.13 M           | 15.2% | 108.1   |
+      | output           | Q6_K   | 128256 x 4096  | 0.61             | 3709.2k          | 2.28 M           | 4.8%  | 116.2   |
+
+      The gap between the formats was largely an artefact of accounting:
+      with the output projection counted on the 27 of 44 steps that run
+      it, Q6_K reads 108 bytes per cycle against 97.2 for Q4_K (11%, not
+      29%). The remainder is the mix of shapes. The one shape that both
+      formats run in the program, the down projection, reads 104.7 (Q4_K)
+      and 108.1 (Q6_K) bytes per cycle, 3% apart. Q6_K also holds the
+      largest product (the output projection, 116.2), and Q4_K the
+      smaller ones (QKV and o, 87 to 95). The Q4_K kernel therefore needs
+      no format-specific work. A generated token takes 47.28 - 2.28 +
+      3.71 = 48.72 M cycles, 12.3 tokens/s at 600 MHz, in agreement with
+      the 12.2 measured.
+
+      Every product runs faster in the program than in the decode example
+      (gate and up 677.6k against 765.9k cycles, o 99.0k against 127.9k,
+      down 315.4k against 461.1k in Q4_K and 445.7k against 561.8k in
+      Q6_K). The launch floor (about 38-42k cycles in the barrier probe)
+      accounts for part of the difference. The rest, 50 to 105k cycles on
+      the down projections, is not explained by the lead of 512 bytes,
+      which gains 2.6% on the Q4_K down projection in isolation. For
+      absolute rates the phase record is the reference, not the decode
+      example. The figure of 141 bytes per cycle for the Q6_K products of
+      Qwen2.5 1.5B (above) averaged its 191 MB output matrix over every
+      step in the same way, and is probably an overestimate; a run with
+      `--phase-profile` would settle it.
+
+      The remaining product cycles lie mostly in the gate and up
+      projection (46% of the token at 97.5 bytes per cycle). At the 116.2
+      bytes per cycle of the output projection it would take 18.2 M
+      rather than 21.7 M cycles per token. The smaller products (QKV, v
+      and o: 772 MB in 8.5 M cycles) would take 6.6 M. Whether the larger
+      phase reaches the higher rate because of its length, its 8016 row
+      groups or its split is not yet known.
 - [ ] Rotary frequency factors checked at long context. Agreement with
       llama.cpp at 44 positions does not test the factors of
       `rope_freqs.weight`, which scale only the low-frequency pairs, whose
