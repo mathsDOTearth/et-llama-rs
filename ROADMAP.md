@@ -383,7 +383,9 @@ may recover part of it.
       or one phase over row ranges of differing formats, would save at most
       about 0.7 M cycles per token (4%). `MATVEC_Q6_K` is dominated by the
       tied output matrix (151936 x 1536, 191 MB in one phase), which streams
-      at 141 bytes per cycle; the smaller `MATVEC_Q4_K` phases (1.3 to
+      at 141 bytes per cycle (an overestimate, the output matrix being
+      counted on every step: the per-phase record of 2026-12-22 gives 114
+      for the output matrix and 95 for the Q6_K products); the smaller `MATVEC_Q4_K` phases (1.3 to
       15.5 MB) reach 82. In the decode example, too, Q4_K moves fewer bytes
       per cycle than Q6_K of the same shape (8960 x 1536: about 81 against
       96 net of the launch) while evaluating more weights per cycle, which
@@ -609,10 +611,7 @@ may recover part of it.
       the down projections, is not explained by the lead of 512 bytes,
       which gains 2.6% on the Q4_K down projection in isolation. For
       absolute rates the phase record is the reference, not the decode
-      example. The figure of 141 bytes per cycle for the Q6_K products of
-      Qwen2.5 1.5B (above) averaged its 191 MB output matrix over every
-      step in the same way, and is probably an overestimate; a run with
-      `--phase-profile` would settle it.
+      example.
 
       The remaining product cycles lie mostly in the gate and up
       projection (46% of the token at 97.5 bytes per cycle). At the 116.2
@@ -621,6 +620,46 @@ may recover part of it.
       and o: 772 MB in 8.5 M cycles) would take 6.6 M. Whether the larger
       phase reaches the higher rate because of its length, its 8016 row
       groups or its split is not yet known.
+
+      Qwen2.5 1.5B Instruct Q4_K_M, under the same conditions (11.81 M
+      cycles per token, 45.6 tokens/s in generation):
+
+      | Product          | Format | Shape          | Phases per token | Cycles per phase | Cycles per token | Share | B/cycle |
+      |------------------|--------|----------------|------------------|------------------|------------------|-------|---------|
+      | q, k             | Q4_K   | 1792 x 1536    | 14               | 23.9k            | 0.33 M           | 2.9%  | 64.8    |
+      | v                | Q6_K   | 256 x 1536     | 14               | 21.1k            | 0.30 M           | 2.5%  | 15.3    |
+      | q, k, v          | Q4_K   | 2048 x 1536    | 14               | 23.7k            | 0.33 M           | 2.9%  | 74.5    |
+      | o                | Q4_K   | 1536 x 1536    | 28               | 20.4k            | 0.57 M           | 4.9%  | 65.0    |
+      | gate, up         | Q4_K   | 17920 x 1536   | 28               | 169.2k           | 4.74 M           | 40.8% | 91.5    |
+      | down             | Q4_K   | 1536 x 8960    | 14               | 83.0k            | 1.16 M           | 10.0% | 93.3    |
+      | down             | Q6_K   | 1536 x 8960    | 14               | 114.2k           | 1.60 M           | 13.8% | 98.8    |
+      | output           | Q6_K   | 151936 x 1536  | 0.53             | 1683.4k          | 0.89 M           | 7.7%  | 113.7   |
+
+      The figure of 141 bytes per cycle for the Q6_K products of this model
+      (above) is confirmed as an overestimate of the same kind: the output
+      projection runs on 17 of 32 steps, and the Q6_K products read 264 MB
+      per evaluated token at 94.8 bytes per cycle, against 625.6 MB at 87.6
+      for Q4_K. The down projection, again the one shape common to both
+      formats, reads 93.3 (Q4_K) and 98.8 (Q6_K), 6% apart. A generated
+      token takes 11.81 - 0.89 + 1.68 = 12.60 M cycles (47.6 tokens/s at
+      600 MHz).
+
+      Two patterns hold in both models. First, the gate and up projection
+      is the largest cost (41 to 46%) and reads well below the output
+      projection (91.5 against 113.7, 97.5 against 116.2) although both are
+      long phases. A difference of distribution is the likely cause: at 16
+      rows per row group the gate and up projection has 1120 (1.5B) or 1792
+      (8B) row groups, 1.1 or 1.75 per worker, against 9.3 and 7.8 per
+      worker for the output projection, so its last, partial round of
+      split row groups weighs far more. This is a hypothesis for a split
+      sweep of that phase to test. Second, the phases of the attention
+      products in 1.5B take 20 to 24k cycles whatever their size (the 0.32
+      MB value product 21.1k, the 1.3 MB o product 20.4k, the 1.8 MB QKV
+      product 23.7k), a floor of a phase on 1024 workers; together they take 1.53 M cycles per token
+      (13%) for 88 MB. Merging the value product into the QKV phase (one
+      phase over row ranges of differing formats) would remove 14 phases,
+      at most about 0.25 M cycles per token (2%) in 1.5B and less in 8B,
+      where the value phase is 43.8k cycles.
 - [ ] Rotary frequency factors checked at long context. Agreement with
       llama.cpp at 44 positions does not test the factors of
       `rope_freqs.weight`, which scale only the low-frequency pairs, whose
