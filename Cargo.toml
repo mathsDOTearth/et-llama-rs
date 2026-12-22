@@ -25,7 +25,7 @@ path = "src/bin/et-llama/main.rs"
 exclude = ["et-llama-k-rs"]
 
 [dependencies]
-et-llm-rs = "0.7"
+et-llm-rs = "0.8"
 et-rs = "0.7"
 fancy-regex = "0.21.0"
 memmap2 = "0.9.12"
@@ -33,7 +33,7 @@ rayon = "1.12.0"
 
 # Development against unpublished SDK or et-llm changes: clone et-rs beside this
 # project (as ../et-rs) and uncomment the entries required.
-[patch.crates-io]
-et-abi = { path = "../et-rs/et-abi" }
-et-rs = { path = "../et-rs/et-rs" }
-et-llm-rs = { path = "../et-rs/et-llm-rs" }
+# [patch.crates-io]
+# et-abi = { path = "../et-rs/et-abi" }
+# et-rs = { path = "../et-rs/et-rs" }
+# et-llm-rs = { path = "../et-rs/et-llm-rs" }
