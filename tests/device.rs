@@ -293,8 +293,8 @@ fn check_agreement<Tr: et_soc1::transport::Transport>(
     // rounded to adjacent f16 values by the two (a relative difference of
     // up to 2^-11), so the logits agree less closely than with an f32 cache,
     // although both apply the same rounding. Qwen2.5 0.5B Q8_0 measured
-    // 2.9e-5 with an f32 cache and 1.2e-2 with an f16 cache. The tolerances
-    // are applied to Qwen3.5 before any measurement of it.
+    // 2.9e-5 with an f32 cache and 1.2e-2 with an f16 cache, Qwen3.5 0.8B
+    // Q8_0 1.9e-5 and 1.1e-3.
     let tolerance = match model.cache_format() {
         KvCacheFormat::F32 => 0.01,
         KvCacheFormat::F16 => 0.03,

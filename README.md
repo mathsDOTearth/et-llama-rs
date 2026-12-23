@@ -25,10 +25,9 @@ phases separated by a device-wide barrier, and Q8_0, Q4_K and Q6_K matrices
 are used as stored. On aifoundry3, with 32 shires, generation runs at 82.9
 tokens/s for Qwen2.5 0.5B Q8_0, 45.9 for Qwen2.5 1.5B Q4_K_M and 12.1 for
 Llama 3.1 8B Q4_K_M. The next major goal is Qwen 4 (Qwen4-35B-A3B),
-approached through Qwen3.5 and Qwen3.6. Qwen3.5 0.8B runs on the host
-reference (`--cpu`), in agreement with llama.cpp; its recurrent and
-gated-attention layers are connected to the device operators, but have not
-yet been run on the hardware.
+approached through Qwen3.5 and Qwen3.6. Qwen3.5 0.8B Q8_0, with its
+recurrent and gated-attention layers, runs on the device at 59.5 tokens/s, in
+agreement with the host reference and through it with llama.cpp.
 
 `et-llama info` assesses a GGUF model against the device; `et-llama tokenise`
 runs the tokeniser; `et-llama generate` runs the model on the device, with
