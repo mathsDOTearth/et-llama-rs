@@ -15,12 +15,28 @@
 //! logits = Woutput (rms_norm(x) * output_norm)
 //! ```
 //!
+//! In Qwen3.5 three layers of every four replace the attention by a Gated
+//! DeltaNet, whose recurrence is in [`delta_net`](crate::delta_net):
+//!
+//! ```text
+//!     q, k, v = silu(convolution(Wqkv h))            (over the last 4 tokens)
+//!     q, k = l2_normalise(q), l2_normalise(k)        (per head)
+//!     g = a * softplus(Walpha h + b)                 (per value head, a < 0)
+//!     beta = sigmoid(Wbeta h)                        (per value head)
+//!     o = delta_net(q, k, v, g, beta)
+//!     x = x + Wo (rms_norm(o) * norm * silu(Wz h))   (norm per head)
+//! ```
+//!
+//! and the fourth is an attention whose queries and keys are normalised per
+//! head before the rotary embedding and whose output is multiplied by the
+//! sigmoid of a gate, a further projection of `h`.
+//!
 //! Weights are read in place from the memory-mapped file and converted to f32
 //! as they are used; activations are held in f32, and the key/value cache in
 //! f32 or, with [`ReferenceModel::with_cache_format`], in f16 rounded as the
-//! device rounds it. The implementation favours clarity over speed: it is the oracle against which
-//! the device implementation is checked. Matrix-vector products are
-//! distributed over the host's cores by rayon.
+//! device rounds it. The implementation favours clarity over speed: it is
+//! the oracle against which the device implementation is checked.
+//! Matrix-vector products are distributed over the host's cores by rayon.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -28,8 +44,11 @@ use std::fmt;
 use et_llm::decode::{KvCacheFormat, f16_round};
 use rayon::prelude::*;
 
+use crate::delta_net::{ConvolutionHistory, DeltaNetShape, DeltaNetState, l2_normalise, softplus};
 use crate::gguf::GgufFile;
-use crate::model::{ModelConfig, ModelConfigError, OUTPUT_TENSOR, TOKEN_EMBEDDING_TENSOR};
+use crate::model::{
+    ModelConfig, ModelConfigError, OUTPUT_TENSOR, QWEN35_ARCHITECTURE, TOKEN_EMBEDDING_TENSOR,
+};
 use crate::weights::{Matrix, ModelWeights, WeightsError, shared_quantised_format};
 
 /// Default base frequency of the rotary position embedding.
@@ -105,7 +124,7 @@ pub enum RopeStyle {
     /// Adjacent dimensions `(2i, 2i + 1)` (Llama, whose GGUF conversion
     /// permutes the query and key weights to suit).
     Interleaved,
-    /// Dimensions `(i, i + n/2)` of the rotated span (Qwen2, GPT-NeoX).
+    /// Dimensions `(i, i + n/2)` of the rotated span (Qwen2, Qwen3.5, GPT-NeoX).
     Halves,
 }
 
@@ -166,20 +185,161 @@ pub enum WeightRounding {
     F16ExceptQuantised,
 }
 
-/// Weights of one transformer layer.
+/// Weights of one layer: a token mixer, then a feed-forward network.
 pub struct Layer {
-    pub attention_norm: Vec<f32>,
+    /// Weight of the RMS normalisation before the token mixer.
+    pub mixer_norm: Vec<f32>,
+    pub mixer: TokenMixer,
+    pub feed_forward_norm: Vec<f32>,
+    pub gate: Matrix,
+    pub up: Matrix,
+    pub down: Matrix,
+}
+
+/// The part of a layer that combines the current token with earlier ones.
+pub enum TokenMixer {
+    Attention(Attention),
+    DeltaNet(DeltaNet),
+}
+
+/// Weights of an attention layer.
+pub struct Attention {
+    /// The query projection. When `output_gated`, each head of the product
+    /// is the query followed by the output gate, each of the key length.
     pub query: Matrix,
     pub key: Matrix,
     pub value: Matrix,
     pub query_bias: Option<Vec<f32>>,
     pub key_bias: Option<Vec<f32>>,
     pub value_bias: Option<Vec<f32>>,
-    pub attention_output: Matrix,
-    pub feed_forward_norm: Vec<f32>,
-    pub gate: Matrix,
-    pub up: Matrix,
-    pub down: Matrix,
+    /// Weight of the RMS normalisation of each query head.
+    pub query_norm: Option<Vec<f32>>,
+    /// Weight of the RMS normalisation of each key head.
+    pub key_norm: Option<Vec<f32>>,
+    /// Whether the output is multiplied by the sigmoid of a gate.
+    pub output_gated: bool,
+    pub output: Matrix,
+}
+
+/// Weights of a Gated DeltaNet layer.
+pub struct DeltaNet {
+    pub shape: DeltaNetShape,
+    /// Projection to the queries, keys and values, in this order.
+    pub query_key_value: Matrix,
+    /// Projection to the output gate.
+    pub output_gate: Matrix,
+    /// Kernel of the depthwise convolution, the weights of each channel
+    /// contiguous, that of the oldest token first.
+    pub convolution: Vec<f32>,
+    /// Projection to the decay input of each value head.
+    pub alpha: Matrix,
+    /// Bias of the decay input.
+    pub alpha_bias: Vec<f32>,
+    /// Decay rate of each value head; negative.
+    pub decay_rate: Vec<f32>,
+    /// Projection to the update rate of each value head, before the sigmoid.
+    pub beta: Matrix,
+    /// Weight of the RMS normalisation of each output head.
+    pub output_norm: Vec<f32>,
+    pub output: Matrix,
+}
+
+impl Attention {
+    /// Locates the tensors of an attention layer, whose names `name` derives
+    /// from their suffixes.
+    fn load(
+        weights: &ModelWeights,
+        config: &ModelConfig,
+        name: &mut impl FnMut(&str) -> String,
+    ) -> Result<Self, ReferenceError> {
+        let embedding_length = config.embedding_length as usize;
+        let key_length = config.key_length as usize;
+        let value_length = config.value_length as usize;
+        let output_gated = config.architecture == QWEN35_ARCHITECTURE;
+        if output_gated && key_length != value_length {
+            return Err(ReferenceError::Unsupported(format!(
+                "an output gate with key length {key_length} and value length {value_length}"
+            )));
+        }
+        let query_width =
+            config.head_count as usize * key_length * if output_gated { 2 } else { 1 };
+        let key_width = config.kv_head_count as usize * key_length;
+        let value_width = config.kv_head_count as usize * value_length;
+        // The norms are read only for the architecture that requires them;
+        // in a file of another they are reported as unused.
+        let mut head_norm = |suffix: &str| -> Result<Option<Vec<f32>>, ReferenceError> {
+            if !output_gated {
+                return Ok(None);
+            }
+            Ok(Some(weights.vector(&name(suffix), key_length)?))
+        };
+        let query_norm = head_norm("attn_q_norm.weight")?;
+        let key_norm = head_norm("attn_k_norm.weight")?;
+        Ok(Self {
+            query: weights.matrix(&name("attn_q.weight"), embedding_length, query_width)?,
+            key: weights.matrix(&name("attn_k.weight"), embedding_length, key_width)?,
+            value: weights.matrix(&name("attn_v.weight"), embedding_length, value_width)?,
+            query_bias: weights.optional_vector(&name("attn_q.bias"), query_width)?,
+            key_bias: weights.optional_vector(&name("attn_k.bias"), key_width)?,
+            value_bias: weights.optional_vector(&name("attn_v.bias"), value_width)?,
+            query_norm,
+            key_norm,
+            output_gated,
+            output: weights.matrix(
+                &name("attn_output.weight"),
+                config.head_count as usize * value_length,
+                embedding_length,
+            )?,
+        })
+    }
+}
+
+impl DeltaNet {
+    /// Locates the tensors of a Gated DeltaNet layer, whose names `name`
+    /// derives from their suffixes.
+    fn load(
+        weights: &ModelWeights,
+        config: &ModelConfig,
+        shape: DeltaNetShape,
+        name: &mut impl FnMut(&str) -> String,
+    ) -> Result<Self, ReferenceError> {
+        let embedding_length = config.embedding_length as usize;
+        let channels = shape.channels();
+        let value_elements = shape.value_elements();
+        let value_heads = shape.value_heads;
+        let kernel = weights.matrix(
+            &name("ssm_conv1d.weight"),
+            shape.convolution_length,
+            channels,
+        )?;
+        let mut convolution = vec![0.0; channels * shape.convolution_length];
+        for (channel, row) in convolution
+            .chunks_exact_mut(shape.convolution_length)
+            .enumerate()
+        {
+            kernel.dequantise_row(weights, channel, row);
+        }
+        Ok(Self {
+            shape,
+            query_key_value: weights.matrix(
+                &name("attn_qkv.weight"),
+                embedding_length,
+                channels,
+            )?,
+            output_gate: weights.matrix(
+                &name("attn_gate.weight"),
+                embedding_length,
+                value_elements,
+            )?,
+            convolution,
+            alpha: weights.matrix(&name("ssm_alpha.weight"), embedding_length, value_heads)?,
+            alpha_bias: weights.vector(&name("ssm_dt.bias"), value_heads)?,
+            decay_rate: weights.vector(&name("ssm_a"), value_heads)?,
+            beta: weights.matrix(&name("ssm_beta.weight"), embedding_length, value_heads)?,
+            output_norm: weights.vector(&name("ssm_norm.weight"), shape.head_length)?,
+            output: weights.matrix(&name("ssm_out.weight"), value_elements, embedding_length)?,
+        })
+    }
 }
 
 /// Returns an error naming the tensors of `file` that are not in
@@ -236,7 +396,9 @@ impl ReferenceModel {
         let config = ModelConfig::from_gguf(weights.gguf())?;
         let rope_style = match config.architecture.as_str() {
             "llama" => RopeStyle::Interleaved,
-            "qwen2" => RopeStyle::Halves,
+            // The three sections of the rotary embedding of Qwen3.5 differ
+            // only for images: the positions of a text token are equal.
+            "qwen2" | QWEN35_ARCHITECTURE => RopeStyle::Halves,
             other => {
                 return Err(ReferenceError::Unsupported(format!("architecture {other}")));
             }
@@ -252,9 +414,6 @@ impl ReferenceModel {
         let kv_head_count = config.kv_head_count as usize;
         let key_length = config.key_length as usize;
         let value_length = config.value_length as usize;
-        let query_width = head_count * key_length;
-        let key_width = kv_head_count * key_length;
-        let value_width = kv_head_count * value_length;
 
         let vocabulary_size = weights
             .tensor_info(TOKEN_EMBEDDING_TENSOR)?
@@ -279,6 +438,11 @@ impl ReferenceModel {
         ]
         .map(str::to_owned)
         .into();
+        let feed_forward_norm_suffix = if config.architecture == QWEN35_ARCHITECTURE {
+            "post_attention_norm.weight"
+        } else {
+            "ffn_norm.weight"
+        };
         let mut layers = Vec::with_capacity(config.layer_count as usize);
         for index in 0..config.layer_count {
             let mut name = |suffix: &str| {
@@ -288,20 +452,17 @@ impl ReferenceModel {
             };
             let gate_info = weights.tensor_info(&name("ffn_gate.weight"))?;
             let feed_forward_length = gate_info.dimensions.get(1).copied().unwrap_or(0) as usize;
+            let mixer = match config.recurrent_layer(index) {
+                Some(shape) => {
+                    TokenMixer::DeltaNet(DeltaNet::load(&weights, &config, *shape, &mut name)?)
+                }
+                None => TokenMixer::Attention(Attention::load(&weights, &config, &mut name)?),
+            };
             layers.push(Layer {
-                attention_norm: weights.vector(&name("attn_norm.weight"), embedding_length)?,
-                query: weights.matrix(&name("attn_q.weight"), embedding_length, query_width)?,
-                key: weights.matrix(&name("attn_k.weight"), embedding_length, key_width)?,
-                value: weights.matrix(&name("attn_v.weight"), embedding_length, value_width)?,
-                query_bias: weights.optional_vector(&name("attn_q.bias"), query_width)?,
-                key_bias: weights.optional_vector(&name("attn_k.bias"), key_width)?,
-                value_bias: weights.optional_vector(&name("attn_v.bias"), value_width)?,
-                attention_output: weights.matrix(
-                    &name("attn_output.weight"),
-                    head_count * value_length,
-                    embedding_length,
-                )?,
-                feed_forward_norm: weights.vector(&name("ffn_norm.weight"), embedding_length)?,
+                mixer_norm: weights.vector(&name("attn_norm.weight"), embedding_length)?,
+                mixer,
+                feed_forward_norm: weights
+                    .vector(&name(feed_forward_norm_suffix), embedding_length)?,
                 gate: weights.matrix(
                     &name("ffn_gate.weight"),
                     embedding_length,
@@ -462,7 +623,7 @@ impl ReferenceModel {
         self.output.output_length
     }
 
-    /// Weights of the transformer layers, in order.
+    /// Weights of the layers, in order.
     pub fn layers(&self) -> &[Layer] {
         &self.layers
     }
@@ -501,7 +662,7 @@ impl ReferenceModel {
         Ok(())
     }
 
-    /// Opens a session with a key/value cache of `capacity` positions.
+    /// Opens a session of at most `capacity` positions.
     pub fn session(&self, capacity: usize) -> ReferenceSession<'_> {
         ReferenceSession::new(self, capacity)
     }
@@ -568,6 +729,21 @@ pub fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
+/// Logistic function, `1 / (1 + e^-x)`.
+pub fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+/// Applies [`rms_norm`] to each head of `vector`, a head having the length of
+/// `weight`.
+fn rms_norm_heads(vector: &mut [f32], weight: &[f32], epsilon: f32) {
+    let mut normalised = vec![0.0; weight.len()];
+    for head in vector.chunks_exact_mut(weight.len()) {
+        rms_norm(head, weight, epsilon, &mut normalised);
+        head.copy_from_slice(&normalised);
+    }
+}
+
 /// Replaces `values` by their softmax.
 pub fn softmax(values: &mut [f32]) {
     let maximum = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -588,22 +764,43 @@ fn add_in_place(target: &mut [f32], addend: &[f32]) {
     }
 }
 
-/// Key/value cache and working buffers of one sequence.
+/// What a layer retains of the earlier tokens of a sequence.
+enum LayerState {
+    /// Keys and values of every position, position-major: `kv_head_count`
+    /// heads for each position.
+    Cache { keys: Vec<f32>, values: Vec<f32> },
+    /// The recurrent state of a Gated DeltaNet, of fixed size.
+    Recurrent {
+        history: ConvolutionHistory,
+        state: DeltaNetState,
+    },
+}
+
+impl LayerState {
+    /// The state before the first token of a sequence of at most `capacity`
+    /// tokens.
+    fn new(model: &ReferenceModel, layer: &Layer, capacity: usize) -> Self {
+        match &layer.mixer {
+            TokenMixer::Attention(_) => Self::Cache {
+                keys: Vec::with_capacity(capacity * model.kv_head_count * model.key_length),
+                values: Vec::with_capacity(capacity * model.kv_head_count * model.value_length),
+            },
+            TokenMixer::DeltaNet(delta_net) => Self::Recurrent {
+                history: ConvolutionHistory::new(&delta_net.shape),
+                state: DeltaNetState::new(delta_net.shape),
+            },
+        }
+    }
+}
+
+/// State and working buffers of one sequence.
 pub struct ReferenceSession<'model> {
     model: &'model ReferenceModel,
     capacity: usize,
     position: usize,
-    /// Keys of each layer, `capacity * kv_head_count * key_length` elements,
-    /// position-major.
-    keys: Vec<Vec<f32>>,
-    /// Values of each layer, laid out as the keys.
-    values: Vec<Vec<f32>>,
+    layer_states: Vec<LayerState>,
     residual: Vec<f32>,
     normalised: Vec<f32>,
-    query: Vec<f32>,
-    key: Vec<f32>,
-    value: Vec<f32>,
-    attention: Vec<f32>,
     projected: Vec<f32>,
     gate: Vec<f32>,
     up: Vec<f32>,
@@ -612,9 +809,6 @@ pub struct ReferenceSession<'model> {
 
 impl<'model> ReferenceSession<'model> {
     fn new(model: &'model ReferenceModel, capacity: usize) -> Self {
-        let layer_count = model.layers.len();
-        let key_width = model.kv_head_count * model.key_length;
-        let value_width = model.kv_head_count * model.value_length;
         let feed_forward_length = model
             .layers
             .first()
@@ -623,14 +817,13 @@ impl<'model> ReferenceSession<'model> {
             model,
             capacity,
             position: 0,
-            keys: vec![Vec::with_capacity(capacity * key_width); layer_count],
-            values: vec![Vec::with_capacity(capacity * value_width); layer_count],
+            layer_states: model
+                .layers
+                .iter()
+                .map(|layer| LayerState::new(model, layer, capacity))
+                .collect(),
             residual: vec![0.0; model.embedding_length],
             normalised: vec![0.0; model.embedding_length],
-            query: vec![0.0; model.head_count * model.key_length],
-            key: vec![0.0; key_width],
-            value: vec![0.0; value_width],
-            attention: vec![0.0; model.head_count * model.value_length],
             projected: vec![0.0; model.embedding_length],
             gate: vec![0.0; feed_forward_length],
             up: vec![0.0; feed_forward_length],
@@ -643,12 +836,12 @@ impl<'model> ReferenceSession<'model> {
         self.position
     }
 
-    /// Capacity of the key/value cache, in positions.
+    /// Greatest number of positions of the sequence.
     pub fn capacity(&self) -> usize {
         self.capacity
     }
 
-    /// Evaluates `token` at the next position, extending the cache, without
+    /// Evaluates `token` at the next position, extending the state, without
     /// computing logits (as for all but the last token of a prompt).
     pub fn evaluate(&mut self, token: u32) -> Result<(), ReferenceError> {
         self.advance(token)
@@ -679,48 +872,36 @@ impl<'model> ReferenceSession<'model> {
         if self.position >= self.capacity {
             return Err(ReferenceError::ContextFull(self.capacity));
         }
-        let position = self.position;
         model.embed(token, &mut self.residual)?;
 
-        for (layer_index, layer) in model.layers.iter().enumerate() {
+        for (layer, state) in model.layers.iter().zip(&mut self.layer_states) {
             rms_norm(
                 &self.residual,
-                &layer.attention_norm,
+                &layer.mixer_norm,
                 model.rms_norm_epsilon,
                 &mut self.normalised,
             );
-            // The device keeps each of the three matrices in its own format.
-            for (matrix, output) in [
-                (&layer.query, &mut self.query),
-                (&layer.key, &mut self.key),
-                (&layer.value, &mut self.value),
-            ] {
-                model.multiply(matrix, &[matrix], &self.normalised, output);
-            }
-            for (vector, bias) in [
-                (&mut self.query, &layer.query_bias),
-                (&mut self.key, &layer.key_bias),
-                (&mut self.value, &layer.value_bias),
-            ] {
-                if let Some(bias) = bias {
-                    add_in_place(vector, bias);
+            match (&layer.mixer, state) {
+                (TokenMixer::Attention(attention), LayerState::Cache { keys, values }) => model
+                    .attend(
+                        attention,
+                        self.position,
+                        keys,
+                        values,
+                        &self.normalised,
+                        &mut self.projected,
+                    ),
+                (TokenMixer::DeltaNet(delta_net), LayerState::Recurrent { history, state }) => {
+                    model.recur(
+                        delta_net,
+                        history,
+                        state,
+                        &self.normalised,
+                        &mut self.projected,
+                    );
                 }
+                _ => unreachable!("the state of each layer is created for its token mixer"),
             }
-            model
-                .rope
-                .apply(&mut self.query, model.key_length, position);
-            model.rope.apply(&mut self.key, model.key_length, position);
-            let format = model.cache_format;
-            self.keys[layer_index].extend(self.key.iter().map(|&key| format.round(key)));
-            self.values[layer_index].extend(self.value.iter().map(|&value| format.round(value)));
-
-            self.attend(layer_index);
-            model.multiply(
-                &layer.attention_output,
-                &[&layer.attention_output],
-                &self.attention,
-                &mut self.projected,
-            );
             add_in_place(&mut self.residual, &self.projected);
 
             rms_norm(
@@ -741,22 +922,89 @@ impl<'model> ReferenceSession<'model> {
         self.position += 1;
         Ok(())
     }
+}
 
-    /// Causal grouped-query attention of the current query over the cache of
-    /// `layer_index`, which already holds the current position.
-    fn attend(&mut self, layer_index: usize) {
-        let model = self.model;
-        let key_length = model.key_length;
-        let value_length = model.value_length;
-        let kv_head_count = model.kv_head_count;
-        let group_size = model.head_count / kv_head_count;
-        let positions = self.position + 1;
+/// The token mixers.
+impl ReferenceModel {
+    /// The product of `matrix`, a device product of its own, with `input`.
+    fn project(&self, matrix: &Matrix, input: &[f32]) -> Vec<f32> {
+        let mut output = vec![0.0; matrix.output_length];
+        self.multiply(matrix, &[matrix], input, &mut output);
+        output
+    }
+
+    /// Causal grouped-query attention of the token at `position`, whose
+    /// normalised residual is `input`, over the cached `keys` and `values`,
+    /// to which those of the token are first appended.
+    fn attend(
+        &self,
+        attention: &Attention,
+        position: usize,
+        keys: &mut Vec<f32>,
+        values: &mut Vec<f32>,
+        input: &[f32],
+        output: &mut [f32],
+    ) {
+        let key_length = self.key_length;
+        // The device keeps each of the three matrices in its own format.
+        let [mut query, mut key, value] = [
+            (&attention.query, &attention.query_bias),
+            (&attention.key, &attention.key_bias),
+            (&attention.value, &attention.value_bias),
+        ]
+        .map(|(matrix, bias)| {
+            let mut vector = self.project(matrix, input);
+            if let Some(bias) = bias {
+                add_in_place(&mut vector, bias);
+            }
+            vector
+        });
+        let mut gate = Vec::new();
+        if attention.output_gated {
+            let mut query_heads = Vec::with_capacity(query.len() / 2);
+            for head in query.chunks_exact(2 * key_length) {
+                query_heads.extend_from_slice(&head[..key_length]);
+                gate.extend_from_slice(&head[key_length..]);
+            }
+            query = query_heads;
+        }
+        for (vector, norm) in [
+            (&mut query, &attention.query_norm),
+            (&mut key, &attention.key_norm),
+        ] {
+            if let Some(norm) = norm {
+                rms_norm_heads(vector, norm, self.rms_norm_epsilon);
+            }
+            self.rope.apply(vector, key_length, position);
+        }
+        let format = self.cache_format;
+        keys.extend(key.iter().map(|&key| format.round(key)));
+        values.extend(value.iter().map(|&value| format.round(value)));
+
+        let mut attended = self.attention_heads(&query, keys, values, position + 1);
+        for (attended, gate) in attended.iter_mut().zip(&gate) {
+            *attended *= sigmoid(*gate);
+        }
+        self.multiply(&attention.output, &[&attention.output], &attended, output);
+    }
+
+    /// The values averaged, for each query head, by the softmax of the scaled
+    /// inner products of the query with the keys of the first `positions`
+    /// positions.
+    fn attention_heads(
+        &self,
+        query: &[f32],
+        keys: &[f32],
+        values: &[f32],
+        positions: usize,
+    ) -> Vec<f32> {
+        let key_length = self.key_length;
+        let value_length = self.value_length;
+        let kv_head_count = self.kv_head_count;
+        let group_size = self.head_count / kv_head_count;
         let scale = 1.0 / (key_length as f32).sqrt();
-        let keys = &self.keys[layer_index];
-        let values = &self.values[layer_index];
-        let query = &self.query;
-
-        self.attention
+        let mut attended = vec![0.0; self.head_count * value_length];
+        attended
             .par_chunks_mut(value_length)
             .enumerate()
             .for_each(|(head, output)| {
@@ -770,7 +1018,6 @@ impl<'model> ReferenceSession<'model> {
                     })
                     .collect();
                 softmax(&mut scores);
-                output.fill(0.0);
                 for (position, weight) in scores.iter().enumerate() {
                     let start = (position * kv_head_count + kv_head) * value_length;
                     for (out, value) in output.iter_mut().zip(&values[start..start + value_length])
@@ -779,6 +1026,53 @@ impl<'model> ReferenceSession<'model> {
                     }
                 }
             });
+        attended
+    }
+
+    /// Gated DeltaNet: advances `history` and `state` by the token whose
+    /// normalised residual is `input`.
+    fn recur(
+        &self,
+        delta_net: &DeltaNet,
+        history: &mut ConvolutionHistory,
+        state: &mut DeltaNetState,
+        input: &[f32],
+        output: &mut [f32],
+    ) {
+        let shape = &delta_net.shape;
+        let epsilon = self.rms_norm_epsilon;
+        let mut query_key_value = self.project(&delta_net.query_key_value, input);
+        history.convolve(&delta_net.convolution, &mut query_key_value);
+        for x in &mut query_key_value {
+            *x = silu(*x);
+        }
+        let (query_key, value) = query_key_value.split_at_mut(2 * shape.key_elements());
+        for head in query_key.chunks_exact_mut(shape.head_length) {
+            l2_normalise(head, epsilon);
+        }
+        let (query, key) = query_key.split_at(shape.key_elements());
+
+        let mut log_decay = self.project(&delta_net.alpha, input);
+        for ((alpha, bias), rate) in log_decay
+            .iter_mut()
+            .zip(&delta_net.alpha_bias)
+            .zip(&delta_net.decay_rate)
+        {
+            *alpha = rate * softplus(*alpha + bias);
+        }
+        let mut update_rate = self.project(&delta_net.beta, input);
+        for beta in &mut update_rate {
+            *beta = sigmoid(*beta);
+        }
+
+        let mut retrieved = vec![0.0; shape.value_elements()];
+        state.step(query, key, value, &log_decay, &update_rate, &mut retrieved);
+        rms_norm_heads(&mut retrieved, &delta_net.output_norm, epsilon);
+        let gate = self.project(&delta_net.output_gate, input);
+        for (retrieved, gate) in retrieved.iter_mut().zip(&gate) {
+            *retrieved *= silu(*gate);
+        }
+        self.multiply(&delta_net.output, &[&delta_net.output], &retrieved, output);
     }
 }
 
@@ -794,13 +1088,13 @@ pub fn greedy(logits: &[f32]) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::gguf::GgmlType;
     use crate::gguf::tests::GgufBuilder;
 
     /// A one-layer model with every tensor the forward pass requires.
-    fn one_layer_model(architecture: &str) -> GgufBuilder {
+    pub(crate) fn one_layer_model(architecture: &str) -> GgufBuilder {
         let key = |suffix: &str| format!("{architecture}.{suffix}");
         GgufBuilder::new()
             .string("general.architecture", architecture)
@@ -822,7 +1116,95 @@ mod tests {
             .tensor("blk.0.ffn_down.weight", &[16, 8], GgmlType::F32)
     }
 
-    fn load(builder: GgufBuilder) -> Result<ReferenceModel, ReferenceError> {
+    /// A model of the Qwen3.5 architecture with one recurrent and one
+    /// attention layer, every tensor zero.
+    pub(crate) fn hybrid_model() -> GgufBuilder {
+        let mut builder = GgufBuilder::new()
+            .string("general.architecture", "qwen35")
+            .f32("qwen35.attention.layer_norm_rms_epsilon", 1e-6)
+            .tensor(TOKEN_EMBEDDING_TENSOR, &[8, 4], GgmlType::F32)
+            .tensor(OUTPUT_NORM_TENSOR, &[8], GgmlType::F32);
+        for (suffix, value) in [
+            ("block_count", 2),
+            ("context_length", 8),
+            ("embedding_length", 8),
+            ("attention.head_count", 2),
+            ("attention.head_count_kv", 1),
+            ("attention.key_length", 8),
+            ("attention.value_length", 8),
+            ("rope.dimension_count", 4),
+            ("ssm.conv_kernel", 4),
+            ("ssm.group_count", 2),
+            ("ssm.inner_size", 16),
+            ("ssm.state_size", 4),
+            ("ssm.time_step_rank", 4),
+            ("full_attention_interval", 2),
+        ] {
+            builder = builder.u32(&format!("qwen35.{suffix}"), value);
+        }
+        let common: [(&str, &[u64]); 5] = [
+            ("attn_norm.weight", &[8]),
+            ("post_attention_norm.weight", &[8]),
+            ("ffn_gate.weight", &[8, 16]),
+            ("ffn_up.weight", &[8, 16]),
+            ("ffn_down.weight", &[16, 8]),
+        ];
+        let recurrent: [(&str, &[u64]); 9] = [
+            ("attn_qkv.weight", &[8, 32]),
+            ("attn_gate.weight", &[8, 16]),
+            ("ssm_conv1d.weight", &[4, 32]),
+            ("ssm_alpha.weight", &[8, 4]),
+            ("ssm_dt.bias", &[4]),
+            ("ssm_a", &[4]),
+            ("ssm_beta.weight", &[8, 4]),
+            ("ssm_norm.weight", &[4]),
+            ("ssm_out.weight", &[16, 8]),
+        ];
+        let attention: [(&str, &[u64]); 6] = [
+            ("attn_q.weight", &[8, 32]),
+            ("attn_k.weight", &[8, 8]),
+            ("attn_v.weight", &[8, 8]),
+            ("attn_q_norm.weight", &[8]),
+            ("attn_k_norm.weight", &[8]),
+            ("attn_output.weight", &[16, 8]),
+        ];
+        for (layer, mixer) in [&recurrent[..], &attention[..]].into_iter().enumerate() {
+            for (suffix, dimensions) in common.iter().chain(mixer) {
+                builder =
+                    builder.tensor(&format!("blk.{layer}.{suffix}"), dimensions, GgmlType::F32);
+            }
+        }
+        builder
+    }
+
+    #[test]
+    fn loads_and_evaluates_a_hybrid_model() {
+        let model = load(hybrid_model()).unwrap();
+        assert!(matches!(model.layers()[0].mixer, TokenMixer::DeltaNet(_)));
+        let TokenMixer::Attention(attention) = &model.layers()[1].mixer else {
+            panic!("layer 1 is an attention layer");
+        };
+        assert!(attention.output_gated && attention.query_norm.is_some());
+        assert_eq!(model.rope().rotated_dimensions, 4);
+        let mut session = model.session(3);
+        for token in 0..3 {
+            let logits = session.evaluate_with_logits(token).unwrap();
+            assert!(logits.iter().all(|&logit| logit == 0.0), "{logits:?}");
+        }
+        assert!(matches!(
+            session.evaluate(0),
+            Err(ReferenceError::ContextFull(3))
+        ));
+    }
+
+    #[test]
+    fn rejects_head_norms_it_would_ignore() {
+        let model =
+            one_layer_model("qwen2").tensor("blk.0.attn_q_norm.weight", &[4], GgmlType::F32);
+        assert!(matches!(load(model), Err(ReferenceError::Unsupported(_))));
+    }
+
+    pub(crate) fn load(builder: GgufBuilder) -> Result<ReferenceModel, ReferenceError> {
         ReferenceModel::load(ModelWeights::from_bytes(&builder.build()))
     }
 
@@ -883,6 +1265,7 @@ mod tests {
         );
         assert_eq!(output, [1.0, -2.0, 3.0, -4.0]);
         assert_eq!(silu(0.0), 0.0);
+        assert_eq!(sigmoid(0.0), 0.5);
         assert!((silu(1.0) - 0.731_058_6).abs() < 1e-6);
         let mut values = [0.0, (2.0_f32).ln(), f32::NEG_INFINITY];
         softmax(&mut values);

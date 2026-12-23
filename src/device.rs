@@ -63,7 +63,7 @@ use et_soc1::{Device, DeviceRegion, LoadedKernel};
 use rayon::prelude::*;
 
 use crate::quantisation::HostFormat;
-use crate::reference::{self, ReferenceError, ReferenceModel};
+use crate::reference::{self, ReferenceError, ReferenceModel, TokenMixer};
 use crate::weights::{Matrix, ModelWeights, shared_quantised_format};
 
 /// Alignment of each tensor within the weight region: one cache line.
@@ -230,6 +230,33 @@ pub struct DeviceModel<'a, Tr: Transport> {
     logits: Vec<f32>,
 }
 
+/// The token mixers of `layers`, if every one is an attention that the
+/// decoding step evaluates: without head norms, which
+/// [`DeviceModel::upload`] does not place, and without an output gate.
+fn supported_attentions(
+    layers: &[reference::Layer],
+) -> Result<Vec<&reference::Attention>, DeviceError> {
+    layers
+        .iter()
+        .enumerate()
+        .map(|(index, layer)| match &layer.mixer {
+            TokenMixer::DeltaNet(_) => Err(DeviceError::Unsupported(format!(
+                "layer {index} is recurrent (Gated DeltaNet); the host evaluates this model"
+            ))),
+            TokenMixer::Attention(attention)
+                if attention.output_gated
+                    || attention.query_norm.is_some()
+                    || attention.key_norm.is_some() =>
+            {
+                Err(DeviceError::Unsupported(format!(
+                    "the attention of layer {index} has head norms or an output gate"
+                )))
+            }
+            TokenMixer::Attention(attention) => Ok(attention),
+        })
+        .collect()
+}
+
 /// Returns `value` as a u32 if it is a nonzero multiple of [`DECODE_BLOCK`].
 fn whole_blocks(name: &str, value: usize) -> Result<u32, DeviceError> {
     u32::try_from(value)
@@ -320,7 +347,8 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
     ///
     /// # Errors
     ///
-    /// [`DeviceError::Unsupported`] when the key and value lengths differ or
+    /// [`DeviceError::Unsupported`] when a layer is not a plain attention
+    /// layer, the key and value lengths differ or
     /// a dimension of the model is not a multiple of [`DECODE_BLOCK`];
     /// [`DeviceError::Device`] for allocation, transfer and launch failures.
     pub fn upload(
@@ -331,9 +359,10 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         capacity: usize,
         storage: MatrixStorage,
     ) -> Result<Self, DeviceError> {
-        let launcher = DecodeLauncher::new(device, kernel, n_shires)?;
         let config = reference.config();
         let layers = reference.layers();
+        let attentions = supported_attentions(layers)?;
+        let launcher = DecodeLauncher::new(device, kernel, n_shires)?;
         let first_layer = layers
             .first()
             .ok_or_else(|| DeviceError::Unsupported("a model without layers".to_owned()))?;
@@ -404,14 +433,17 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             vocabulary_size as usize,
             e,
         );
-        let has_bias = |layer: &reference::Layer| {
-            layer.query_bias.is_some() || layer.key_bias.is_some() || layer.value_bias.is_some()
+        let has_bias = |attention: &reference::Attention| {
+            attention.query_bias.is_some()
+                || attention.key_bias.is_some()
+                || attention.value_bias.is_some()
         };
         let layer_offsets: Vec<DecoderLayer> = layers
             .iter()
-            .map(|layer| {
+            .zip(&attentions)
+            .map(|(layer, attention)| {
                 let attention_norm = layout.reserve_vector(e);
-                let projections = [&layer.query, &layer.key, &layer.value]
+                let projections = [&attention.query, &attention.key, &attention.value]
                     .map(|matrix| (storage.format(&[matrix]), matrix.output_length));
                 let qkv = layout.reserve_runs(&projections, e);
                 DecoderLayer {
@@ -419,13 +451,13 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
                     query: qkv[0],
                     key: qkv[1],
                     value: qkv[2],
-                    qkv_bias: has_bias(layer).then(|| layout.reserve_vector(qkv_length as usize)),
-                    // The per-head query and key norms of Qwen3 are not yet
-                    // read from the GGUF file.
+                    qkv_bias: has_bias(attention)
+                        .then(|| layout.reserve_vector(qkv_length as usize)),
+                    // supported_attentions admits no head norms.
                     query_norm: None,
                     key_norm: None,
                     attention_output: layout.reserve_matrix(
-                        storage.format(&[&layer.attention_output]),
+                        storage.format(&[&attention.output]),
                         e,
                         attention_length as usize,
                     ),
@@ -451,22 +483,22 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         let output = output.offset(base);
         upload_rows(device, weights, &[reference.output()], output)?;
         let mut device_layers = Vec::with_capacity(layers.len());
-        for (layer, offsets) in layers.iter().zip(&layer_offsets) {
+        for ((layer, attention), offsets) in layers.iter().zip(&attentions).zip(&layer_offsets) {
             let mut placed = rebased(*offsets, base);
-            device.upload_slice(&layer.attention_norm, placed.attention_norm)?;
+            device.upload_slice(&layer.mixer_norm, placed.attention_norm)?;
             for (matrix, destination) in [
-                (&layer.query, placed.query),
-                (&layer.key, placed.key),
-                (&layer.value, placed.value),
+                (&attention.query, placed.query),
+                (&attention.key, placed.key),
+                (&attention.value, placed.value),
             ] {
                 upload_rows(device, weights, &[matrix], destination)?;
             }
             if let Some(address) = placed.qkv_bias {
                 let mut bias = Vec::with_capacity(qkv_length as usize);
                 for (vector, length) in [
-                    (&layer.query_bias, layer.query.output_length),
-                    (&layer.key_bias, layer.key.output_length),
-                    (&layer.value_bias, layer.value.output_length),
+                    (&attention.query_bias, attention.query.output_length),
+                    (&attention.key_bias, attention.key.output_length),
+                    (&attention.value_bias, attention.value.output_length),
                 ] {
                     match vector {
                         Some(values) => bias.extend_from_slice(values),
@@ -478,7 +510,7 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             upload_rows(
                 device,
                 weights,
-                &[&layer.attention_output],
+                &[&attention.output],
                 placed.attention_output,
             )?;
             device.upload_slice(&layer.feed_forward_norm, placed.feed_forward_norm)?;
@@ -677,6 +709,26 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reference::tests::{hybrid_model, load, one_layer_model};
+
+    #[test]
+    fn refuses_layers_without_device_operators() {
+        let plain = load(one_layer_model("qwen2")).unwrap();
+        assert_eq!(supported_attentions(plain.layers()).unwrap().len(), 1);
+
+        let hybrid = load(hybrid_model()).unwrap();
+        for (layers, reason) in [
+            (hybrid.layers(), "recurrent"),
+            (&hybrid.layers()[1..], "output gate"),
+        ] {
+            match supported_attentions(layers) {
+                Err(DeviceError::Unsupported(feature)) => {
+                    assert!(feature.contains(reason), "{feature}");
+                }
+                _ => panic!("a model with a layer that is unsupported ({reason}) was accepted"),
+            }
+        }
+    }
 
     #[test]
     fn lays_out_aligned_tensors() {

@@ -19,6 +19,10 @@ use super::{TokenId, TokeniserError, Vocabulary};
 /// Word-splitting expression of the Qwen2 tokeniser (`qwen2`).
 const QWEN2_PATTERN: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
+/// Word-splitting expression of the Qwen3.5 tokeniser (`qwen35`), which
+/// differs from that of Qwen2 in admitting combining marks to words.
+const QWEN35_PATTERN: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
 /// Word-splitting expression of the Llama 3 tokeniser (`llama-bpe`), which
 /// differs from that of Qwen2 in grouping up to three digits.
 const LLAMA3_PATTERN: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
@@ -147,11 +151,12 @@ impl BytePairEncoder {
     pub fn new(merges: &[&str], pre_tokeniser: &str) -> Result<Self, TokeniserError> {
         let (pattern, ignore_merges) = match pre_tokeniser {
             "qwen2" => (QWEN2_PATTERN, false),
+            "qwen35" => (QWEN35_PATTERN, false),
             "llama-bpe" | "llama3" => (LLAMA3_PATTERN, true),
             "gpt2" => (GPT2_PATTERN, false),
             other => {
                 return Err(TokeniserError::Unsupported(format!(
-                    "pre-tokeniser {other:?} (supported: qwen2, llama-bpe, gpt2)"
+                    "pre-tokeniser {other:?} (supported: qwen2, qwen35, llama-bpe, gpt2)"
                 )));
             }
         };
@@ -343,6 +348,19 @@ mod tests {
         );
         let llama = BytePairEncoder::new(&[], "llama-bpe").unwrap();
         assert_eq!(llama.split_words("12345"), vec!["123", "45"]);
+    }
+
+    #[test]
+    fn qwen35_words_include_combining_marks() {
+        // "e" with a combining acute accent, within a word.
+        let text = "re\u{301}sume\u{301} ok";
+        let qwen35 = BytePairEncoder::new(&[], "qwen35").unwrap();
+        assert_eq!(
+            qwen35.split_words(text),
+            vec!["re\u{301}sume\u{301}", " ok"]
+        );
+        let qwen2 = BytePairEncoder::new(&[], "qwen2").unwrap();
+        assert!(qwen2.split_words(text).len() > 2);
     }
 
     fn tokeniser(pre_tokeniser: &str) -> Tokeniser {

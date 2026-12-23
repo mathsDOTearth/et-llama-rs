@@ -22,14 +22,16 @@ phases separated by a device-wide barrier, and Q8_0, Q4_K and Q6_K matrices
 are used as stored. On aifoundry3, with 32 shires, generation runs at 82.9
 tokens/s for Qwen2.5 0.5B Q8_0, 45.9 for Qwen2.5 1.5B Q4_K_M and 12.1 for
 Llama 3.1 8B Q4_K_M. The next major goal is Qwen 4 (Qwen4-35B-A3B),
-approached through Qwen3.5 and Qwen3.6, which are not yet supported.
+approached through Qwen3.5 and Qwen3.6. Qwen3.5 0.8B runs on the host
+reference (`--cpu`), in agreement with llama.cpp; its recurrent layers have no
+device operators yet.
 
 `et-llama info` assesses a GGUF model against the device; `et-llama tokenise`
 runs the tokeniser; `et-llama generate` runs the model on the device, with
 its Q8_0, Q4_K and Q6_K matrices used as stored and its other weights
 converted to f16 at load time, or with `--cpu` an f32 forward pass on the
-host, for Llama- and Qwen2-architecture models stored as F32, F16, BF16,
-Q8_0, Q4_K or Q6_K. The device path requires every model dimension (width,
+host. Both accept Llama- and Qwen2-architecture models stored as F32, F16,
+BF16, Q8_0, Q4_K or Q6_K, and the host also those of Qwen3.5 (`qwen35`). The device path requires every model dimension (width,
 head dimension, feed-forward length, vocabulary) to be a multiple of 16.
 
 ## Building
@@ -161,6 +163,8 @@ given:
 ```bash
 ET_LLAMA_STORIES=~/models/stories260K.gguf \
 ET_LLAMA_QWEN2=~/models/qwen2.5-0.5b-instruct-q8_0.gguf \
+ET_LLAMA_QWEN35=~/models/Qwen3.5-0.8B-Q8_0.gguf \
+ET_LLAMA_LLAMA31_8B=~/models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf \
     cargo test --release --test models
 ```
 

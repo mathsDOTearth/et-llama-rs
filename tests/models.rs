@@ -6,12 +6,15 @@
 //! - `ET_LLAMA_STORIES`: `stories260K.gguf` (TinyStories, SentencePiece, F32);
 //! - `ET_LLAMA_QWEN2`: `qwen2.5-0.5b-instruct-q8_0.gguf` (byte-level BPE,
 //!   Q8_0, attention biases);
+//! - `ET_LLAMA_QWEN35`: `Qwen3.5-0.8B-Q8_0.gguf` (Gated DeltaNet layers, gated
+//!   attention);
 //! - `ET_LLAMA_LLAMA31_8B`: `Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf` (rotary
 //!   frequency factors of `rope_freqs.weight`).
 //!
 //! ```text
 //! ET_LLAMA_STORIES=~/models/stories260K.gguf \
 //! ET_LLAMA_QWEN2=~/models/qwen2.5-0.5b-instruct-q8_0.gguf \
+//! ET_LLAMA_QWEN35=~/models/Qwen3.5-0.8B-Q8_0.gguf \
 //! ET_LLAMA_LLAMA31_8B=~/models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf \
 //!     cargo test --release --test models -- --nocapture
 //! ```
@@ -123,6 +126,38 @@ fn qwen2_tokenises_and_generates() {
     let generated = continue_greedily(&model, &tokeniser, &prompt, 8);
     let text = tokeniser.decode(&generated);
     assert!(text.starts_with(" Paris."), "{text:?}");
+}
+
+/// The expected tokens are those of llama.cpp. The words written with
+/// combining marks distinguish the pre-tokeniser "qwen35" from "qwen2".
+#[test]
+fn qwen35_tokenises_and_generates() {
+    let Some(path) = model_path("ET_LLAMA_QWEN35") else {
+        return;
+    };
+    let (model, tokeniser) = load(&path);
+    for (text, expected) in [
+        ("Hello, world!", &[9419, 11, 1814, 0][..]),
+        (
+            "\u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940} \u{92d}\u{93e}\u{937}\u{93e}",
+            &[215989, 150127, 177453, 181651, 149050, 23121],
+        ),
+        ("..\u{301} !\u{301}a", &[486, 52033, 729, 52033, 64]),
+    ] {
+        assert_eq!(tokeniser.encode(text, true, false), expected, "{text:?}");
+    }
+    for text in ROUND_TRIP_TEXTS {
+        let tokens = tokeniser.encode(text, false, false);
+        assert_eq!(tokeniser.decode(&tokens), *text, "tokens {tokens:?}");
+    }
+    let prompt = tokeniser.encode(
+        "The Fibonacci sequence begins 0, 1, 1, 2, 3, 5,",
+        true,
+        false,
+    );
+    let generated = continue_greedily(&model, &tokeniser, &prompt, 12);
+    let text = tokeniser.decode(&generated);
+    assert!(text.starts_with(" 8, 13, 21"), "{text:?}");
 }
 
 /// Frequency factor of rotary pair `pair` under the Llama 3 scaling of the

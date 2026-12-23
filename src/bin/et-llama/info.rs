@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use et_llama::device_budget::DeviceBudget;
 use et_llama::gguf::{GgmlType, GgufFile};
-use et_llama::model::{KV_CACHE_ELEMENT_BYTES, ModelConfig, ModelFootprint, TARGET_ARCHITECTURES};
+use et_llama::model::{HOST_ARCHITECTURES, KV_CACHE_ELEMENT_BYTES, ModelConfig, ModelFootprint};
 
 pub const USAGE: &str = "\
 usage: et-llama info <model.gguf> [options]
@@ -159,12 +159,14 @@ pub fn run(options: &InfoOptions) -> Result<(), String> {
     println!(
         "  architecture {}{}",
         config.architecture,
-        if config.is_target_architecture() {
+        if config.is_device_architecture() {
             String::new()
+        } else if config.is_host_architecture() {
+            " (evaluated by the host reference only, with generate --cpu)".to_owned()
         } else {
             format!(
-                " (outside the first milestone, which targets {})",
-                TARGET_ARCHITECTURES.join(" and ")
+                " (not supported; supported: {})",
+                HOST_ARCHITECTURES.join(", ")
             )
         }
     );
@@ -183,6 +185,20 @@ pub fn run(options: &InfoOptions) -> Result<(), String> {
         config.query_heads_per_kv_head(),
         config.key_length
     );
+    if let Some(recurrent) = &config.recurrent {
+        let shape = &recurrent.shape;
+        println!(
+            "  {} recurrent layers (Gated DeltaNet) and {} attention layers, every {}th",
+            config.recurrent_layer_count(),
+            config.attention_layer_count(),
+            recurrent.attention_interval
+        );
+        println!(
+            "  recurrent layers: {} value heads over {} key heads, head dimension {}, \
+             convolution over {} tokens",
+            shape.value_heads, shape.key_heads, shape.head_length, shape.convolution_length
+        );
+    }
     println!(
         "  context {}, vocabulary {}",
         config.context_length,
@@ -225,6 +241,13 @@ pub fn run(options: &InfoOptions) -> Result<(), String> {
         "  key/value cache {} per token position ({KV_CACHE_ELEMENT_BYTES}-byte f16 elements)",
         format_bytes(footprint.kv_cache_bytes_per_position)
     );
+    if config.recurrent.is_some() {
+        println!(
+            "  recurrent state {}, read and written with {} of traffic per generated token",
+            format_bytes(footprint.recurrent_state_bytes),
+            format_bytes(footprint.recurrent_state_traffic_per_token)
+        );
+    }
     println!(
         "  generation with an empty cache: at most {:.1} tokens/s",
         footprint.generation_ceiling(budget.bandwidth_bytes_per_second, 0)

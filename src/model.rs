@@ -4,14 +4,25 @@
 //! GGUF stores hyperparameters under keys prefixed by the architecture name,
 //! for example `llama.block_count`. The keys read here are common to the
 //! decoder-only architectures of the Llama family (`llama`, `qwen2` and
-//! others that share the same tensor layout).
+//! others that share the same tensor layout). The hybrid architecture
+//! `qwen35` adds those of its recurrent (Gated DeltaNet) layers.
 
 use std::fmt;
 
+use crate::delta_net::DeltaNetShape;
 use crate::gguf::{GgufFile, MetadataTypeError, MetadataValue};
 
-/// Architectures that the first milestone of the inference engine targets.
-pub const TARGET_ARCHITECTURES: &[&str] = &["llama", "qwen2"];
+/// Architecture whose layers are Gated DeltaNet or gated attention (Qwen3.5).
+pub const QWEN35_ARCHITECTURE: &str = "qwen35";
+
+/// Architectures that the host reference evaluates.
+pub const HOST_ARCHITECTURES: &[&str] = &["llama", "qwen2", QWEN35_ARCHITECTURE];
+
+/// Architectures that the device evaluates.
+pub const DEVICE_ARCHITECTURES: &[&str] = &["llama", "qwen2"];
+
+/// Bytes per element of the recurrent state, which is held in f32.
+pub const RECURRENT_STATE_ELEMENT_BYTES: u64 = 4;
 
 /// Name of the token-embedding tensor in the GGUF tensor-naming convention.
 pub const TOKEN_EMBEDDING_TENSOR: &str = "token_embd.weight";
@@ -29,6 +40,8 @@ pub enum ModelConfigError {
     MissingKey(String),
     /// A key, required or optional, holds a value of the wrong type.
     WrongType(MetadataTypeError),
+    /// A key describes a feature that is not implemented.
+    Unsupported(String),
     /// The values are mutually inconsistent.
     Inconsistent(String),
 }
@@ -41,6 +54,7 @@ impl fmt::Display for ModelConfigError {
             }
             Self::MissingKey(key) => write!(formatter, "metadata key {key} is absent"),
             Self::WrongType(error) => write!(formatter, "{error}"),
+            Self::Unsupported(feature) => write!(formatter, "not supported: {feature}"),
             Self::Inconsistent(reason) => {
                 write!(formatter, "inconsistent hyperparameters: {reason}")
             }
@@ -53,6 +67,69 @@ impl std::error::Error for ModelConfigError {}
 impl From<MetadataTypeError> for ModelConfigError {
     fn from(error: MetadataTypeError) -> Self {
         Self::WrongType(error)
+    }
+}
+
+/// The recurrent layers of a hybrid model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecurrentLayers {
+    /// Dimensions common to every recurrent layer.
+    pub shape: DeltaNetShape,
+    /// Layer `i` is an attention layer when `i + 1` is a multiple of this
+    /// interval, and recurrent otherwise.
+    pub attention_interval: u64,
+}
+
+impl RecurrentLayers {
+    /// Reads the hyperparameters of the recurrent layers of `architecture`.
+    fn from_gguf(file: &GgufFile, architecture: &str) -> Result<Self, ModelConfigError> {
+        let key = |suffix: &str| format!("{architecture}.{suffix}");
+        let integer = |suffix: &str| {
+            file.optional_u64(&key(suffix))?
+                .ok_or_else(|| ModelConfigError::MissingKey(key(suffix)))
+        };
+        // Either key would alter which layers are evaluated, and how.
+        for suffix in ["attention.recurrent_layers", "nextn_predict_layers"] {
+            if file.metadata(&key(suffix)).is_some() {
+                return Err(ModelConfigError::Unsupported(format!(
+                    "metadata key {}",
+                    key(suffix)
+                )));
+            }
+        }
+        let inner_length = integer("ssm.inner_size")?;
+        let shape = DeltaNetShape {
+            head_length: integer("ssm.state_size")? as usize,
+            key_heads: integer("ssm.group_count")? as usize,
+            value_heads: integer("ssm.time_step_rank")? as usize,
+            convolution_length: integer("ssm.conv_kernel")? as usize,
+        };
+        let attention_interval = integer("full_attention_interval")?;
+        if shape.head_length == 0
+            || shape.key_heads == 0
+            || shape.value_heads == 0
+            || shape.convolution_length == 0
+            || attention_interval == 0
+        {
+            return Err(ModelConfigError::Inconsistent(format!(
+                "zero dimension in {shape:?} with attention interval {attention_interval}"
+            )));
+        }
+        // Value heads of another length would require a state that is not
+        // square.
+        if shape.value_heads.checked_mul(shape.head_length) != Some(inner_length as usize)
+            || !shape.value_heads.is_multiple_of(shape.key_heads)
+        {
+            return Err(ModelConfigError::Inconsistent(format!(
+                "{} value heads of {} elements over {} key heads, for an inner size of \
+                 {inner_length}",
+                shape.value_heads, shape.head_length, shape.key_heads
+            )));
+        }
+        Ok(Self {
+            shape,
+            attention_interval,
+        })
     }
 }
 
@@ -86,6 +163,9 @@ pub struct ModelConfig {
     pub rope_dimension_count: Option<u64>,
     /// Epsilon of the RMS normalisation.
     pub rms_norm_epsilon: Option<f32>,
+    /// Recurrent layers of a hybrid model; `None` when every layer is an
+    /// attention layer.
+    pub recurrent: Option<RecurrentLayers>,
 }
 
 impl ModelConfig {
@@ -134,6 +214,9 @@ impl ModelConfig {
             Some(MetadataValue::Array { .. }) => None,
             _ => optional_integer("feed_forward_length")?,
         };
+        let recurrent = (architecture == QWEN35_ARCHITECTURE)
+            .then(|| RecurrentLayers::from_gguf(file, &architecture))
+            .transpose()?;
 
         Ok(Self {
             feed_forward_length,
@@ -149,12 +232,62 @@ impl ModelConfig {
             key_length,
             value_length,
             vocabulary_size,
+            recurrent,
         })
     }
 
-    /// Whether the architecture is one the first milestone targets.
-    pub fn is_target_architecture(&self) -> bool {
-        TARGET_ARCHITECTURES.contains(&self.architecture.as_str())
+    /// Whether the host reference evaluates the architecture.
+    pub fn is_host_architecture(&self) -> bool {
+        HOST_ARCHITECTURES.contains(&self.architecture.as_str())
+    }
+
+    /// Whether the device evaluates the architecture.
+    pub fn is_device_architecture(&self) -> bool {
+        DEVICE_ARCHITECTURES.contains(&self.architecture.as_str())
+    }
+
+    /// Dimensions of layer `layer` if it is recurrent, or `None` if it is an
+    /// attention layer.
+    pub fn recurrent_layer(&self, layer: u64) -> Option<&DeltaNetShape> {
+        self.recurrent
+            .as_ref()
+            .filter(|recurrent| !(layer + 1).is_multiple_of(recurrent.attention_interval))
+            .map(|recurrent| &recurrent.shape)
+    }
+
+    /// Number of attention layers, each of which holds a key/value cache.
+    pub fn attention_layer_count(&self) -> u64 {
+        self.recurrent.map_or(self.layer_count, |recurrent| {
+            self.layer_count / recurrent.attention_interval
+        })
+    }
+
+    /// Number of recurrent layers.
+    pub fn recurrent_layer_count(&self) -> u64 {
+        self.layer_count - self.attention_layer_count()
+    }
+
+    /// Bytes of recurrent state over all layers: the state matrices and the
+    /// convolution history. Their size does not depend on the context.
+    pub fn recurrent_state_bytes(&self) -> u64 {
+        self.recurrent.map_or(0, |recurrent| {
+            let shape = recurrent.shape;
+            self.recurrent_layer_count()
+                * (shape.state_elements() + shape.history_elements()) as u64
+                * RECURRENT_STATE_ELEMENT_BYTES
+        })
+    }
+
+    /// Bytes of recurrent state read and written to generate one token: each
+    /// state matrix is read and written once, and of the convolution window
+    /// the past tokens are read and the current one is written.
+    pub fn recurrent_state_traffic_per_token(&self) -> u64 {
+        self.recurrent.map_or(0, |recurrent| {
+            let shape = recurrent.shape;
+            self.recurrent_layer_count()
+                * (2 * shape.state_elements() + shape.convolution_length * shape.channels()) as u64
+                * RECURRENT_STATE_ELEMENT_BYTES
+        })
     }
 
     /// Number of query heads that share each key/value head.
@@ -162,10 +295,10 @@ impl ModelConfig {
         self.head_count / self.kv_head_count
     }
 
-    /// Bytes of key/value cache per token position, over all layers, when each
+    /// Bytes of key/value cache per token position, over all attention layers, when each
     /// element occupies `element_bytes` bytes.
     pub fn kv_cache_bytes_per_position(&self, element_bytes: u64) -> u64 {
-        self.layer_count
+        self.attention_layer_count()
             * self.kv_head_count
             * (self.key_length + self.value_length)
             * element_bytes
@@ -183,6 +316,10 @@ pub struct ModelFootprint {
     pub weight_bytes_per_token: u64,
     /// Bytes of key/value cache per token position, in f16.
     pub kv_cache_bytes_per_position: u64,
+    /// Bytes of recurrent state, whatever the context.
+    pub recurrent_state_bytes: u64,
+    /// Bytes of recurrent state read and written to generate one token.
+    pub recurrent_state_traffic_per_token: u64,
 }
 
 /// Bytes per element of the key/value cache, which is held in f16.
@@ -206,6 +343,8 @@ impl ModelFootprint {
             weight_bytes,
             weight_bytes_per_token,
             kv_cache_bytes_per_position: config.kv_cache_bytes_per_position(KV_CACHE_ELEMENT_BYTES),
+            recurrent_state_bytes: config.recurrent_state_bytes(),
+            recurrent_state_traffic_per_token: config.recurrent_state_traffic_per_token(),
         }
     }
 
@@ -214,19 +353,22 @@ impl ModelFootprint {
         self.kv_cache_bytes_per_position * context_length
     }
 
-    /// Device memory required for the weights and a key/value cache of
-    /// `context_length` tokens; activations and scratch space are excluded.
+    /// Device memory required for the weights, the recurrent state and a
+    /// key/value cache of `context_length` tokens; activations and scratch space are excluded.
     pub fn resident_bytes(&self, context_length: u64) -> u64 {
-        self.weight_bytes + self.kv_cache_bytes(context_length)
+        self.weight_bytes + self.recurrent_state_bytes + self.kv_cache_bytes(context_length)
     }
 
     /// Upper bound on the generation rate, in tokens per second, at
     /// `bandwidth` bytes per second, when `context_length` tokens precede the
     /// token being generated. Each generated token reads the streamed weights
-    /// and the whole key/value cache once; compute, launch overhead and
+    /// and the whole key/value cache once, and reads and writes the recurrent
+    /// state; compute, launch overhead and
     /// imperfect bandwidth utilisation all lower the attainable rate.
     pub fn generation_ceiling(&self, bandwidth: f64, context_length: u64) -> f64 {
-        let bytes_per_token = self.weight_bytes_per_token + self.kv_cache_bytes(context_length);
+        let bytes_per_token = self.weight_bytes_per_token
+            + self.recurrent_state_traffic_per_token
+            + self.kv_cache_bytes(context_length);
         bandwidth / bytes_per_token as f64
     }
 }
@@ -267,9 +409,96 @@ mod tests {
         assert_eq!(config.query_heads_per_kv_head(), 2);
         assert_eq!(config.vocabulary_size, Some(4));
         assert_eq!(config.feed_forward_length, Some(128));
-        assert!(config.is_target_architecture());
+        assert!(config.is_host_architecture() && config.is_device_architecture());
+        assert_eq!(config.recurrent, None);
+        assert_eq!(config.recurrent_layer(0), None);
         // 2 layers x 2 heads x (16 + 16) x 2 bytes.
         assert_eq!(config.kv_cache_bytes_per_position(2), 256);
+    }
+
+    /// The hyperparameters of Qwen3.5 0.8B, with those of `omitted` left out.
+    fn qwen35(omitted: &str) -> GgufBuilder {
+        [
+            ("block_count", 24),
+            ("context_length", 262_144),
+            ("embedding_length", 1024),
+            ("attention.head_count", 8),
+            ("attention.head_count_kv", 2),
+            ("attention.key_length", 256),
+            ("attention.value_length", 256),
+            ("ssm.conv_kernel", 4),
+            ("ssm.group_count", 16),
+            ("ssm.inner_size", 2048),
+            ("ssm.state_size", 128),
+            ("ssm.time_step_rank", 16),
+            ("full_attention_interval", 4),
+        ]
+        .into_iter()
+        .filter(|&(suffix, _)| suffix != omitted)
+        .fold(
+            GgufBuilder::new().string("general.architecture", "qwen35"),
+            |builder, (suffix, value)| builder.u32(&format!("qwen35.{suffix}"), value),
+        )
+    }
+
+    #[test]
+    fn reads_recurrent_layers() {
+        let file = parse(&qwen35("").build()).unwrap();
+        let config = ModelConfig::from_gguf(&file).unwrap();
+        assert!(config.is_host_architecture() && !config.is_device_architecture());
+        let attention_layers: Vec<u64> = (0..24)
+            .filter(|&layer| config.recurrent_layer(layer).is_none())
+            .collect();
+        assert_eq!(attention_layers, [3, 7, 11, 15, 19, 23]);
+        assert_eq!(config.attention_layer_count(), 6);
+        assert_eq!(config.recurrent_layer_count(), 18);
+        // 6 layers x 2 heads x (256 + 256) x 2 bytes.
+        assert_eq!(config.kv_cache_bytes_per_position(2), 12_288);
+        // Per layer, 16 matrices of 128 x 128 and 3 tokens of 6144 channels.
+        let matrices = 18 * 16 * 128 * 128 * 4;
+        let channels = 18 * 6144 * 4;
+        assert_eq!(config.recurrent_state_bytes(), matrices + 3 * channels);
+        assert_eq!(
+            config.recurrent_state_traffic_per_token(),
+            2 * matrices + 4 * channels
+        );
+    }
+
+    #[test]
+    fn rejects_incomplete_or_inconsistent_recurrent_layers() {
+        for suffix in ["ssm.state_size", "full_attention_interval"] {
+            let file = parse(&qwen35(suffix).build()).unwrap();
+            assert_eq!(
+                ModelConfig::from_gguf(&file),
+                Err(ModelConfigError::MissingKey(format!("qwen35.{suffix}")))
+            );
+        }
+        // An interval of zero, value heads that the inner size does not
+        // hold, and value heads that the key heads do not divide.
+        for (suffix, value) in [
+            ("full_attention_interval", 0),
+            ("ssm.inner_size", 1024),
+            ("ssm.group_count", 5),
+        ] {
+            let file = parse(
+                &qwen35(suffix)
+                    .u32(&format!("qwen35.{suffix}"), value)
+                    .build(),
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    ModelConfig::from_gguf(&file),
+                    Err(ModelConfigError::Inconsistent(_))
+                ),
+                "{suffix}"
+            );
+        }
+        let file = parse(&qwen35("").u32("qwen35.nextn_predict_layers", 1).build()).unwrap();
+        assert!(matches!(
+            ModelConfig::from_gguf(&file),
+            Err(ModelConfigError::Unsupported(_))
+        ));
     }
 
     #[test]

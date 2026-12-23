@@ -13,9 +13,11 @@
 //! - [`weights`] maps the tensor data of a model into memory.
 //! - [`quantisation`] converts the stored weight formats to f32.
 //! - [`tokeniser`] encodes and decodes text with the model's vocabulary.
+//! - [`delta_net`] holds the recurrence of the Gated DeltaNet layers.
 //! - [`reference`](mod@reference) evaluates the model on the host in f32.
 //! - [`device`] evaluates the model on the device, with f16 weights.
 
+pub mod delta_net;
 pub mod device;
 pub mod device_budget;
 pub mod gguf;

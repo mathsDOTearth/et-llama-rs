@@ -57,6 +57,43 @@ Two consequences follow:
    matters for the hybrid models, whose layers hold more and smaller
    products.
 
+## Performance target: the ET backend of llama.cpp
+
+llama.cpp has a backend for the ET-SoC-1 (`ggml/src/ggml-et`, pull request
+[24179](https://github.com/ggml-org/llama.cpp/pull/24179), merged
+2026-07-10). This project is to exceed it in both generation and prompt
+processing. The figures published in the pull request, in tokens/s, with its
+combined kernel (`GGML_ET_UBERKERNEL`, off by default) off and on for
+generation, and off for prompts:
+
+| llama.cpp ET backend | Generation, off / on | Prompt, off |
+|----------------------|----------------------|-------------|
+| Qwen3 0.6B Q8_0      | 11.7 / 20.9          | 68.4        |
+| Qwen3.5 0.8B Q8_0    | 10 / 13              | 43.7        |
+| Llama 3.2 1B Q8_0    | 17.7 / 27            | 74.1        |
+| Qwen3.5 2B Q8_0      | 8.5 / 10.3           | 32.1        |
+| Llama 3.2 3B Q8_0    | 8.1 / 11.2           | 27.9        |
+| Llama 3 8B Q8_0      | 4.7 / 6.2            | 8           |
+
+| et-llama on aifoundry3 | Generation | Prompt         |
+|------------------------|------------|----------------|
+| Qwen2.5 0.5B Q8_0      | 82.9       | not batched    |
+| Qwen2.5 1.5B Q4_K_M    | 45.9       | not batched    |
+| Llama 3.1 8B Q4_K_M    | 12.1       | 12.0 (4121 tokens) |
+
+No row of one table has the model and format of a row of the other: Q8_0
+reads about 1.7 times the bytes of Q4_K_M at 8B, and the pull request does not
+state the clock of its device. The margin in generation exceeds these
+differences; that in prompt processing at 8B (12.0 against 8) does not.
+Milestone 5 gives the first direct comparison, Qwen3.5 0.8B Q8_0: more than
+13 tokens/s in generation and 43.7 on prompts, against a ceiling of 72
+tokens/s for both while prompts are evaluated one token at a time. Beyond
+that ceiling prompts require milestone 8.
+
+- [ ] Both programmes measured on aifoundry3 with the same GGUF files and
+      prompts, with the revision of llama.cpp recorded, since the figures
+      above date from July 2026.
+
 ## Where the code lives
 
 The SDK crates (et-abi, et-rs, et-k-rs) remain independent of all LLM code,
@@ -854,13 +891,13 @@ replaces the former plan of proving conventional attention first on dense
 Qwen3 and Qwen3-30B-A3B, neither of which has a layer type of Qwen 4 beyond
 the query and key norms and the routing. Operators: et-llm 0.10.0.
 
-- [ ] Host: architecture `qwen35`; layer kinds per layer rather than one
+- [x] Host: architecture `qwen35`; layer kinds per layer rather than one
       kind per model (`ssm.*`, `full_attention_interval`,
       `rope.dimension_count`); the `qwen35` pre-tokeniser, whose words
       include combining marks (`\p{M}`). The interleaved three-section RoPE
       of these models reduces to ordinary RoPE for text, where the
       three positions are equal. Image input is out of scope.
-- [ ] Host reference of the Gated DeltaNet layer: one product for the
+- [x] Host reference of the Gated DeltaNet layer: one product for the
       queries, keys, values and output gate; a causal depthwise convolution
       of kernel 4 over Q, K and V, then SiLU; L2 normalisation of each
       query and key head; the recurrence below; RMSNorm of each output
@@ -875,10 +912,30 @@ the query and key norms and the routing. Operators: et-llm 0.10.0.
       output  = S^T q / sqrt(128)
       ```
 
-- [ ] Host reference of the gated attention: query and key norms before
+- [x] Host reference of the gated attention: query and key norms before
       RoPE, RoPE on 64 of 256 dimensions, and the attention output
       multiplied by the sigmoid of a gate, which the GGUF file interleaves
       with the queries by head.
+- [x] Agreement of the host reference with llama.cpp (b8cf501, CPU) on
+      Qwen3.5 0.8B Q8_0 (2026-12-23). The tokens of 15 texts, among them
+      combining marks, Devanagari, Arabic and Thai, are identical. llama.cpp
+      rounds the input of each Q8_0 product to 8 bits, which the reference
+      and the device do not; the weights were therefore expanded to F32,
+      which leaves their values unchanged and removes that rounding. Over
+      616 positions of five texts, the longest of 534 tokens:
+
+      | compared                                | rms logit difference | largest | same greedy choice |
+      |-----------------------------------------|----------------------|---------|--------------------|
+      | reference, llama.cpp with F32 weights   | 0.0004 to 0.0006     | 0.010   | 616 of 616         |
+      | reference, llama.cpp with Q8_0 weights  | 0.05 to 0.11         | 1.11    | 609 of 616         |
+      | llama.cpp, Q8_0 against F32 weights     | 0.05 to 0.11         | 1.11    | 609 of 616         |
+
+      The reference thus differs from llama.cpp on the Q8_0 file by as much
+      as llama.cpp differs from itself, and greedy texts of 64 tokens may
+      diverge (4 of 8 prompts did), at choices between nearly equal logits.
+      The files of newer converters, which merge the gate with the queries,
+      keys and values (`attn_qkv_gate`) and alpha with beta
+      (`ssm_beta_alpha_cat`), are not read yet.
 - [ ] Device operators: the short convolution with its state, and the
       delta-rule recurrence, whose heads and state rows divide evenly over
       the workers; the sigmoid gate on the attention output. The query and
@@ -890,10 +947,11 @@ the query and key norms and the routing. Operators: et-llm 0.10.0.
 - [ ] Reset of the recurrent state. Unlike a key/value cache it cannot be
       truncated to an earlier position, so that returning to a shared prefix
       requires a saved copy (milestone 9).
-- [ ] Prompt-progress report on standard error, and `et-llama info` for
-      recurrent layers and experts.
-- [ ] Agreement with llama.cpp and `--compare` on Qwen3.5 0.8B Q8_0, then on
-      4B, which has two value heads per key head, as has Qwen 4 (the 0.8B
+- [x] `et-llama info` for recurrent layers.
+- [ ] Prompt-progress report on standard error.
+- [ ] Agreement of the device with the reference (`--compare`) on Qwen3.5
+      0.8B Q8_0, and its rates against those of llama.cpp above; then both
+      agreements on 4B, which has two value heads per key head, as has Qwen 4 (the 0.8B
       has one). Q8_0 files need no new weight format; the Q4_K_M files of
       Unsloth also use Q5_K.
 
@@ -920,6 +978,7 @@ already handles; those of Unsloth would add Q5_K. Operators: et-llm 0.11.0.
 - [ ] Upload of about 20 GB from a mapped file, without holding a second
       packed copy in host memory. The memory of the aifoundry3 host is to be
       checked first.
+- [ ] `et-llama info` for experts.
 - [ ] Agreement with llama.cpp; measured against the ceiling of 22 tokens/s.
 
 ### 7. Qwen 4: Qwen4-35B-A3B
