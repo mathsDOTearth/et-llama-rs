@@ -8,7 +8,7 @@
 
 use std::fmt;
 
-use crate::gguf::GgufFile;
+use crate::gguf::{GgufFile, MetadataTypeError, MetadataValue};
 
 /// Architectures that the first milestone of the inference engine targets.
 pub const TARGET_ARCHITECTURES: &[&str] = &["llama", "qwen2"];
@@ -25,8 +25,10 @@ pub const OUTPUT_TENSOR: &str = "output.weight";
 pub enum ModelConfigError {
     /// `general.architecture` is absent or not a string.
     MissingArchitecture,
-    /// A required key is absent or does not hold a non-negative integer.
+    /// A required key is absent.
     MissingKey(String),
+    /// A key, required or optional, holds a value of the wrong type.
+    WrongType(MetadataTypeError),
     /// The values are mutually inconsistent.
     Inconsistent(String),
 }
@@ -37,10 +39,8 @@ impl fmt::Display for ModelConfigError {
             Self::MissingArchitecture => {
                 write!(formatter, "general.architecture is absent or not a string")
             }
-            Self::MissingKey(key) => write!(
-                formatter,
-                "metadata key {key} is absent or not a non-negative integer"
-            ),
+            Self::MissingKey(key) => write!(formatter, "metadata key {key} is absent"),
+            Self::WrongType(error) => write!(formatter, "{error}"),
             Self::Inconsistent(reason) => {
                 write!(formatter, "inconsistent hyperparameters: {reason}")
             }
@@ -49,6 +49,12 @@ impl fmt::Display for ModelConfigError {
 }
 
 impl std::error::Error for ModelConfigError {}
+
+impl From<MetadataTypeError> for ModelConfigError {
+    fn from(error: MetadataTypeError) -> Self {
+        Self::WrongType(error)
+    }
+}
 
 /// Hyperparameters of a decoder-only transformer.
 #[derive(Clone, Debug, PartialEq)]
@@ -84,50 +90,56 @@ pub struct ModelConfig {
 
 impl ModelConfig {
     /// Reads the hyperparameters from the metadata of `file`.
+    ///
+    /// An optional key takes its default only when it is absent; a value of
+    /// the wrong type is an error.
     pub fn from_gguf(file: &GgufFile) -> Result<Self, ModelConfigError> {
         let architecture = file
             .architecture()
             .ok_or(ModelConfigError::MissingArchitecture)?
             .to_owned();
         let key = |suffix: &str| format!("{architecture}.{suffix}");
-        let optional_integer =
-            |suffix: &str| file.metadata(&key(suffix)).and_then(|value| value.as_u64());
+        let optional_integer = |suffix: &str| file.optional_u64(&key(suffix));
         let integer = |suffix: &str| {
-            optional_integer(suffix).ok_or_else(|| ModelConfigError::MissingKey(key(suffix)))
+            optional_integer(suffix)?.ok_or_else(|| ModelConfigError::MissingKey(key(suffix)))
         };
-        let optional_float =
-            |suffix: &str| file.metadata(&key(suffix)).and_then(|value| value.as_f32());
+        let optional_float = |suffix: &str| file.optional_f32(&key(suffix));
 
         let layer_count = integer("block_count")?;
         let context_length = integer("context_length")?;
         let embedding_length = integer("embedding_length")?;
         let head_count = integer("attention.head_count")?;
-        let kv_head_count = optional_integer("attention.head_count_kv").unwrap_or(head_count);
+        let kv_head_count = optional_integer("attention.head_count_kv")?.unwrap_or(head_count);
         if head_count == 0 || kv_head_count == 0 || !head_count.is_multiple_of(kv_head_count) {
             return Err(ModelConfigError::Inconsistent(format!(
                 "{head_count} query heads cannot be grouped over {kv_head_count} key/value heads"
             )));
         }
         let default_head_length = embedding_length / head_count;
-        let key_length = optional_integer("attention.key_length").unwrap_or(default_head_length);
+        let key_length = optional_integer("attention.key_length")?.unwrap_or(default_head_length);
         let value_length =
-            optional_integer("attention.value_length").unwrap_or(default_head_length);
+            optional_integer("attention.value_length")?.unwrap_or(default_head_length);
         if key_length == 0 || value_length == 0 {
             return Err(ModelConfigError::Inconsistent(
                 "the head dimension is zero".to_owned(),
             ));
         }
-        let vocabulary_size = optional_integer("vocab_size").or_else(|| {
+        let vocabulary_size = optional_integer("vocab_size")?.or_else(|| {
             file.metadata("tokenizer.ggml.tokens")
                 .and_then(|tokens| tokens.as_array())
                 .map(|tokens| tokens.len() as u64)
         });
+        // The length may be stored as an array of one length per layer.
+        let feed_forward_length = match file.metadata(&key("feed_forward_length")) {
+            Some(MetadataValue::Array { .. }) => None,
+            _ => optional_integer("feed_forward_length")?,
+        };
 
         Ok(Self {
-            feed_forward_length: optional_integer("feed_forward_length"),
-            rope_frequency_base: optional_float("rope.freq_base"),
-            rope_dimension_count: optional_integer("rope.dimension_count"),
-            rms_norm_epsilon: optional_float("attention.layer_norm_rms_epsilon"),
+            feed_forward_length,
+            rope_frequency_base: optional_float("rope.freq_base")?,
+            rope_dimension_count: optional_integer("rope.dimension_count")?,
+            rms_norm_epsilon: optional_float("attention.layer_norm_rms_epsilon")?,
             architecture,
             layer_count,
             context_length,
@@ -276,6 +288,57 @@ mod tests {
         assert_eq!(footprint.resident_bytes(10), embedding + query + 2560);
         let ceiling = footprint.generation_ceiling(1.0e9, 0);
         assert_eq!(ceiling, 1.0e9 / (embedding + query) as f64);
+    }
+
+    #[test]
+    fn rejects_values_of_the_wrong_type() {
+        // An integer base frequency, a negative count, a floating-point
+        // dimension and a list of head counts, each under an optional key.
+        let mut head_counts = 4_u32.to_le_bytes().to_vec();
+        head_counts.extend_from_slice(&1_u64.to_le_bytes());
+        head_counts.extend_from_slice(&2_u32.to_le_bytes());
+        let cases = [
+            (
+                "llama.rope.freq_base",
+                4,
+                1_000_000_u32.to_le_bytes().to_vec(),
+            ),
+            ("llama.vocab_size", 5, (-1_i32).to_le_bytes().to_vec()),
+            (
+                "llama.attention.key_length",
+                6,
+                16.0_f32.to_le_bytes().to_vec(),
+            ),
+            ("llama.attention.value_length", 9, head_counts),
+        ];
+        for (key, type_code, payload) in cases {
+            let file = parse(&small_llama(true).raw(key, type_code, payload).build()).unwrap();
+            let error = ModelConfig::from_gguf(&file).unwrap_err();
+            assert!(
+                matches!(&error, ModelConfigError::WrongType(error) if error.key == key),
+                "{key}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_feed_forward_lengths_per_layer() {
+        let mut lengths = 4_u32.to_le_bytes().to_vec();
+        lengths.extend_from_slice(&1_u64.to_le_bytes());
+        lengths.extend_from_slice(&128_u32.to_le_bytes());
+        let file = parse(
+            &GgufBuilder::new()
+                .string("general.architecture", "llama")
+                .u32("llama.block_count", 1)
+                .u32("llama.context_length", 1)
+                .u32("llama.embedding_length", 64)
+                .u32("llama.attention.head_count", 4)
+                .raw("llama.feed_forward_length", 9, lengths)
+                .build(),
+        )
+        .unwrap();
+        let config = ModelConfig::from_gguf(&file).unwrap();
+        assert_eq!(config.feed_forward_length, None);
     }
 
     #[test]

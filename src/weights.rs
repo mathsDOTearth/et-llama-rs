@@ -89,6 +89,16 @@ impl ModelWeights {
         Ok(Self { gguf, mapping })
     }
 
+    /// A model held in memory, parsed from the bytes of a GGUF file.
+    #[cfg(test)]
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
+        let gguf = crate::gguf::tests::parse(bytes).expect("file parses");
+        let mut mapping = memmap2::MmapMut::map_anon(bytes.len()).expect("mapping succeeds");
+        mapping.copy_from_slice(bytes);
+        let mapping = mapping.make_read_only().expect("mapping becomes read-only");
+        Self { gguf, mapping }
+    }
+
     /// The parsed header.
     pub fn gguf(&self) -> &GgufFile {
         &self.gguf

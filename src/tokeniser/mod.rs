@@ -19,7 +19,7 @@ pub mod sentencepiece;
 use std::collections::HashMap;
 use std::fmt;
 
-use crate::gguf::{GgufFile, MetadataValue};
+use crate::gguf::{GgufFile, MetadataTypeError, MetadataValue};
 use byte_pair::BytePairEncoder;
 
 /// Failure to construct a tokeniser from GGUF metadata.
@@ -27,6 +27,8 @@ use byte_pair::BytePairEncoder;
 pub enum TokeniserError {
     /// A required key is absent or of the wrong type.
     MissingKey(&'static str),
+    /// An optional key holds a value of the wrong type.
+    WrongType(MetadataTypeError),
     /// The tokeniser model or pre-tokeniser is not supported.
     Unsupported(String),
     /// The metadata is inconsistent.
@@ -39,6 +41,7 @@ impl fmt::Display for TokeniserError {
             Self::MissingKey(key) => {
                 write!(formatter, "metadata key {key} is absent or malformed")
             }
+            Self::WrongType(error) => write!(formatter, "{error}"),
             Self::Unsupported(reason) => write!(formatter, "unsupported tokeniser: {reason}"),
             Self::Malformed(reason) => write!(formatter, "malformed tokeniser: {reason}"),
         }
@@ -46,6 +49,12 @@ impl fmt::Display for TokeniserError {
 }
 
 impl std::error::Error for TokeniserError {}
+
+impl From<MetadataTypeError> for TokeniserError {
+    fn from(error: MetadataTypeError) -> Self {
+        Self::WrongType(error)
+    }
+}
 
 /// Identifier of a token: its index in the vocabulary.
 pub type TokenId = u32;
@@ -202,21 +211,20 @@ impl Vocabulary {
         }
 
         let token_count = texts.len() as u64;
-        let token_key = |key: &str| {
-            file.metadata(key)
-                .and_then(MetadataValue::as_u64)
+        let token_key = |key: &str| -> Result<Option<TokenId>, MetadataTypeError> {
+            Ok(file
+                .optional_u64(key)?
                 .filter(|&token| token < token_count)
-                .map(|token| token as TokenId)
+                .map(|token| token as TokenId))
         };
-        let flag = |key: &str| file.metadata(key).and_then(MetadataValue::as_bool);
-        let begin_of_sequence = token_key("tokenizer.ggml.bos_token_id");
-        let end_of_sequence = token_key("tokenizer.ggml.eos_token_id");
-        let unknown = token_key("tokenizer.ggml.unknown_token_id");
+        let begin_of_sequence = token_key("tokenizer.ggml.bos_token_id")?;
+        let end_of_sequence = token_key("tokenizer.ggml.eos_token_id")?;
+        let unknown = token_key("tokenizer.ggml.unknown_token_id")?;
 
         let mut end_of_generation: Vec<TokenId> = [
             end_of_sequence,
-            token_key("tokenizer.ggml.eot_token_id"),
-            token_key("tokenizer.ggml.eom_token_id"),
+            token_key("tokenizer.ggml.eot_token_id")?,
+            token_key("tokenizer.ggml.eom_token_id")?,
         ]
         .into_iter()
         .flatten()
@@ -241,9 +249,12 @@ impl Vocabulary {
         special_tokens.sort_by_key(|&token| std::cmp::Reverse(texts[token as usize].len()));
 
         Ok(Self {
-            add_begin_of_sequence: flag("tokenizer.ggml.add_bos_token")
+            add_begin_of_sequence: file
+                .optional_bool("tokenizer.ggml.add_bos_token")?
                 .unwrap_or(default_add_begin_of_sequence),
-            add_end_of_sequence: flag("tokenizer.ggml.add_eos_token").unwrap_or(false),
+            add_end_of_sequence: file
+                .optional_bool("tokenizer.ggml.add_eos_token")?
+                .unwrap_or(false),
             texts,
             kinds,
             scores,
@@ -285,23 +296,23 @@ impl Tokeniser {
             .metadata("tokenizer.ggml.model")
             .and_then(MetadataValue::as_str)
             .ok_or(TokeniserError::MissingKey("tokenizer.ggml.model"))?;
-        let pre_tokeniser = file
-            .metadata("tokenizer.ggml.pre")
-            .and_then(MetadataValue::as_str)
-            .unwrap_or("default");
+        // Only byte-level BPE requires the key; SentencePiece has no
+        // pre-tokeniser.
+        let pre_tokeniser = file.optional_str("tokenizer.ggml.pre")?;
         // As in llama.cpp, SentencePiece and the Llama 3 tokeniser add the
         // beginning-of-sequence token unless the metadata says otherwise.
         let default_add_begin_of_sequence =
-            model == "llama" || matches!(pre_tokeniser, "llama-bpe" | "llama3");
+            model == "llama" || matches!(pre_tokeniser, Some("llama-bpe" | "llama3"));
         let vocabulary = Vocabulary::from_gguf(file, default_add_begin_of_sequence)?;
         let algorithm = match model {
             "llama" => Algorithm::SentencePiece {
                 add_space_prefix: file
-                    .metadata("tokenizer.ggml.add_space_prefix")
-                    .and_then(MetadataValue::as_bool)
+                    .optional_bool("tokenizer.ggml.add_space_prefix")?
                     .unwrap_or(true),
             },
             "gpt2" => {
+                let pre_tokeniser =
+                    pre_tokeniser.ok_or(TokeniserError::MissingKey("tokenizer.ggml.pre"))?;
                 let merges = file
                     .metadata("tokenizer.ggml.merges")
                     .and_then(MetadataValue::as_array)
@@ -571,6 +582,51 @@ pub(crate) mod tests {
         assert_eq!(stream.push(&[0xff, b'b']), "\u{fffd}b");
         assert_eq!(stream.push(&euro[..2]), "");
         assert_eq!(stream.finish(), "\u{fffd}");
+    }
+
+    #[test]
+    fn requires_a_pre_tokeniser_for_byte_level_bpe_only() {
+        let file = |model: &str, pre_tokeniser: Option<&str>| {
+            let builder = GgufBuilder::new()
+                .string("tokenizer.ggml.model", model)
+                .string_array("tokenizer.ggml.tokens", &["a", "b"])
+                .string_array("tokenizer.ggml.merges", &["a b"]);
+            let builder = match pre_tokeniser {
+                Some(name) => builder.string("tokenizer.ggml.pre", name),
+                None => builder,
+            };
+            parse(&builder.build()).unwrap()
+        };
+        assert_eq!(
+            Tokeniser::from_gguf(&file("gpt2", None)).unwrap_err(),
+            TokeniserError::MissingKey("tokenizer.ggml.pre")
+        );
+        assert!(matches!(
+            Tokeniser::from_gguf(&file("gpt2", Some("default"))),
+            Err(TokeniserError::Unsupported(_))
+        ));
+        assert!(Tokeniser::from_gguf(&file("gpt2", Some("gpt2"))).is_ok());
+        assert!(Tokeniser::from_gguf(&file("llama", None)).is_ok());
+        assert!(Tokeniser::from_gguf(&file("llama", Some("default"))).is_ok());
+    }
+
+    #[test]
+    fn rejects_optional_values_of_the_wrong_type() {
+        for key in [
+            "tokenizer.ggml.add_bos_token",
+            "tokenizer.ggml.eos_token_id",
+            "tokenizer.ggml.add_space_prefix",
+        ] {
+            let bytes = GgufBuilder::new()
+                .string("tokenizer.ggml.model", "llama")
+                .string_array("tokenizer.ggml.tokens", &["a", "b"])
+                .string(key, "1")
+                .build();
+            assert!(matches!(
+                Tokeniser::from_gguf(&parse(&bytes).unwrap()),
+                Err(TokeniserError::WrongType(error)) if error.key == key
+            ));
+        }
     }
 
     #[test]

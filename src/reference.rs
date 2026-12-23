@@ -22,17 +22,27 @@
 //! the device implementation is checked. Matrix-vector products are
 //! distributed over the host's cores by rayon.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use et_llm::decode::{KvCacheFormat, f16_round};
 use rayon::prelude::*;
 
-use crate::gguf::MetadataValue;
+use crate::gguf::GgufFile;
 use crate::model::{ModelConfig, ModelConfigError, OUTPUT_TENSOR, TOKEN_EMBEDDING_TENSOR};
 use crate::weights::{Matrix, ModelWeights, WeightsError, shared_quantised_format};
 
 /// Default base frequency of the rotary position embedding.
 const DEFAULT_ROPE_FREQUENCY_BASE: f32 = 10_000.0;
+
+/// Name of the optional tensor of rotary frequency factors (Llama 3).
+const ROPE_FACTORS_TENSOR: &str = "rope_freqs.weight";
+
+/// Name of the weight of the final RMS normalisation.
+const OUTPUT_NORM_TENSOR: &str = "output_norm.weight";
+
+/// Number of unused tensors named in the error that refuses a model.
+const LISTED_UNUSED_TENSORS: usize = 4;
 
 /// Rows of a matrix-vector product given to one rayon task.
 const ROWS_PER_TASK: usize = 16;
@@ -172,6 +182,31 @@ pub struct Layer {
     pub down: Matrix,
 }
 
+/// Returns an error naming the tensors of `file` that are not in
+/// `used_tensors`, if there are any.
+fn reject_unused_tensors(
+    file: &GgufFile,
+    used_tensors: &HashSet<String>,
+) -> Result<(), ReferenceError> {
+    let unused: Vec<&str> = file
+        .tensors
+        .iter()
+        .map(|tensor| tensor.name.as_str())
+        .filter(|&name| !used_tensors.contains(name))
+        .collect();
+    if unused.is_empty() {
+        return Ok(());
+    }
+    let listed = unused[..unused.len().min(LISTED_UNUSED_TENSORS)].join(", ");
+    let further = match unused.len().saturating_sub(LISTED_UNUSED_TENSORS) {
+        0 => String::new(),
+        count => format!(" and {count} more"),
+    };
+    Err(ReferenceError::Unsupported(format!(
+        "tensors that the forward pass does not use: {listed}{further}"
+    )))
+}
+
 /// A model loaded for host evaluation.
 pub struct ReferenceModel {
     weights: ModelWeights,
@@ -193,6 +228,10 @@ pub struct ReferenceModel {
 
 impl ReferenceModel {
     /// Locates the tensors of the model in `weights` and checks their shapes.
+    ///
+    /// A file that holds any tensor the forward pass does not use, such as
+    /// the bias of an attention output or feed-forward matrix, is refused:
+    /// evaluation without it would give wrong logits.
     pub fn load(weights: ModelWeights) -> Result<Self, ReferenceError> {
         let config = ModelConfig::from_gguf(weights.gguf())?;
         let rope_style = match config.architecture.as_str() {
@@ -230,11 +269,23 @@ impl ReferenceModel {
         } else {
             embedding
         };
-        let output_norm = weights.vector("output_norm.weight", embedding_length)?;
+        let output_norm = weights.vector(OUTPUT_NORM_TENSOR, embedding_length)?;
 
+        let mut used_tensors: HashSet<String> = [
+            TOKEN_EMBEDDING_TENSOR,
+            OUTPUT_TENSOR,
+            OUTPUT_NORM_TENSOR,
+            ROPE_FACTORS_TENSOR,
+        ]
+        .map(str::to_owned)
+        .into();
         let mut layers = Vec::with_capacity(config.layer_count as usize);
         for index in 0..config.layer_count {
-            let name = |suffix: &str| format!("blk.{index}.{suffix}");
+            let mut name = |suffix: &str| {
+                let name = format!("blk.{index}.{suffix}");
+                used_tensors.insert(name.clone());
+                name
+            };
             let gate_info = weights.tensor_info(&name("ffn_gate.weight"))?;
             let feed_forward_length = gate_info.dimensions.get(1).copied().unwrap_or(0) as usize;
             layers.push(Layer {
@@ -268,6 +319,8 @@ impl ReferenceModel {
                 )?,
             });
         }
+
+        reject_unused_tensors(weights.gguf(), &used_tensors)?;
 
         let rope = Self::derive_rope(&weights, &config, rope_style, true)?;
         Ok(Self {
@@ -346,18 +399,20 @@ impl ReferenceModel {
             )));
         }
         let scaling_key = format!("{}.rope.scaling.type", config.architecture);
-        let frequency_scale = match weights
-            .gguf()
-            .metadata(&scaling_key)
-            .and_then(MetadataValue::as_str)
-        {
+        let optional_str = |key: &str| {
+            weights
+                .gguf()
+                .optional_str(key)
+                .map_err(ModelConfigError::from)
+        };
+        let frequency_scale = match optional_str(&scaling_key)? {
             None | Some("none") => 1.0,
             Some("linear") => {
                 let factor_key = format!("{}.rope.scaling.factor", config.architecture);
                 let factor = weights
                     .gguf()
-                    .metadata(&factor_key)
-                    .and_then(MetadataValue::as_f32)
+                    .optional_f32(&factor_key)
+                    .map_err(ModelConfigError::from)?
                     .filter(|&factor| factor > 0.0)
                     .unwrap_or(1.0);
                 1.0 / factor
@@ -370,7 +425,7 @@ impl ReferenceModel {
         };
         let pair_count = rotated_dimensions / 2;
         let factors = if apply_factors {
-            weights.optional_vector("rope_freqs.weight", pair_count)?
+            weights.optional_vector(ROPE_FACTORS_TENSOR, pair_count)?
         } else {
             None
         };
@@ -741,6 +796,81 @@ pub fn greedy(logits: &[f32]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gguf::GgmlType;
+    use crate::gguf::tests::GgufBuilder;
+
+    /// A one-layer model with every tensor the forward pass requires.
+    fn one_layer_model(architecture: &str) -> GgufBuilder {
+        let key = |suffix: &str| format!("{architecture}.{suffix}");
+        GgufBuilder::new()
+            .string("general.architecture", architecture)
+            .u32(&key("block_count"), 1)
+            .u32(&key("context_length"), 8)
+            .u32(&key("embedding_length"), 8)
+            .u32(&key("attention.head_count"), 2)
+            .f32(&key("attention.layer_norm_rms_epsilon"), 1e-5)
+            .tensor(TOKEN_EMBEDDING_TENSOR, &[8, 4], GgmlType::F32)
+            .tensor(OUTPUT_NORM_TENSOR, &[8], GgmlType::F32)
+            .tensor("blk.0.attn_norm.weight", &[8], GgmlType::F32)
+            .tensor("blk.0.attn_q.weight", &[8, 8], GgmlType::F32)
+            .tensor("blk.0.attn_k.weight", &[8, 8], GgmlType::F32)
+            .tensor("blk.0.attn_v.weight", &[8, 8], GgmlType::F32)
+            .tensor("blk.0.attn_output.weight", &[8, 8], GgmlType::F32)
+            .tensor("blk.0.ffn_norm.weight", &[8], GgmlType::F32)
+            .tensor("blk.0.ffn_gate.weight", &[8, 16], GgmlType::F32)
+            .tensor("blk.0.ffn_up.weight", &[8, 16], GgmlType::F32)
+            .tensor("blk.0.ffn_down.weight", &[16, 8], GgmlType::F32)
+    }
+
+    fn load(builder: GgufBuilder) -> Result<ReferenceModel, ReferenceError> {
+        ReferenceModel::load(ModelWeights::from_bytes(&builder.build()))
+    }
+
+    #[test]
+    fn loads_every_optional_tensor() {
+        assert!(load(one_layer_model("llama")).is_ok());
+        let with_optional = one_layer_model("qwen2")
+            .tensor(OUTPUT_TENSOR, &[8, 4], GgmlType::F32)
+            .tensor(ROPE_FACTORS_TENSOR, &[2], GgmlType::F32)
+            .tensor("blk.0.attn_q.bias", &[8], GgmlType::F32)
+            .tensor("blk.0.attn_k.bias", &[8], GgmlType::F32)
+            .tensor("blk.0.attn_v.bias", &[8], GgmlType::F32);
+        assert!(load(with_optional).is_ok());
+    }
+
+    #[test]
+    fn rejects_tensors_it_does_not_use() {
+        for name in [
+            "blk.0.attn_output.bias",
+            "blk.0.ffn_down.bias",
+            "output.bias",
+            // A layer beyond the block count.
+            "blk.1.attn_q.weight",
+        ] {
+            let model = one_layer_model("llama").tensor(name, &[8], GgmlType::F32);
+            match load(model) {
+                Err(ReferenceError::Unsupported(reason)) => {
+                    assert!(reason.contains(name), "{reason}");
+                }
+                Err(error) => panic!("{name}: {error}"),
+                Ok(_) => panic!("{name} was ignored"),
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_rope_scaling_of_the_wrong_type() {
+        let integer_factor = one_layer_model("llama")
+            .string("llama.rope.scaling.type", "linear")
+            .u32("llama.rope.scaling.factor", 4);
+        let integer_type = one_layer_model("llama").u32("llama.rope.scaling.type", 1);
+        for model in [integer_factor, integer_type] {
+            assert!(matches!(
+                load(model),
+                Err(ReferenceError::Config(ModelConfigError::WrongType(_)))
+            ));
+        }
+    }
 
     #[test]
     fn normalises_and_activates() {

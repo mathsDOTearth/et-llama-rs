@@ -249,6 +249,30 @@ impl MetadataValue {
     }
 }
 
+/// A metadata key whose value is not of the type its meaning requires.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetadataTypeError {
+    pub key: String,
+    /// Description of the values the key admits.
+    pub expected: &'static str,
+    /// Type of the value stored.
+    pub found: ValueType,
+}
+
+impl fmt::Display for MetadataTypeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "metadata key {} (stored as {}) does not hold {}",
+            self.key,
+            self.found.name(),
+            self.expected
+        )
+    }
+}
+
+impl std::error::Error for MetadataTypeError {}
+
 /// Number of leading elements shown when an array is displayed.
 const DISPLAYED_ARRAY_ELEMENTS: usize = 4;
 
@@ -530,6 +554,46 @@ impl GgufFile {
         };
         file.validate_tensor_extents()?;
         Ok(file)
+    }
+
+    /// The value of `key` as `convert` gives it, or `None` if the key is
+    /// absent. A value that `convert` refuses is an error, so that it is not
+    /// mistaken for an absent one and replaced by a default.
+    fn optional<'a, T>(
+        &'a self,
+        key: &str,
+        expected: &'static str,
+        convert: impl FnOnce(&'a MetadataValue) -> Option<T>,
+    ) -> Result<Option<T>, MetadataTypeError> {
+        self.metadata(key)
+            .map(|value| {
+                convert(value).ok_or_else(|| MetadataTypeError {
+                    key: key.to_owned(),
+                    expected,
+                    found: value.value_type(),
+                })
+            })
+            .transpose()
+    }
+
+    /// The non-negative integer, of any width, stored under `key`.
+    pub fn optional_u64(&self, key: &str) -> Result<Option<u64>, MetadataTypeError> {
+        self.optional(key, "a non-negative integer", MetadataValue::as_u64)
+    }
+
+    /// The floating-point number stored under `key`.
+    pub fn optional_f32(&self, key: &str) -> Result<Option<f32>, MetadataTypeError> {
+        self.optional(key, "a floating-point number", MetadataValue::as_f32)
+    }
+
+    /// The boolean stored under `key`.
+    pub fn optional_bool(&self, key: &str) -> Result<Option<bool>, MetadataTypeError> {
+        self.optional(key, "a boolean", MetadataValue::as_bool)
+    }
+
+    /// The string stored under `key`.
+    pub fn optional_str(&self, key: &str) -> Result<Option<&str>, MetadataTypeError> {
+        self.optional(key, "a string", MetadataValue::as_str)
     }
 
     fn validate_tensor_extents(&self) -> Result<(), GgufError> {

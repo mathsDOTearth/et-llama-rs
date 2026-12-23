@@ -91,7 +91,8 @@ et-llama generate <model.gguf> [--prompt <text>] [--tokens <count>]
 
 Continues the prompt by greedy decoding, streaming the text to standard output
 and the timings to standard error. Generation stops at an end-of-generation
-token, after `--tokens` tokens (default 128), or when the context is full.
+token, after `--tokens` tokens (default 128; 0 evaluates the prompt only), or
+when the context is full.
 `--parse-special` recognises control tokens in the prompt, so that a chat
 prompt can be written by hand.
 

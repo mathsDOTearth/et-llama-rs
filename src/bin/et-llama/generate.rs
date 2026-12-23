@@ -31,7 +31,8 @@ Continues a prompt by greedy decoding, on the device unless --cpu is given.
 options:
   --prompt <text>     text to continue (default: empty, starting from the
                       beginning-of-sequence token)
-  --tokens <count>    largest number of tokens to generate (default: 128)
+  --tokens <count>    largest number of tokens to generate (default: 128);
+                      0 evaluates the prompt only
   --context <tokens>  key/value cache capacity (default: prompt and tokens,
                       within the model's context length)
   --parse-special     recognise control tokens, such as <|im_start|>, in the prompt
@@ -501,6 +502,9 @@ fn generate(
     let mut evaluated = 0;
     let mut strip_leading_space = options.prompt.is_empty() && tokeniser.adds_space_prefix();
     let stop_reason = loop {
+        if options.token_count == 0 {
+            break "token limit";
+        }
         if tokeniser.vocabulary().is_end_of_generation(next_token) {
             break "end of generation token";
         }

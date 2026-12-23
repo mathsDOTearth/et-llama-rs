@@ -140,11 +140,15 @@ pub struct BytePairEncoder {
 impl BytePairEncoder {
     /// Constructs the encoder from the merges (`"left right"`, in rank
     /// order) and the name of the pre-tokeniser (`tokenizer.ggml.pre`).
+    ///
+    /// The name `default`, which llama.cpp also assumes when the key is
+    /// absent, is refused: it denotes word-splitting expressions that are not
+    /// implemented here and that degrade the output of most models.
     pub fn new(merges: &[&str], pre_tokeniser: &str) -> Result<Self, TokeniserError> {
         let (pattern, ignore_merges) = match pre_tokeniser {
             "qwen2" => (QWEN2_PATTERN, false),
             "llama-bpe" | "llama3" => (LLAMA3_PATTERN, true),
-            "gpt2" | "default" => (GPT2_PATTERN, false),
+            "gpt2" => (GPT2_PATTERN, false),
             other => {
                 return Err(TokeniserError::Unsupported(format!(
                     "pre-tokeniser {other:?} (supported: qwen2, llama-bpe, gpt2)"
@@ -392,6 +396,10 @@ mod tests {
     fn rejects_unknown_pre_tokeniser() {
         assert!(matches!(
             BytePairEncoder::new(&[], "unheard-of"),
+            Err(TokeniserError::Unsupported(_))
+        ));
+        assert!(matches!(
+            BytePairEncoder::new(&[], "default"),
             Err(TokeniserError::Unsupported(_))
         ));
         assert!(matches!(
