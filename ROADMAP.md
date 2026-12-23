@@ -5,8 +5,12 @@ manner of Ollama, running on the Esperanto ET-SoC-1: it should load a GGUF
 model, hold a conversation from the command line, and serve an
 Ollama-compatible HTTP API.
 
-This document records the plan as of December 2026, after et-rs 0.7.0 and
-et-llm 0.7.0.
+This document records the plan as of 2026-12-23, after et-rs 0.7.0 and
+et-llm 0.9.0. Milestones 0 to 4 are complete. The next major goal is Qwen 4
+(Qwen4-35B-A3B) on the ET-SoC-1, which milestones 5 to 7 approach in steps
+that each add one new mechanism to a model that llama.cpp also runs. The
+plans of the SDK and of the et-llm crates are in the `ROADMAP.md` of the
+et-rs repository.
 
 ## What bounds performance
 
@@ -25,10 +29,18 @@ of Qwen2.5 1.5B, which read their weights at 99 bytes per cycle), about
 | Llama 3.2 1B Instruct Q4_K_M  | 800 MB                 | 160 tokens/s     | 75 tokens/s      |
 | Qwen2.5 1.5B Instruct Q4_K_M  | 980 MB                 | 131 tokens/s     | 61 tokens/s      |
 | Llama 3.1 8B Instruct Q4_K_M  | 4.62 GB                | 27.7 tokens/s    | 13 tokens/s      |
+| Qwen3.5 0.8B Q8_0             | 0.84 GB                | 153 tokens/s     | 72 tokens/s      |
+| Qwen3.6 35B-A3B Q4_K_M        | 2.78 GB                | 46 tokens/s      | 22 tokens/s      |
+| Qwen4 35B-A3B Q4_K_M          | 3.36 GB                | 38 tokens/s      | 18 tokens/s      |
 | Llama 3.1 8B, F16             | about 16 GB            | about 8 tokens/s | about 3.8 tokens/s |
 | Llama 3.1 8B, F32             | about 32 GB            | about 4 tokens/s | about 1.9 tokens/s |
 
-At F32 about 2 GB of DRAM would remain for the cache.
+At F32 about 2 GB of DRAM would remain for the cache. The figures of the
+Qwen3.5, 3.6 and 4 models are computed from the tensor tables of published
+GGUF files (2026-12-23: Unsloth for the first, ggml-org for the others) and
+have not been measured. They count 8 of 256 experts, the router in f16, and
+one read and one write of the recurrent state (126 MB per token in the 35B
+models, 38 MB in the 0.8B).
 
 Two consequences follow:
 
@@ -38,8 +50,12 @@ Two consequences follow:
    synchronous launch on 32 shires costs about 115 us (measured on
    aifoundry3). Unfused, a Llama 3.1 8B forward pass needs about 9 launches
    per layer, or about 290 per token: about 33 ms, against 36 ms for the
-   weight traffic at Q4_K_M. Launches must therefore be few per token (see
-   milestone 3).
+   weight traffic at Q4_K_M. Milestone 3 removed this cost: a token is one
+   launch, whose phases are separated by a barrier of about 1.5 k cycles.
+   What remains is the latency of short phases: a product takes at least
+   about 20 k cycles on 1024 workers whatever its size (milestone 4), which
+   matters for the hybrid models, whose layers hold more and smaller
+   products.
 
 ## Where the code lives
 
@@ -49,8 +65,17 @@ and dependencies run one way only.
 | Component | Crate |
 |-----------|-------|
 | Generic transformer operators: matrix-vector products with quantised weights, RMSNorm, RoPE, SwiGLU, residual addition, key/value-cache append, decode and prefill attention; the decoding step, and programs that run it in one launch | et-llm-rs (host launchers and ABI), et-llm-k-rs (kernels) |
-| Model-specific kernels, should a later milestone call for them | et-llama-k-rs, in this repository, built from its own directory |
-| GGUF loading, tokeniser, model runtime, sampler, chat templates, HTTP server, demonstration programme | et-llama-rs (this crate) |
+| Operators of the hybrid models (delta-rule recurrence, gated attention, expert routing, hyper-connections) | et-llm-rs and et-llm-k-rs, since several model families share them |
+| GGUF loading, tokeniser, host reference, model runtime, sampler, generation loop | et-llama-rs, library `et_llama` |
+| Command line, chat templates, HTTP server | et-llama-rs, binary `et-llama` |
+
+A separate inference crate between et-llm-rs and et-llama-rs (considered as
+`et-inference-rs`, 2026-12-23) is not planned at present. Its contents would
+be the library `et_llama`, which has one consumer, and whose interface
+milestones 5 to 7 will change repeatedly; a published crate would turn each
+change into a release. The library must therefore remain usable without the
+binary, so that it can be split off unchanged once a second programme needs
+it or the interface has settled after Qwen 4.
 
 While an operator is developed, the `[patch.crates-io]` section of
 `Cargo.toml` points this project at a sibling checkout of et-rs, so that
@@ -124,7 +149,7 @@ Operators, published in et-llm 0.3.0 (2026-12-18) as one kernel image,
 - [x] RMSNorm and SwiGLU.
 - [x] RoPE fused with the key/value-cache append (`ROPE_APPEND`): the query
       is rotated in place, the key rotated into the cache and the value
-      copied. The cache is held in f32; an f16 cache is deferred until the
+      copied. The cache is held in f32; an f16 cache was deferred until the
       cache, rather than the weights, dominates the traffic.
 - [x] Decode attention: one query position against the cache, with
       grouped-query attention, the query heads of a group sharing each
@@ -766,7 +791,7 @@ may recover part of it.
       token, about 57 bytes per cycle against about 100 for the
       matrix-vector products, and its cost grows linearly with position
       (about 19 M cycles per token at 4100 positions at the same rate).
-- [ ] Long-context attention. At 4095 positions attention takes 17.5% of
+- [x] Long-context attention. At 4095 positions attention takes 17.5% of
       the cycles of a token at about 57 bytes per cycle (above). Two
       independent gains: an f16 key/value cache (the default of llama.cpp)
       halves the bytes read and the 262,144 bytes per position of 8B,
@@ -813,94 +838,217 @@ may recover part of it.
       attention takes 324.6 k cycles against 437.5 k with the settings of
       0.8.0 (0.74). In et-llama (third row above) it takes 0.76 of its
       former cycles, about 62 bytes per cycle against about 47, with the
-      same answer. Remaining: the split over positions at long context and
-      the prompt-progress report.
+      same answer. Measuring the split over positions again at long context
+      is deferred, since the attention of Qwen 4 reads at most about 2048
+      positions per token; the prompt-progress report moves to milestone 5.
 - [x] et-llm 0.9.0 published (2026-12-23, tag et-llm-v0.9.0), and
       et-llama built against it from crates.io (`et-llm-rs = "0.9"`, the
       `[patch.crates-io]` entries commented out).
-- [ ] The dense Qwen3 models (0.6B to 8B): RMSNorm of each query and key
-      head before RoPE, and no bias on the QKV product. The device side is
-      in et-llm 0.6.0 (`DecoderLayer::query_norm` and `key_norm`, and
-      `RMS_NORM` over several vectors); the QKV bias is already optional.
-      Remaining: reading `attn_q_norm` and `attn_k_norm` and the Qwen3
-      metadata from the GGUF file, the host reference, and a check against
-      llama.cpp.
+### 5. Hybrid layers on a small dense model: Qwen3.5
 
-### 5. Mixture of experts: Qwen3-30B-A3B
+Qwen3.5 0.8B and 4B have the layer pattern of Qwen 4 (three Gated DeltaNet
+layers, then one gated-attention layer) with a dense feed-forward network
+and an ordinary residual stream. They therefore prove the new layer types
+apart from expert routing, on files that download and compare quickly. This
+replaces the former plan of proving conventional attention first on dense
+Qwen3 and Qwen3-30B-A3B, neither of which has a layer type of Qwen 4 beyond
+the query and key norms and the routing. Operators: et-llm 0.10.0.
 
-A first mixture-of-experts model with conventional attention, so that expert
-routing is proved apart from the new layer types of Qwen 4. In each of its 48
-layers, 8 of 128 experts (intermediate size 768) are chosen per token;
-attention has 32 query and 4 key/value heads of dimension 128. About 3.3B of
-its 30.5B parameters are active per token; the Q4_K_M file, about 19 GB, fits
-in the 32 GB of the device.
+- [ ] Host: architecture `qwen35`; layer kinds per layer rather than one
+      kind per model (`ssm.*`, `full_attention_interval`,
+      `rope.dimension_count`); the `qwen35` pre-tokeniser, whose words
+      include combining marks (`\p{M}`). The interleaved three-section RoPE
+      of these models reduces to ordinary RoPE for text, where the
+      three positions are equal. Image input is out of scope.
+- [ ] Host reference of the Gated DeltaNet layer: one product for the
+      queries, keys, values and output gate; a causal depthwise convolution
+      of kernel 4 over Q, K and V, then SiLU; L2 normalisation of each
+      query and key head; the recurrence below; RMSNorm of each output
+      head, multiplied by SiLU of the gate; and the output product. For
+      each value head, with state S (128 x 128, f32), alpha and beta one
+      product each, b a learned bias and a a learned rate:
 
-- [ ] Router: the gating product (2048 x 128), top-8 selection and softmax,
-      on the device, so that no phase of the program waits for the host.
-- [ ] Expert products: gate/up and down products over the chosen experts in
-      one phase each, the expert weights located from the routing at their
-      fixed stride in the GGUF tensors, and their outputs combined with the
-      routing weights.
-- [ ] Host reference and GGUF loading for `qwen3moe`; agreement with
-      llama.cpp.
-- [ ] Measured against its bandwidth ceiling (about 2 GB of Q4_K_M weights
-      read per token).
+      ```text
+      S      <- exp(-exp(a) * softplus(alpha + b)) * S
+      delta   = sigmoid(beta) * (v - S^T k)
+      S      <- S + k delta^T
+      output  = S^T q / sqrt(128)
+      ```
 
-### 6. Hybrid attention: Qwen4-35B-A3B
+- [ ] Host reference of the gated attention: query and key norms before
+      RoPE, RoPE on 64 of 256 dimensions, and the attention output
+      multiplied by the sigmoid of a gate, which the GGUF file interleaves
+      with the queries by head.
+- [ ] Device operators: the short convolution with its state, and the
+      delta-rule recurrence, whose heads and state rows divide evenly over
+      the workers; the sigmoid gate on the attention output. The query and
+      key norms (`DecoderLayer::query_norm`, `key_norm`) and RoPE on part of
+      a head exist since et-llm 0.6.0.
+- [ ] A decoding step whose layers differ in kind: `Decoder` takes one of
+      several token mixers per layer, and later of several feed-forward
+      networks and residual streams (milestones 6 and 7).
+- [ ] Reset of the recurrent state. Unlike a key/value cache it cannot be
+      truncated to an earlier position, so that returning to a shared prefix
+      requires a saved copy (milestone 9).
+- [ ] Prompt-progress report on standard error, and `et-llama info` for
+      recurrent layers and experts.
+- [ ] Agreement with llama.cpp and `--compare` on Qwen3.5 0.8B Q8_0, then on
+      4B, which has two value heads per key head, as has Qwen 4 (the 0.8B
+      has one). Q8_0 files need no new weight format; the Q4_K_M files of
+      Unsloth also use Q5_K.
 
-The first open-weight Qwen 4 model (December 2026), a widely followed
-release. 40 layers, in ten repeats of three Gated DeltaNet (linear
-attention) layers followed by one Qwen Sparse Attention layer, each followed
-by a mixture of 256 experts (8 routed and 1 shared, intermediate size 512);
-hidden size 2048, vocabulary 248,320. 35B parameters with 3B active per
-token, plus a 20B n-gram embedding and a 2B multi-token prediction module.
+### 6. Mixture of experts: Qwen3.6-35B-A3B
 
-- [ ] Gated DeltaNet decoding step: the short causal convolution (kernel 4),
-      normalised queries and keys, the delta-rule update of a 128 x 128 f32
-      state per value head (32 heads; about 63 MB over 30 layers), and the
-      gated RMSNorm of the output.
-- [ ] Sparse attention layers: 16 query and 2 key/value heads of dimension
-      256, RoPE on 64 of the 256 dimensions (`ROPE_APPEND` accepts both
-      already), and the sigmoid output gate. Below the indexer budget of 2048
-      tokens every token is selected, so dense attention is exact; the
-      indexer itself follows for longer contexts.
-- [ ] The residual stream of 4 branches with a bottleneck of rank 256,
-      formulated from the reference implementation.
-- [ ] The n-gram (bigram and trigram) embedding at layer 2. Its table, about
-      11 GB even at 4 bits, would not fit beside the 21 GB of Q4_K_M weights,
-      so it stays on the host and the rows of each token are sent to the
-      device. The multi-token prediction module is omitted.
-- [ ] Tokeniser for the new vocabulary, host reference and GGUF loading;
-      agreement with llama.cpp.
-- [ ] Measured against its bandwidth ceiling (about 1.8 GB of Q4_K_M
-      weights read per token), and the power of the device measured on
-      aifoundry3, for tokens per second per watt.
+The dimensions of Qwen 4 with an ordinary residual stream: 40 layers, width
+2048, 256 experts of intermediate size 512, of which 8 are chosen per token,
+and one shared expert. Only routing is new after milestone 5. The ggml-org
+Q4_K_M file (20.5 GB) uses Q4_K, Q8_0 and F32 alone, which the device
+already handles; those of Unsloth would add Q5_K. Operators: et-llm 0.11.0.
 
-### 7. Prompt processing
+- [ ] Router: the product (256 x 2048), softmax over all experts, selection
+      of the largest 8 and renormalisation of their weights, on the device,
+      so that no phase of the program waits for the host.
+- [ ] Routed products: the gate and up, then the down products of the
+      chosen experts, one phase each. The matrices of the experts are packed
+      at a fixed stride, and the kernel derives their addresses from the
+      routing at run time; the shapes are constant, so the division of work
+      is not affected. The outputs are combined with the routing weights.
+- [ ] The shared expert, scaled by the sigmoid of its own gate.
+- [ ] Host: architecture `qwen35moe` and a reference that evaluates the
+      chosen experts from the mapped file, without conversion of the whole
+      model.
+- [ ] Upload of about 20 GB from a mapped file, without holding a second
+      packed copy in host memory. The memory of the aifoundry3 host is to be
+      checked first.
+- [ ] Agreement with llama.cpp; measured against the ceiling of 22 tokens/s.
+
+### 7. Qwen 4: Qwen4-35B-A3B
+
+The first open-weight Qwen 4 model (December 2026). 40 layers, in ten
+repeats of three Gated DeltaNet layers followed by one Qwen Sparse Attention
+layer, each followed by a mixture of 256 experts (8 routed and 1 shared,
+intermediate size 512); hidden size 2048, vocabulary 248,320. 35B parameters
+with 3B active per token, plus a 20B n-gram embedding and a 2B multi-token
+prediction module. In llama.cpp the architecture is `qwen4exp`, whose source
+(`src/models/qwen4exp.cpp`) serves as the reference. Operators: et-llm
+0.12.0.
+
+Beyond milestones 5 and 6:
+
+- [ ] The residual stream of 4 branches (hyper-connections). Before each
+      mixer and each feed-forward network, the branches are normalised
+      (RMSNorm of each) and gated by a bottleneck of rank 256 (down product,
+      SiLU, up product, sigmoid), and their mean is the input of the block.
+      The output of the block is added to branch s with weight
+      `2 sigmoid(w_s)`, w being 4 further rows of the down product. The same
+      mixer, without w, replaces the output norm. The down product has 260
+      rows, so it is padded to the 16-row groups of the packed formats. These
+      products read about 520 MB per token in the ggml-org file.
+- [ ] The Gated DeltaNet output gate is a sigmoid rather than SiLU.
+- [ ] The n-gram embedding, which enters at the second layer (index 1): 16
+      rows of 128 values, chosen by a 64-bit hash of the last two and three
+      tokens, then a key and a value product, a gate for each branch and a
+      dilated causal convolution with its own state. The table (11.5 GB,
+      IQ4_NL) stays in the mapped file on the host, which reads 1152 bytes
+      and sends 2048 f32 values to the device per token. Beside the 20.8 GB
+      of device weights it would leave less than 2 GB for the caches.
+- [ ] Sparse attention, first as dense attention, which is exact while no
+      more than 512 complete blocks of 4 positions exist (2048 tokens);
+      longer contexts are refused until the next item.
+- [ ] The indexer: keys averaged over blocks of 4 positions, normalised and
+      rotated; the score of a block, the sum over 4 query heads of the
+      positive parts of the products; the 512 best blocks and the incomplete
+      last block; and attention over the selected positions. Required for
+      practical use, since the model reasons at length before answering.
+- [ ] Tokeniser: the `qwen35` splitting expression, with a word that is
+      itself a token taken whole before any merge (`qwen4`).
+- [ ] Sampler of milestone 9 (temperature 1.0, top-p 0.95 and top-k 20 are
+      recommended by the model card), and the chat template with its
+      reasoning levels. Neither depends on the device.
+- [ ] GGUF files in several parts (`split.count`), in which form the model is
+      published.
+- [ ] Agreement with llama.cpp; then the rate against the ceiling of 18
+      tokens/s, and the power of the device measured on aifoundry3, for
+      tokens per second per watt.
+
+The weights read per token of the ggml-org Q4_K_M file divide as follows.
+
+| Weights                                  | Per token |
+|------------------------------------------|-----------|
+| Routed experts (8 of 256, Q4_K)          | 0.57 GB   |
+| Everything else in the layers (mostly Q8_0) | 2.12 GB |
+| Output projection (Q8_0)                 | 0.54 GB   |
+| Total                                    | 3.23 GB   |
+
+The experts are thus a sixth of the traffic. Were the remaining Q8_0 and
+BF16 matrices held in Q4_K, and the output projection in Q6_K, the total
+would be about 2.0 GB and the ceiling about 28 tokens/s; the loss of accuracy
+would have to be assessed first. A second loss to expect is latency: of the
+order of 9 products per layer at a floor of about 20 k cycles are 7 M cycles
+per token, against about 34 M for the traffic. Merging small products into
+one phase will therefore matter more than in the Llama family.
+
+The multi-token prediction module and image input are omitted.
+
+### 8. Prompt processing
+
+A prompt is evaluated one token at a time, at 12 tokens/s for Llama 3.1 8B
+(4121 tokens in 341 s) and at no more than about 18 for Qwen 4. Evaluating a
+batch of tokens reads each weight once for the batch. This follows the first
+correct run of Qwen 4, since it changes the rate and not the result, but the
+operators of milestones 5 to 7 should take the number of tokens as an
+argument from the outset, with one the only value supported at first.
 
 - [ ] Matrix-matrix products on the tensor unit: FMA16A32 for f16, IMA8A32
-      for int8 (encodings already in `et_kernel::tensor_encoding`).
+      for int8 (encodings already in `et_kernel::tensor_encoding`), with the
+      quantised weights dequantised once per batch.
 - [ ] Prefill attention with a causal offset: new queries appended after an
       existing cache (`seq_q < seq_kv`), for multi-turn conversations and
       chunked prompts. The current kernel requires `seq_q == seq_kv` under
       causal masking.
+- [ ] The recurrence of Gated DeltaNet over a batch: sequential in its
+      state, which is loaded and stored once per batch.
+- [ ] Routing over a batch, in which each token has its own experts, so that
+      the experts benefit less than the other weights.
+- [ ] Afterwards, speculative decoding with the multi-token prediction module
+      of Qwen 4, which verifies several tokens in one such batch and is the
+      one means of exceeding the bandwidth ceilings above. A rejected token
+      requires the recurrent state to be restored.
 
-### 8. Application
+### 9. Application
 
-- [ ] Sampler: temperature, top-k, top-p, repetition penalty, seed.
+- [ ] Sampler: temperature, top-k, top-p, repetition and presence penalties,
+      seed (needed by milestone 7).
+- [ ] The generation loop moved from the binary to the library, so that the
+      command line and the server share it.
 - [ ] Chat templates from `tokenizer.chat_template`, rendered with
       `minijinja`.
 - [ ] Interactive chat: `et-llama run <model.gguf>`.
 - [ ] Ollama-compatible HTTP API: `/api/generate`, `/api/chat` and
       `/api/tags`, with streamed NDJSON responses; one key/value cache per
-      session.
+      session, and for hybrid models a saved recurrent state (63 MB for
+      Qwen 4).
+
+### Not scheduled
+
+- Dense Qwen3 (0.6B to 8B): the device side exists (`query_norm` and
+  `key_norm`); reading `attn_q_norm` and `attn_k_norm`, the metadata and the
+  host reference remain. Milestone 5 brings most of this.
+- Qwen3-30B-A3B: conventional attention with the routing of milestone 6, but
+  128 experts and no shared expert.
+- Q5_K weights, for the Q4_K_M files of Unsloth.
 
 ## Open questions
 
 - Whether the shire L2 sharing that made causal attention bandwidth-efficient
   has an analogue for matrix-vector products, in which each weight is read
   exactly once and there is no reuse to share.
-- Whether logits are best downloaded whole (128,256 x 4 bytes; a 1 MiB download takes about 250 us)
-  or reduced to the top candidates on the device.
+- Whether logits are best downloaded whole (248,320 x 4 bytes for Qwen 4; a
+  1 MiB download takes about 250 us, under 1% of a token) or reduced to the
+  top candidates on the device.
+- Whether the f32 recurrent state of Gated DeltaNet drifts from that of the
+  host over long contexts, and what tolerance `--compare` then needs.
+- Whether Q4_K for the matrices outside the experts of Qwen 4 preserves its
+  quality.
 - Whether BF16 checkpoints converted to f16 lose range in practice, or
   should be converted to Q8_0 instead.
