@@ -808,12 +808,14 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
     );
     eprintln!(
         "uploaded {:.1} MB of weights ({:.1} MB quantised, the rest in f16 and f32) and \
-         allocated {:.1} MB of {:?} cache on device {} ({n_shires} shires) in {:.2} s; {:?} \
-         schedule, prefetch lead {} bytes (matrix-vector), {} bytes (attention)",
+         allocated {:.1} MB of {:?} cache and {:.1} MB of recurrent state on \
+         device {} ({n_shires} shires) in {:.2} s; {:?} schedule, prefetch \
+         lead {} bytes (matrix-vector), {} bytes (attention)",
         device_model.weight_bytes() as f64 / 1.0e6,
         device_model.quantised_bytes() as f64 / 1.0e6,
         device_model.cache_bytes() as f64 / 1.0e6,
         options.cache_format,
+        device_model.recurrent_state_bytes() as f64 / 1.0e6,
         options.device_index,
         upload_start.elapsed().as_secs_f64(),
         device_model.schedule(),

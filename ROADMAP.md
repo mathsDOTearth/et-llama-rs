@@ -81,18 +81,34 @@ generation, and off for prompts:
 | Qwen2.5 1.5B Q4_K_M    | 45.9       | not batched    |
 | Llama 3.1 8B Q4_K_M    | 12.1       | 12.0 (4121 tokens) |
 
-No row of one table has the model and format of a row of the other: Q8_0
-reads about 1.7 times the bytes of Q4_K_M at 8B, and the pull request does not
-state the clock of its device. The margin in generation exceeds these
-differences; that in prompt processing at 8B (12.0 against 8) does not.
-Milestone 5 gives the first direct comparison, Qwen3.5 0.8B Q8_0: more than
-13 tokens/s in generation and 43.7 on prompts, against a ceiling of 72
-tokens/s for both while prompts are evaluated one token at a time. Beyond
-that ceiling prompts require milestone 8.
+The two tables share no model and format, and the pull request does not state
+the clock of its device. Both programmes were therefore measured on
+aifoundry3 (600 MHz, 32 shires) with the same GGUF files on 2026-12-23:
+llama.cpp b8cf501 by `llama-bench` with a prompt of 128 tokens, 64 generated
+tokens and 3 repetitions; et-llama at edee223 with a prompt of 4 tokens and
+64 generated tokens. Rates in tokens/s:
 
-- [ ] Both programmes measured on aifoundry3 with the same GGUF files and
-      prompts, with the revision of llama.cpp recorded, since the figures
-      above date from July 2026.
+| Same file, same device | Generation | Prompt |
+|------------------------|------------|--------|
+| Qwen2.5 0.5B Q8_0, llama.cpp, combined kernel off | 16.43 | 139.33 |
+| Qwen2.5 0.5B Q8_0, et-llama                       | 83.0  | not batched |
+| Qwen3.5 0.8B Q8_0, llama.cpp, combined kernel off | 9.42  | 98.03  |
+| Qwen3.5 0.8B Q8_0, llama.cpp, combined kernel on  | pending | 81.43 |
+| Qwen3.5 0.8B Q8_0, et-llama                       | milestone 5 | milestone 5 |
+
+1. Generation of Qwen2.5 0.5B is 5.1 times as fast as that of llama.cpp with
+   its combined kernel off. The measurement with it on is outstanding.
+2. Prompt processing is slower than that of llama.cpp: et-llama evaluates a
+   prompt at about its generation rate, against 139 tokens/s.
+3. The prompt rate of Qwen3.5 0.8B is more than twice the published 43.7. It
+   exceeds the ceiling of 72 tokens/s that applies while et-llama evaluates
+   one token at a time. Milestone 5 can therefore exceed llama.cpp in
+   generation only; prompts require the batches of milestone 8.
+
+- [ ] Both programmes measured on aifoundry3 with the same GGUF files, with
+      the revision of llama.cpp recorded. Outstanding: the combined kernel
+      (generation of Qwen3.5 0.8B, and Qwen2.5 0.5B), and Qwen3.5 0.8B in
+      et-llama.
 
 ## Where the code lives
 
@@ -938,15 +954,23 @@ the query and key norms and the routing. Operators: et-llm 0.10.0.
       (`ssm_beta_alpha_cat`), are not read yet.
 - [ ] Device operators: the short convolution with its state, and the
       delta-rule recurrence, whose heads and state rows divide evenly over
-      the workers; the sigmoid gate on the attention output. The query and
-      key norms (`DecoderLayer::query_norm`, `key_norm`) and RoPE on part of
-      a head exist since et-llm 0.6.0.
+      the workers; the sigmoid gate on the attention output. Written
+      (et-llm, unpublished); their run on aifoundry3 is outstanding. The
+      query and key norms and RoPE on part of a head exist since et-llm
+      0.6.0.
 - [ ] A decoding step whose layers differ in kind: `Decoder` takes one of
       several token mixers per layer, and later of several feed-forward
-      networks and residual streams (milestones 6 and 7).
-- [ ] Reset of the recurrent state. Unlike a key/value cache it cannot be
-      truncated to an earlier position, so that returning to a shared prefix
-      requires a saved copy (milestone 9).
+      networks and residual streams (milestones 6 and 7). The mixers are
+      written, and `DeviceModel` places both kinds of layer: the
+      projections of a mixer that share a format form one product, for
+      which the queries and gates that `attn_q` interleaves by head are
+      separated. A token of Qwen3.5 0.8B has 254 phases, against 218 for
+      Qwen2.5 0.5B. The run on aifoundry3 is outstanding.
+- [ ] Reset of the recurrent state: position zero begins a new sequence
+      without clearing it (written, checked by `tests/device.rs`; the run is
+      outstanding). Unlike a key/value cache the state cannot be truncated
+      to an earlier position, so that returning to a shared prefix requires
+      a saved copy (milestone 9).
 - [x] `et-llama info` for recurrent layers.
 - [ ] Prompt-progress report on standard error.
 - [ ] Agreement of the device with the reference (`--compare`) on Qwen3.5

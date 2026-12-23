@@ -19,7 +19,7 @@ pub const QWEN35_ARCHITECTURE: &str = "qwen35";
 pub const HOST_ARCHITECTURES: &[&str] = &["llama", "qwen2", QWEN35_ARCHITECTURE];
 
 /// Architectures that the device evaluates.
-pub const DEVICE_ARCHITECTURES: &[&str] = &["llama", "qwen2"];
+pub const DEVICE_ARCHITECTURES: &[&str] = &["llama", "qwen2", QWEN35_ARCHITECTURE];
 
 /// Bytes per element of the recurrent state, which is held in f32.
 pub const RECURRENT_STATE_ELEMENT_BYTES: u64 = 4;
@@ -445,7 +445,7 @@ mod tests {
     fn reads_recurrent_layers() {
         let file = parse(&qwen35("").build()).unwrap();
         let config = ModelConfig::from_gguf(&file).unwrap();
-        assert!(config.is_host_architecture() && !config.is_device_architecture());
+        assert!(config.is_host_architecture() && config.is_device_architecture());
         let attention_layers: Vec<u64> = (0..24)
             .filter(|&layer| config.recurrent_layer(layer).is_none())
             .collect();

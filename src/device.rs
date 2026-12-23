@@ -6,11 +6,14 @@
 //! (see [`MatrixStorage`]), then evaluates one sequence a token at a
 //! time, with its key/value cache held on the device. The launches of each
 //! token are those of an [`et_llm::decoder::Decoder`]: in every layer, RMS
-//! normalisation, the QKV product, the rotary embedding with the cache
-//! append, attention, the output projection with the residual, the
-//! feed-forward normalisation, the gate/up product, SwiGLU and the down
+//! normalisation, the token mixer, its output projection with the residual,
+//! the feed-forward normalisation, the gate/up product, SwiGLU and the down
 //! projection with the residual; then, when logits are required, the final
-//! normalisation and the output projection. The embedding of each token is
+//! normalisation and the output projection. The mixer of a layer is an
+//! attention (the QKV product, the head norms of models that have them, the
+//! rotary embedding with the cache append, attention and, in Qwen3.5, the
+//! output gate) or a Gated DeltaNet (the projections, the short convolution,
+//! the delta rule and the output gate). The embedding of each token is
 //! converted on the host and written to the residual stream, and the logits
 //! are read back to the host.
 //!
@@ -25,14 +28,17 @@
 //! Q8_0, Q4_K or Q6_K ([`shared_quantised_format`]), are kept in that
 //! format and used exactly (the operators `MATVEC_Q8_0`, `MATVEC_Q4_K` and
 //! `MATVEC_Q6_K`); the weights of every other product are rounded to f16,
-//! subnormal results being flushed to zero. The query, key and value
-//! matrices are products of their own in this sense: each keeps its format,
+//! subnormal results being flushed to zero. The projections of a token mixer
+//! (the query, key, value and gate matrices of an attention; the QKV, gate,
+//! alpha and beta matrices of a Gated DeltaNet) are products of their own in
+//! this sense: each keeps its format,
 //! and consecutive matrices of one format are packed as their concatenation
 //! and computed as one product, so that a layer of a Q4_K_M model whose
 //! value matrix is Q6_K and whose query and key matrices are Q4_K costs two
-//! products ([`et_llm::decoder::qkv_products`]). The gate and up matrices
+//! products ([`et_llm::decoder::adjacent_products`]). The gate and up matrices
 //! form one product, as f16 when their formats differ. Activations, norm
-//! weights, biases and the cache are f32. The host reference with
+//! weights, convolution weights, biases and the recurrent state are f32, the
+//! key/value cache f16 or f32. The host reference with
 //! [`WeightRounding::F16ExceptQuantised`](crate::reference::WeightRounding::F16ExceptQuantised)
 //! treats the weights of each product identically (and with
 //! [`WeightRounding::F16`](crate::reference::WeightRounding::F16) when every
@@ -40,30 +46,38 @@
 //! only in the order of accumulation and in the evaluation of the
 //! exponential function.
 //!
+//! The query matrix of a gated attention holds the rows of the queries and of
+//! the output gate, alternating by head; on the device the two are separate
+//! matrices, of the same rows.
+//!
 //! # Memory
 //!
 //! Every weight is placed in one region of device DRAM, which is evicted from
 //! the device caches once after upload: the operators read weights without
 //! invalidating them. The caches, the activations and the attention workspace
-//! are allocated after it. The allocator of [`Device`] does not free, so a
+//! are allocated after it, and the recurrent state of the Gated DeltaNet
+//! layers (the latest projections and the state matrices), in one region that
+//! is likewise evicted once. The allocator of [`Device`] does not free, so a
 //! model occupies its memory for the lifetime of the device handle.
 
 use std::fmt;
 
 use et_llm::abi::DECODE_BLOCK;
 use et_llm::decode::{
-    DecodeLauncher, DeviceMatrix, HeadShape, LaunchProfile, MatrixFormat, MatvecSplitPolicy,
-    RopeStyle, pack_f16_matrix, pack_q4_k_matrix, pack_q6_k_matrix, pack_q8_0_matrix, rope_table,
+    DecodeLauncher, DeltaRuleShape, DeviceMatrix, GateActivation, HeadShape, LaunchProfile,
+    MatrixFormat, MatvecSplitPolicy, RopeStyle, pack_convolution_kernel, pack_f16_matrix,
+    pack_q4_k_matrix, pack_q6_k_matrix, pack_q8_0_matrix, rope_table,
 };
 use et_llm::decoder::{
-    DecodeSchedule, Decoder, DecoderLayer, DecoderShape, DecoderWeights, StepPhaseTotal,
+    AttentionLayer, DecodeSchedule, Decoder, DecoderLayer, DecoderShape, DecoderWeights,
+    DeltaNetLayer, DeltaNetShape, FeedForward, StepPhaseTotal, TokenMixer,
 };
 use et_soc1::transport::Transport;
 use et_soc1::{Device, DeviceRegion, LoadedKernel};
 use rayon::prelude::*;
 
 use crate::quantisation::HostFormat;
-use crate::reference::{self, ReferenceError, ReferenceModel, TokenMixer};
+use crate::reference::{self, ReferenceError, ReferenceModel};
 use crate::weights::{Matrix, ModelWeights, shared_quantised_format};
 
 /// Alignment of each tensor within the weight region: one cache line.
@@ -140,47 +154,139 @@ impl MatrixStorage {
     }
 }
 
-/// `layer` with every weight offset increased by `base`; the cache
-/// addresses are unchanged.
-fn rebased(layer: DecoderLayer, base: u64) -> DecoderLayer {
-    DecoderLayer {
-        attention_norm: base + layer.attention_norm,
-        query: layer.query.offset(base),
-        key: layer.key.offset(base),
-        value: layer.value.offset(base),
-        qkv_bias: layer.qkv_bias.map(|offset| base + offset),
-        query_norm: layer.query_norm.map(|offset| base + offset),
-        key_norm: layer.key_norm.map(|offset| base + offset),
-        attention_output: layer.attention_output.offset(base),
-        feed_forward_norm: base + layer.feed_forward_norm,
-        gate_up: layer.gate_up.offset(base),
-        down: layer.down.offset(base),
-        ..layer
+/// Consecutive rows of a matrix, of all its rows or of every second run of
+/// them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RowSelection {
+    /// First row selected.
+    first: usize,
+    /// Rows of each run.
+    run: usize,
+    /// Distance between the first rows of consecutive runs.
+    stride: usize,
+    /// Rows selected in total.
+    count: usize,
+}
+
+impl RowSelection {
+    /// Every row of a matrix of `rows` rows.
+    fn all(rows: usize) -> Self {
+        Self {
+            first: 0,
+            run: rows,
+            stride: rows,
+            count: rows,
+        }
+    }
+
+    /// The rows of the queries and those of the output gate in the query
+    /// matrix of a gated attention, of `rows` rows, whose heads are each
+    /// `head_length` rows of queries followed by as many of the gate.
+    fn queries_and_gates(rows: usize, head_length: usize) -> [Self; 2] {
+        [0, head_length].map(|first| Self {
+            first,
+            run: head_length,
+            stride: 2 * head_length,
+            count: rows / 2,
+        })
+    }
+
+    /// The row of the matrix that is row `index` of the selection.
+    fn row(&self, index: usize) -> usize {
+        self.first + index / self.run * self.stride + index % self.run
+    }
+
+    /// The elements of `vector`, one for each row of the matrix, of the rows
+    /// selected.
+    fn select<'v>(&self, vector: &'v [f32]) -> impl Iterator<Item = f32> + use<'v> {
+        let selection = *self;
+        (0..selection.count).map(move |index| vector[selection.row(index)])
     }
 }
 
-/// Offsets of tensors within the weight region, each aligned to
+/// The rows of the queries and, if the attention has one, of its output gate
+/// in the query matrix of `attention`.
+fn query_rows(
+    attention: &reference::Attention,
+    head_length: usize,
+) -> (RowSelection, Option<RowSelection>) {
+    let rows = attention.query.output_length;
+    if attention.output_gated {
+        let [queries, gates] = RowSelection::queries_and_gates(rows, head_length);
+        (queries, Some(gates))
+    } else {
+        (RowSelection::all(rows), None)
+    }
+}
+
+/// The biases of the projections of `attention` in the order of the device's
+/// rows, zero where a bias is absent, or `None` when it has none.
+fn projection_bias(attention: &reference::Attention, head_length: usize) -> Option<Vec<f32>> {
+    if attention.query_bias.is_none()
+        && attention.key_bias.is_none()
+        && attention.value_bias.is_none()
+    {
+        return None;
+    }
+    let (queries, gates) = query_rows(attention, head_length);
+    let mut concatenated = Vec::new();
+    for (bias, rows) in [
+        (&attention.query_bias, Some(queries)),
+        (
+            &attention.key_bias,
+            Some(RowSelection::all(attention.key.output_length)),
+        ),
+        (
+            &attention.value_bias,
+            Some(RowSelection::all(attention.value.output_length)),
+        ),
+        (&attention.query_bias, gates),
+    ] {
+        let Some(rows) = rows else { continue };
+        match bias {
+            Some(values) => concatenated.extend(rows.select(values)),
+            None => concatenated.resize(concatenated.len() + rows.count, 0.0),
+        }
+    }
+    Some(concatenated)
+}
+
+/// Device addresses of the sequence state of one layer: of the key and value
+/// caches of an attention, or of the ring and the state matrices of a Gated
+/// DeltaNet.
+type SequenceState = [u64; 2];
+
+/// Placement of tensors in the weight region, each aligned to
 /// [`TENSOR_ALIGNMENT`].
 #[derive(Default)]
 struct WeightLayout {
+    /// Address of the region.
+    base: u64,
+    /// Bytes placed so far.
     bytes: u64,
     /// Bytes of the matrices held in a quantised format.
     quantised_bytes: u64,
 }
 
 impl WeightLayout {
+    fn new(base: u64) -> Self {
+        Self {
+            base,
+            ..Self::default()
+        }
+    }
+
     fn reserve(&mut self, bytes: u64) -> u64 {
         let offset = self.bytes;
         self.bytes = (offset + bytes).next_multiple_of(TENSOR_ALIGNMENT);
-        offset
+        self.base + offset
     }
 
     fn reserve_vector(&mut self, length: usize) -> u64 {
         self.reserve(length as u64 * 4)
     }
 
-    /// Reserves a `rows x cols` matrix in `format`; returns it at its
-    /// offset.
+    /// Reserves a `rows x cols` matrix in `format`.
     fn reserve_matrix(&mut self, format: MatrixFormat, rows: usize, cols: usize) -> DeviceMatrix {
         let bytes = format.matrix_bytes(rows as u32, cols as u32);
         if format != MatrixFormat::F16 {
@@ -195,7 +301,7 @@ impl WeightLayout {
     /// Reserves consecutive matrices of `cols` columns, given by their
     /// formats and rows, every maximal run of matrices of one format as one
     /// packed matrix, so that each matrix of a run begins where the packed
-    /// rows of its predecessor end; returns the matrices at their offsets.
+    /// rows of its predecessor end.
     fn reserve_runs(
         &mut self,
         matrices: &[(MatrixFormat, usize)],
@@ -214,47 +320,215 @@ impl WeightLayout {
         }
         placed
     }
+
+    /// Reserves the weights of `layer`, whose attention heads have
+    /// `head_length` elements and whose sequence state is at `state`.
+    fn reserve_layer(
+        &mut self,
+        storage: MatrixStorage,
+        layer: &reference::Layer,
+        head_length: usize,
+        state: SequenceState,
+    ) -> DecoderLayer {
+        let embedding_length = layer.mixer_norm.len();
+        let mixer_norm = self.reserve_vector(embedding_length);
+        let mixer = match &layer.mixer {
+            reference::TokenMixer::Attention(attention) => {
+                let (queries, gates) = query_rows(attention, head_length);
+                let query_format = storage.format(&[&attention.query]);
+                let mut projections = vec![
+                    (query_format, queries.count),
+                    (
+                        storage.format(&[&attention.key]),
+                        attention.key.output_length,
+                    ),
+                    (
+                        storage.format(&[&attention.value]),
+                        attention.value.output_length,
+                    ),
+                ];
+                projections.extend(gates.map(|gates| (query_format, gates.count)));
+                let placed = self.reserve_runs(&projections, embedding_length);
+                let [key_cache, value_cache] = state;
+                TokenMixer::Attention(AttentionLayer {
+                    query: placed[0],
+                    key: placed[1],
+                    value: placed[2],
+                    output_gate: placed.get(3).copied(),
+                    qkv_bias: projection_bias(attention, head_length)
+                        .map(|bias| self.reserve_vector(bias.len())),
+                    query_norm: attention
+                        .query_norm
+                        .as_ref()
+                        .map(|norm| self.reserve_vector(norm.len())),
+                    key_norm: attention
+                        .key_norm
+                        .as_ref()
+                        .map(|norm| self.reserve_vector(norm.len())),
+                    output: self.reserve_product(storage, &[&attention.output]),
+                    key_cache,
+                    value_cache,
+                })
+            }
+            reference::TokenMixer::DeltaNet(delta_net) => {
+                let projections = [
+                    &delta_net.query_key_value,
+                    &delta_net.output_gate,
+                    &delta_net.alpha,
+                    &delta_net.beta,
+                ]
+                .map(|matrix| (storage.format(&[matrix]), matrix.output_length));
+                let placed = self.reserve_runs(&projections, embedding_length);
+                let [ring, state] = state;
+                TokenMixer::DeltaNet(DeltaNetLayer {
+                    qkv: placed[0],
+                    gate: placed[1],
+                    alpha: placed[2],
+                    beta: placed[3],
+                    convolution: self.reserve_vector(delta_net.convolution.len()),
+                    decay_rate: self.reserve_vector(delta_net.decay_rate.len()),
+                    decay_offset: self.reserve_vector(delta_net.alpha_bias.len()),
+                    output_norm: self.reserve_vector(delta_net.output_norm.len()),
+                    output: self.reserve_product(storage, &[&delta_net.output]),
+                    ring,
+                    state,
+                })
+            }
+        };
+        DecoderLayer {
+            mixer_norm,
+            mixer,
+            feed_forward_norm: self.reserve_vector(layer.feed_forward_norm.len()),
+            feed_forward: FeedForward::Dense {
+                gate_up: self.reserve_product(storage, &[&layer.gate, &layer.up]),
+                down: self.reserve_product(storage, &[&layer.down]),
+            },
+        }
+    }
+
+    /// Reserves the concatenation of `matrices`, computed as one product.
+    fn reserve_product(&mut self, storage: MatrixStorage, matrices: &[&Matrix]) -> DeviceMatrix {
+        let rows = matrices.iter().map(|matrix| matrix.output_length).sum();
+        self.reserve_matrix(storage.format(matrices), rows, matrices[0].input_length)
+    }
+
+    /// Reserves every weight of `reference` and a rotary table of
+    /// `rope_elements` elements; `states` holds the sequence state of each
+    /// layer.
+    fn reserve_model(
+        &mut self,
+        storage: MatrixStorage,
+        reference: &ReferenceModel,
+        rope_elements: usize,
+        states: &[SequenceState],
+    ) -> DecoderWeights {
+        let head_length = reference.config().key_length as usize;
+        DecoderWeights {
+            rope_table: DeviceRegion {
+                addr: self.reserve_vector(rope_elements),
+                size: rope_elements as u64 * 4,
+            },
+            output_norm: self.reserve_vector(reference.output_norm().len()),
+            output: self.reserve_product(storage, &[reference.output()]),
+            layers: reference
+                .layers()
+                .iter()
+                .zip(states)
+                .map(|(layer, &state)| self.reserve_layer(storage, layer, head_length, state))
+                .collect(),
+        }
+    }
 }
 
-/// A model placed on the device, together with the key/value cache of one
-/// sequence.
+/// A model placed on the device, together with the key/value cache and the
+/// recurrent state of one sequence.
 pub struct DeviceModel<'a, Tr: Transport> {
     reference: &'a ReferenceModel,
     device: &'a Device<Tr>,
     decoder: Decoder<'a, Tr>,
     weight_bytes: u64,
     quantised_bytes: u64,
+    recurrent_state_bytes: u64,
     capacity: usize,
     position: usize,
     embedding: Vec<f32>,
     logits: Vec<f32>,
 }
 
-/// The token mixers of `layers`, if every one is an attention that the
-/// decoding step evaluates: without head norms, which
-/// [`DeviceModel::upload`] does not place, and without an output gate.
-fn supported_attentions(
-    layers: &[reference::Layer],
-) -> Result<Vec<&reference::Attention>, DeviceError> {
-    layers
+/// The dimensions of `reference` on the device, with a cache of `capacity`
+/// positions, rounded up to a multiple of [`DECODE_BLOCK`].
+fn decoder_shape(reference: &ReferenceModel, capacity: usize) -> Result<DecoderShape, DeviceError> {
+    let config = reference.config();
+    let layers = reference.layers();
+    let first_layer = layers
+        .first()
+        .ok_or_else(|| DeviceError::Unsupported("a model without layers".to_owned()))?;
+    if config.key_length != config.value_length {
+        return Err(DeviceError::Unsupported(format!(
+            "key length {} differs from value length {}",
+            config.key_length, config.value_length
+        )));
+    }
+    if config.kv_head_count == 0 || !config.head_count.is_multiple_of(config.kv_head_count) {
+        return Err(DeviceError::Unsupported(format!(
+            "{} query heads over {} key/value heads",
+            config.head_count, config.kv_head_count
+        )));
+    }
+    let embedding_length = whole_blocks("embedding length", config.embedding_length as usize)?;
+    let head_dim = whole_blocks("head dimension", config.key_length as usize)?;
+    let feed_forward_length = whole_blocks("feed-forward length", first_layer.gate.output_length)?;
+    let vocabulary_size = whole_blocks("vocabulary size", reference.vocabulary_size())?;
+    if layers
         .iter()
-        .enumerate()
-        .map(|(index, layer)| match &layer.mixer {
-            TokenMixer::DeltaNet(_) => Err(DeviceError::Unsupported(format!(
-                "layer {index} is recurrent (Gated DeltaNet); the host evaluates this model"
-            ))),
-            TokenMixer::Attention(attention)
-                if attention.output_gated
-                    || attention.query_norm.is_some()
-                    || attention.key_norm.is_some() =>
-            {
-                Err(DeviceError::Unsupported(format!(
-                    "the attention of layer {index} has head norms or an output gate"
-                )))
-            }
-            TokenMixer::Attention(attention) => Ok(attention),
-        })
-        .collect()
+        .any(|layer| layer.gate.output_length != feed_forward_length as usize)
+    {
+        return Err(DeviceError::Unsupported(
+            "feed-forward lengths that differ between layers".to_owned(),
+        ));
+    }
+    if capacity == 0 {
+        return Err(DeviceError::Unsupported("a context of 0 tokens".to_owned()));
+    }
+    let context = whole_blocks("context", capacity.next_multiple_of(DECODE_BLOCK as usize))?;
+    let heads = HeadShape {
+        query_heads: config.head_count as u32,
+        kv_heads: config.kv_head_count as u32,
+        head_dim,
+        context,
+        cache_format: reference.cache_format(),
+    };
+    let rope = reference.rope();
+    let rope_style = match rope.style {
+        reference::RopeStyle::Interleaved => RopeStyle::Interleaved,
+        reference::RopeStyle::Halves => RopeStyle::Halves,
+    };
+    let delta_net = config.recurrent.as_ref().map(|recurrent| {
+        let shape = &recurrent.shape;
+        DeltaNetShape {
+            heads: DeltaRuleShape {
+                key_heads: shape.key_heads as u32,
+                value_heads: shape.value_heads as u32,
+                head_length: shape.head_length as u32,
+            },
+            convolution_length: shape.convolution_length as u32,
+            epsilon: reference.rms_norm_epsilon(),
+            gate_activation: GateActivation::Silu,
+        }
+    });
+    let shape = DecoderShape {
+        heads,
+        embedding_length,
+        feed_forward_length,
+        vocabulary_size,
+        rope_style,
+        rotated_dimensions: rope.rotated_dimensions as u32,
+        rms_norm_epsilon: reference.rms_norm_epsilon(),
+        attention_scale: 1.0 / (head_dim as f32).sqrt(),
+        delta_net,
+    };
+    shape.validate()?;
+    Ok(shape)
 }
 
 /// Returns `value` as a u32 if it is a nonzero multiple of [`DECODE_BLOCK`].
@@ -269,67 +543,172 @@ fn whole_blocks(name: &str, value: usize) -> Result<u32, DeviceError> {
         })
 }
 
-/// Writes the rows of `matrices`, which share one column count, in the
-/// layout of `destination`'s format, consecutively from its address: the
-/// blocks as stored, rearranged by the packing function of the format, for
-/// quantised matrices of that format, or converted to f16. Each matrix has
-/// a multiple of [`DECODE_BLOCK`] rows, and every layout places each group
-/// of [`DECODE_BLOCK`] rows contiguously, so that the concatenation of the
-/// packed matrices is the packed concatenation.
+/// The [`DECODE_BLOCK`] rows of `matrix` that `rows` selects from its row
+/// `first_row`, in the layout of `format`: as stored, rearranged by the
+/// packing function of the format, for a quantised format, which is that of
+/// the matrix, or converted to f16.
+fn pack_block(
+    weights: &ModelWeights,
+    matrix: &Matrix,
+    rows: RowSelection,
+    first_row: usize,
+    format: MatrixFormat,
+) -> et_soc1::Result<Vec<u8>> {
+    let block = DECODE_BLOCK as usize;
+    let cols = matrix.input_length;
+    let block_rows = (first_row..first_row + block).map(|index| rows.row(index));
+    let pack = match format {
+        MatrixFormat::F16 => {
+            let mut values = vec![0.0_f32; block * cols];
+            for (row, row_values) in block_rows.zip(values.chunks_exact_mut(cols)) {
+                matrix.dequantise_row(weights, row, row_values);
+            }
+            let words = pack_f16_matrix(DECODE_BLOCK, cols as u32, &values)?;
+            return Ok(words.iter().flat_map(|word| word.to_le_bytes()).collect());
+        }
+        MatrixFormat::Q8_0 => pack_q8_0_matrix,
+        MatrixFormat::Q4_K => pack_q4_k_matrix,
+        MatrixFormat::Q6_K => pack_q6_k_matrix,
+        other => unreachable!("MatrixStorage::format chooses no {other:?} matrices"),
+    };
+    let tensor: Vec<u8> = block_rows
+        .flat_map(|row| matrix.row(weights, row).iter().copied())
+        .collect();
+    pack(DECODE_BLOCK, cols as u32, &tensor)
+}
+
+/// Writes the rows of `matrix` that `rows` selects, a multiple of
+/// [`DECODE_BLOCK`], at `destination`, in its format. Every layout places
+/// each group of [`DECODE_BLOCK`] rows contiguously, so that matrices written
+/// one after another form the packed concatenation.
 fn upload_rows<Tr: Transport>(
+    device: &Device<Tr>,
+    weights: &ModelWeights,
+    matrix: &Matrix,
+    rows: RowSelection,
+    destination: DeviceMatrix,
+) -> Result<(), DeviceError> {
+    let block = DECODE_BLOCK as usize;
+    let format = destination.format;
+    debug_assert!(rows.count.is_multiple_of(block));
+    debug_assert!(
+        format == MatrixFormat::F16 || shared_quantised_format(&[matrix]).is_some(),
+        "{format:?} product of a {:?} matrix",
+        matrix.format
+    );
+    for first_row in (0..rows.count).step_by(UPLOAD_ROWS) {
+        let end_row = (first_row + UPLOAD_ROWS).min(rows.count);
+        let block_rows: Vec<usize> = (first_row..end_row).step_by(block).collect();
+        let blocks = block_rows
+            .into_par_iter()
+            .map(|block_row| pack_block(weights, matrix, rows, block_row, format))
+            .collect::<Result<Vec<Vec<u8>>, _>>()?;
+        let offset = format.matrix_bytes(first_row as u32, matrix.input_length as u32);
+        device.upload_slice(&blocks.concat(), destination.address + offset)?;
+    }
+    Ok(())
+}
+
+/// Writes the concatenation of `matrices`, which share one column count, at
+/// `destination`.
+fn upload_product<Tr: Transport>(
     device: &Device<Tr>,
     weights: &ModelWeights,
     matrices: &[&Matrix],
     destination: DeviceMatrix,
 ) -> Result<(), DeviceError> {
-    let block = DECODE_BLOCK as usize;
-    let format = destination.format;
-    let cols = matrices[0].input_length;
-    let mut rows_written = 0;
+    let mut first_row = 0;
     for matrix in matrices {
-        debug_assert_eq!(matrix.input_length, cols);
-        debug_assert!(matrix.output_length.is_multiple_of(block));
-        debug_assert!(
-            format == MatrixFormat::F16 || shared_quantised_format(&[matrix]).is_some(),
-            "{format:?} product of a {:?} matrix",
-            matrix.format
-        );
-        for first_row in (0..matrix.output_length).step_by(UPLOAD_ROWS) {
-            let end_row = (first_row + UPLOAD_ROWS).min(matrix.output_length);
-            let group_rows: Vec<usize> = (first_row..end_row).step_by(block).collect();
-            let groups = group_rows
-                .into_par_iter()
-                .map(|group_row| match format {
-                    MatrixFormat::F16 => {
-                        let mut values = vec![0.0_f32; block * cols];
-                        for (offset, row_values) in values.chunks_exact_mut(cols).enumerate() {
-                            matrix.dequantise_row(weights, group_row + offset, row_values);
-                        }
-                        let words = pack_f16_matrix(DECODE_BLOCK, cols as u32, &values)?;
-                        Ok(words.iter().flat_map(|word| word.to_le_bytes()).collect())
-                    }
-                    quantised => {
-                        let pack = match quantised {
-                            MatrixFormat::Q8_0 => pack_q8_0_matrix,
-                            MatrixFormat::Q4_K => pack_q4_k_matrix,
-                            MatrixFormat::Q6_K => pack_q6_k_matrix,
-                            other => {
-                                unreachable!("MatrixStorage::format chooses no {other:?} matrices")
-                            }
-                        };
-                        let tensor: Vec<u8> = (group_row..group_row + block)
-                            .flat_map(|row| matrix.row(weights, row).iter().copied())
-                            .collect();
-                        pack(DECODE_BLOCK, cols as u32, &tensor)
-                    }
-                })
-                .collect::<Result<Vec<Vec<u8>>, _>>()?;
-            let offset = format.matrix_bytes((rows_written + first_row) as u32, cols as u32);
-            device.upload_slice(&groups.concat(), destination.address + offset)?;
-        }
-        rows_written += matrix.output_length;
+        let offset = destination
+            .format
+            .matrix_bytes(first_row as u32, matrix.input_length as u32);
+        upload_rows(
+            device,
+            weights,
+            matrix,
+            RowSelection::all(matrix.output_length),
+            destination.offset(offset),
+        )?;
+        first_row += matrix.output_length;
     }
     Ok(())
+}
+
+/// Writes the weights of `layer`, whose attention heads have `head_length`
+/// elements, at the addresses of `placed`.
+fn upload_layer<Tr: Transport>(
+    device: &Device<Tr>,
+    weights: &ModelWeights,
+    layer: &reference::Layer,
+    head_length: usize,
+    placed: &DecoderLayer,
+) -> Result<(), DeviceError> {
+    device.upload_slice(&layer.mixer_norm, placed.mixer_norm)?;
+    match (&layer.mixer, &placed.mixer) {
+        (reference::TokenMixer::Attention(attention), TokenMixer::Attention(placed)) => {
+            let (queries, gates) = query_rows(attention, head_length);
+            upload_rows(device, weights, &attention.query, queries, placed.query)?;
+            if let (Some(gates), Some(destination)) = (gates, placed.output_gate) {
+                upload_rows(device, weights, &attention.query, gates, destination)?;
+            }
+            let bias = projection_bias(attention, head_length);
+            for (vector, address) in [
+                (&bias, placed.qkv_bias),
+                (&attention.query_norm, placed.query_norm),
+                (&attention.key_norm, placed.key_norm),
+            ] {
+                if let (Some(vector), Some(address)) = (vector, address) {
+                    device.upload_slice(vector, address)?;
+                }
+            }
+            for (matrix, destination) in [
+                (&attention.key, placed.key),
+                (&attention.value, placed.value),
+                (&attention.output, placed.output),
+            ] {
+                upload_product(device, weights, &[matrix], destination)?;
+            }
+        }
+        (reference::TokenMixer::DeltaNet(delta_net), TokenMixer::DeltaNet(placed)) => {
+            for (matrix, destination) in [
+                (&delta_net.query_key_value, placed.qkv),
+                (&delta_net.output_gate, placed.gate),
+                (&delta_net.alpha, placed.alpha),
+                (&delta_net.beta, placed.beta),
+                (&delta_net.output, placed.output),
+            ] {
+                upload_product(device, weights, &[matrix], destination)?;
+            }
+            let convolution = pack_convolution_kernel(
+                &delta_net.convolution,
+                delta_net.shape.convolution_length as u32,
+            )?;
+            for (vector, address) in [
+                (&convolution, placed.convolution),
+                (&delta_net.decay_rate, placed.decay_rate),
+                (&delta_net.alpha_bias, placed.decay_offset),
+                (&delta_net.output_norm, placed.output_norm),
+            ] {
+                device.upload_slice(vector, address)?;
+            }
+        }
+        _ => unreachable!("reserve_layer keeps the kind of each token mixer"),
+    }
+    device.upload_slice(&layer.feed_forward_norm, placed.feed_forward_norm)?;
+    let FeedForward::Dense { gate_up, down } = placed.feed_forward else {
+        unreachable!("reserve_layer places dense feed-forward networks");
+    };
+    upload_product(device, weights, &[&layer.gate, &layer.up], gate_up)?;
+    upload_product(device, weights, &[&layer.down], down)
+}
+
+/// Bytes of the ring and of the state matrices of one Gated DeltaNet layer,
+/// each padded to whole cache lines.
+fn recurrent_layer_bytes(shape: &DeltaNetShape) -> (u64, u64) {
+    (
+        shape.ring_bytes().next_multiple_of(TENSOR_ALIGNMENT),
+        shape.state_bytes().next_multiple_of(TENSOR_ALIGNMENT),
+    )
 }
 
 impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
@@ -347,10 +726,11 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
     ///
     /// # Errors
     ///
-    /// [`DeviceError::Unsupported`] when a layer is not a plain attention
-    /// layer, the key and value lengths differ or
+    /// [`DeviceError::Unsupported`] when the key and value lengths differ or
     /// a dimension of the model is not a multiple of [`DECODE_BLOCK`];
-    /// [`DeviceError::Device`] for allocation, transfer and launch failures.
+    /// [`DeviceError::Device`] for dimensions of the Gated DeltaNet layers
+    /// that et-llm does not support, and for allocation, transfer and launch
+    /// failures.
     pub fn upload(
         reference: &'a ReferenceModel,
         device: &'a Device<Tr>,
@@ -359,180 +739,66 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         capacity: usize,
         storage: MatrixStorage,
     ) -> Result<Self, DeviceError> {
-        let config = reference.config();
-        let layers = reference.layers();
-        let attentions = supported_attentions(layers)?;
+        let shape = decoder_shape(reference, capacity)?;
         let launcher = DecodeLauncher::new(device, kernel, n_shires)?;
-        let first_layer = layers
-            .first()
-            .ok_or_else(|| DeviceError::Unsupported("a model without layers".to_owned()))?;
-        if config.key_length != config.value_length {
-            return Err(DeviceError::Unsupported(format!(
-                "key length {} differs from value length {}",
-                config.key_length, config.value_length
-            )));
-        }
-        if config.kv_head_count == 0 || !config.head_count.is_multiple_of(config.kv_head_count) {
-            return Err(DeviceError::Unsupported(format!(
-                "{} query heads over {} key/value heads",
-                config.head_count, config.kv_head_count
-            )));
-        }
-        let embedding_length = whole_blocks("embedding length", config.embedding_length as usize)?;
-        let head_dim = whole_blocks("head dimension", config.key_length as usize)?;
-        let feed_forward_length =
-            whole_blocks("feed-forward length", first_layer.gate.output_length)?;
-        let vocabulary_size = whole_blocks("vocabulary size", reference.vocabulary_size())?;
-        if layers
-            .iter()
-            .any(|layer| layer.gate.output_length != feed_forward_length as usize)
-        {
-            return Err(DeviceError::Unsupported(
-                "feed-forward lengths that differ between layers".to_owned(),
-            ));
-        }
-        if capacity == 0 {
-            return Err(DeviceError::Unsupported("a context of 0 tokens".to_owned()));
-        }
-        let context = whole_blocks("context", capacity.next_multiple_of(DECODE_BLOCK as usize))?;
-        let shape = HeadShape {
-            query_heads: config.head_count as u32,
-            kv_heads: config.kv_head_count as u32,
-            head_dim,
-            context,
-            cache_format: reference.cache_format(),
-        };
-        let qkv_length = shape.qkv_elements() as u32;
-        let attention_length = shape.query_elements() as u32;
-        let rope = reference.rope();
-        let rope_style = match rope.style {
-            reference::RopeStyle::Interleaved => RopeStyle::Interleaved,
-            reference::RopeStyle::Halves => RopeStyle::Halves,
-        };
-        let decoder_shape = DecoderShape {
-            heads: shape,
-            embedding_length,
-            feed_forward_length,
-            vocabulary_size,
-            rope_style,
-            rotated_dimensions: rope.rotated_dimensions as u32,
-            rms_norm_epsilon: reference.rms_norm_epsilon(),
-            attention_scale: 1.0 / (head_dim as f32).sqrt(),
-        };
-        decoder_shape.validate()?;
+        let layers = reference.layers();
+        let head_length = reference.config().key_length as usize;
+        let rope_values = rope_table(&reference.rope().inverse_frequencies, shape.heads.context);
 
-        // Lay out every weight in one region.
-        let e = embedding_length as usize;
-        let f = feed_forward_length as usize;
+        // The layout at address zero gives the size of the region.
         let mut layout = WeightLayout::default();
-        let rope_values = rope_table(&rope.inverse_frequencies, context);
-        let rope_offset = layout.reserve_vector(rope_values.len());
-        let output_norm_offset = layout.reserve_vector(e);
-        let output = layout.reserve_matrix(
-            storage.format(&[reference.output()]),
-            vocabulary_size as usize,
-            e,
+        layout.reserve_model(
+            storage,
+            reference,
+            rope_values.len(),
+            &vec![SequenceState::default(); layers.len()],
         );
-        let has_bias = |attention: &reference::Attention| {
-            attention.query_bias.is_some()
-                || attention.key_bias.is_some()
-                || attention.value_bias.is_some()
-        };
-        let layer_offsets: Vec<DecoderLayer> = layers
-            .iter()
-            .zip(&attentions)
-            .map(|(layer, attention)| {
-                let attention_norm = layout.reserve_vector(e);
-                let projections = [&attention.query, &attention.key, &attention.value]
-                    .map(|matrix| (storage.format(&[matrix]), matrix.output_length));
-                let qkv = layout.reserve_runs(&projections, e);
-                DecoderLayer {
-                    attention_norm,
-                    query: qkv[0],
-                    key: qkv[1],
-                    value: qkv[2],
-                    qkv_bias: has_bias(attention)
-                        .then(|| layout.reserve_vector(qkv_length as usize)),
-                    // supported_attentions admits no head norms.
-                    query_norm: None,
-                    key_norm: None,
-                    attention_output: layout.reserve_matrix(
-                        storage.format(&[&attention.output]),
-                        e,
-                        attention_length as usize,
-                    ),
-                    feed_forward_norm: layout.reserve_vector(e),
-                    gate_up: layout.reserve_matrix(
-                        storage.format(&[&layer.gate, &layer.up]),
-                        2 * f,
-                        e,
-                    ),
-                    down: layout.reserve_matrix(storage.format(&[&layer.down]), e, f),
-                    key_cache: 0,
-                    value_cache: 0,
-                }
-            })
-            .collect();
         let weight_region = device.alloc(layout.bytes)?;
-        let base = weight_region.addr;
+
+        // Evicted once, so that no dirty line left at its addresses by an
+        // earlier process is written back over the recurrent state.
+        let (ring_bytes, state_bytes) = shape
+            .delta_net
+            .map_or((0, 0), |delta_net| recurrent_layer_bytes(&delta_net));
+        let recurrent_layers = layers
+            .iter()
+            .filter(|layer| matches!(layer.mixer, reference::TokenMixer::DeltaNet(_)))
+            .count() as u64;
+        let recurrent_bytes = recurrent_layers * (ring_bytes + state_bytes);
+        let mut next_recurrent = 0;
+        if recurrent_bytes > 0 {
+            next_recurrent = device.alloc(recurrent_bytes)?.addr;
+            launcher.evict(next_recurrent, recurrent_bytes)?;
+        }
+        let mut states: Vec<SequenceState> = Vec::with_capacity(layers.len());
+        for layer in layers {
+            states.push(match layer.mixer {
+                reference::TokenMixer::Attention(_) => [
+                    device.alloc(shape.heads.cache_bytes())?.addr,
+                    device.alloc(shape.heads.cache_bytes())?.addr,
+                ],
+                reference::TokenMixer::DeltaNet(_) => {
+                    let ring = next_recurrent;
+                    next_recurrent += ring_bytes + state_bytes;
+                    [ring, ring + ring_bytes]
+                }
+            });
+        }
 
         // Convert and write the weights.
+        let mut layout = WeightLayout::new(weight_region.addr);
+        let placed = layout.reserve_model(storage, reference, rope_values.len(), &states);
         let weights = reference.weights();
-        device.upload_slice(&rope_values, base + rope_offset)?;
-        device.upload_slice(reference.output_norm(), base + output_norm_offset)?;
-        let output = output.offset(base);
-        upload_rows(device, weights, &[reference.output()], output)?;
-        let mut device_layers = Vec::with_capacity(layers.len());
-        for ((layer, attention), offsets) in layers.iter().zip(&attentions).zip(&layer_offsets) {
-            let mut placed = rebased(*offsets, base);
-            device.upload_slice(&layer.mixer_norm, placed.attention_norm)?;
-            for (matrix, destination) in [
-                (&attention.query, placed.query),
-                (&attention.key, placed.key),
-                (&attention.value, placed.value),
-            ] {
-                upload_rows(device, weights, &[matrix], destination)?;
-            }
-            if let Some(address) = placed.qkv_bias {
-                let mut bias = Vec::with_capacity(qkv_length as usize);
-                for (vector, length) in [
-                    (&attention.query_bias, attention.query.output_length),
-                    (&attention.key_bias, attention.key.output_length),
-                    (&attention.value_bias, attention.value.output_length),
-                ] {
-                    match vector {
-                        Some(values) => bias.extend_from_slice(values),
-                        None => bias.resize(bias.len() + length, 0.0),
-                    }
-                }
-                device.upload_slice(&bias, address)?;
-            }
-            upload_rows(
-                device,
-                weights,
-                &[&attention.output],
-                placed.attention_output,
-            )?;
-            device.upload_slice(&layer.feed_forward_norm, placed.feed_forward_norm)?;
-            upload_rows(device, weights, &[&layer.gate, &layer.up], placed.gate_up)?;
-            upload_rows(device, weights, &[&layer.down], placed.down)?;
-            placed.key_cache = device.alloc(shape.cache_bytes())?.addr;
-            placed.value_cache = device.alloc(shape.cache_bytes())?.addr;
-            device_layers.push(placed);
+        device.upload_slice(&rope_values, placed.rope_table.addr)?;
+        device.upload_slice(reference.output_norm(), placed.output_norm)?;
+        upload_product(device, weights, &[reference.output()], placed.output)?;
+        for (layer, placed) in layers.iter().zip(&placed.layers) {
+            upload_layer(device, weights, layer, head_length, placed)?;
         }
         launcher.evict(weight_region.addr, layout.bytes)?;
         launcher.clear_profile()?;
 
-        let weights = DecoderWeights {
-            rope_table: DeviceRegion {
-                addr: base + rope_offset,
-                size: rope_values.len() as u64 * 4,
-            },
-            layers: device_layers,
-            output_norm: base + output_norm_offset,
-            output,
-        };
-        let mut decoder = Decoder::new(launcher, decoder_shape, weights)?;
+        let mut decoder = Decoder::new(launcher, shape, placed)?;
         decoder.set_schedule(DecodeSchedule::Program);
         Ok(Self {
             reference,
@@ -540,9 +806,10 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             decoder,
             weight_bytes: layout.bytes,
             quantised_bytes: layout.quantised_bytes,
+            recurrent_state_bytes: recurrent_bytes,
             capacity,
             position: 0,
-            embedding: vec![0.0; e],
+            embedding: vec![0.0; shape.embedding_length as usize],
             logits: Vec::new(),
         })
     }
@@ -558,9 +825,23 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         self.quantised_bytes
     }
 
-    /// Bytes of device DRAM holding the key/value cache of every layer.
+    /// Bytes of device DRAM holding the key/value caches of the attention
+    /// layers.
     pub fn cache_bytes(&self) -> u64 {
-        2 * self.decoder.shape().heads.cache_bytes() * self.decoder.weights().layers.len() as u64
+        let attention_layers = self
+            .decoder
+            .weights()
+            .layers
+            .iter()
+            .filter(|layer| matches!(layer.mixer, TokenMixer::Attention(_)))
+            .count();
+        2 * self.decoder.shape().heads.cache_bytes() * attention_layers as u64
+    }
+
+    /// Bytes of device DRAM holding the recurrent state of the Gated
+    /// DeltaNet layers: the latest projections and the state matrices.
+    pub fn recurrent_state_bytes(&self) -> u64 {
+        self.recurrent_state_bytes
     }
 
     /// Number of shires on which each operator runs.
@@ -578,8 +859,10 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         self.capacity
     }
 
-    /// Starts a new sequence. The cache is not cleared: attention reads only
-    /// the positions written since.
+    /// Starts a new sequence. Neither the cache nor the recurrent state is
+    /// cleared: attention reads only the positions written since, and the
+    /// operators of a Gated DeltaNet disregard the earlier state at position
+    /// zero.
     pub fn reset(&mut self) {
         self.position = 0;
     }
@@ -677,14 +960,26 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         Ok(self.decoder.clear_profile()?)
     }
 
-    /// Evaluates `token` at the next position, extending the cache, without
-    /// computing logits.
+    /// Evaluates `token` at the next position, extending the cache and
+    /// advancing the recurrent state, without computing logits.
+    ///
+    /// # Errors
+    ///
+    /// [`DeviceError::ContextFull`] when the cache is full, and
+    /// [`DeviceError::Reference`] for a token outside the vocabulary; both
+    /// leave the sequence unchanged. [`DeviceError::Device`] for transfer and
+    /// launch failures, after which a model with recurrent layers must be
+    /// [`reset`](Self::reset): their state may have been advanced in part.
     pub fn evaluate(&mut self, token: u32) -> Result<(), DeviceError> {
         self.advance(token, false)
     }
 
     /// Evaluates `token` at the next position and returns the logits that
     /// predict the following token.
+    ///
+    /// # Errors
+    ///
+    /// As [`evaluate`](Self::evaluate).
     pub fn evaluate_with_logits(&mut self, token: u32) -> Result<&[f32], DeviceError> {
         self.advance(token, true)?;
         self.logits = self.device.download(&self.decoder.activations().logits)?;
@@ -710,24 +1005,99 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
 mod tests {
     use super::*;
     use crate::reference::tests::{hybrid_model, load, one_layer_model};
+    use et_llm::decoder::adjacent_products;
 
     #[test]
-    fn refuses_layers_without_device_operators() {
-        let plain = load(one_layer_model("qwen2")).unwrap();
-        assert_eq!(supported_attentions(plain.layers()).unwrap().len(), 1);
+    fn separates_queries_and_gates() {
+        // Three heads of two rows of queries and two of the gate.
+        let [queries, gates] = RowSelection::queries_and_gates(12, 2);
+        let rows = |selection: RowSelection| -> Vec<usize> {
+            (0..selection.count)
+                .map(|index| selection.row(index))
+                .collect()
+        };
+        assert_eq!(rows(queries), [0, 1, 4, 5, 8, 9]);
+        assert_eq!(rows(gates), [2, 3, 6, 7, 10, 11]);
+        assert_eq!(rows(RowSelection::all(3)), [0, 1, 2]);
+    }
 
-        let hybrid = load(hybrid_model()).unwrap();
-        for (layers, reason) in [
-            (hybrid.layers(), "recurrent"),
-            (&hybrid.layers()[1..], "output gate"),
-        ] {
-            match supported_attentions(layers) {
-                Err(DeviceError::Unsupported(feature)) => {
-                    assert!(feature.contains(reason), "{feature}");
-                }
-                _ => panic!("a model with a layer that is unsupported ({reason}) was accepted"),
-            }
-        }
+    #[test]
+    fn orders_biases_as_the_projections() {
+        let mut model = load(hybrid_model()).unwrap();
+        let reference::TokenMixer::Attention(attention) = &mut model.layers_mut()[1].mixer else {
+            panic!("layer 1 is an attention layer");
+        };
+        assert_eq!(projection_bias(attention, 16), None);
+        // Two heads of 16 queries and 16 gate elements; no key bias.
+        attention.query_bias = Some((0..64).map(|row| row as f32).collect());
+        attention.value_bias = Some(vec![-1.0; 16]);
+        let bias = projection_bias(attention, 16).unwrap();
+        assert_eq!(bias.len(), 32 + 16 + 16 + 32);
+        assert_eq!((bias[15], bias[16]), (15.0, 32.0));
+        assert_eq!((bias[32], bias[48]), (0.0, -1.0));
+        assert_eq!((bias[64], bias[79], bias[80]), (16.0, 31.0, 48.0));
+    }
+
+    #[test]
+    fn places_a_hybrid_model() {
+        let model = load(hybrid_model()).unwrap();
+        let shape = decoder_shape(&model, 20).unwrap();
+        assert_eq!(shape.heads.context, 32);
+        assert_eq!(shape.rotated_dimensions, 4);
+        let delta_net = shape.delta_net.unwrap();
+        assert_eq!(delta_net.projection_length(), 512 + 256 + 32);
+
+        let states = [[0x100, 0x200], [0x300, 0x400]];
+        let storage = MatrixStorage::default();
+        let mut sizing = WeightLayout::default();
+        sizing.reserve_model(storage, &model, 8, &states);
+        let mut layout = WeightLayout::new(0x1000);
+        let placed = layout.reserve_model(storage, &model, 8, &states);
+        assert_eq!(layout.bytes, sizing.bytes);
+        assert_eq!(placed.rope_table.addr, 0x1000);
+
+        // The projections of each mixer form one product.
+        let TokenMixer::DeltaNet(recurrent) = placed.layers[0].mixer else {
+            panic!("layer 0 is recurrent");
+        };
+        assert_eq!([recurrent.ring, recurrent.state], states[0]);
+        let products = adjacent_products(
+            &[
+                (recurrent.qkv, 512),
+                (recurrent.gate, 256),
+                (recurrent.alpha, 16),
+                (recurrent.beta, 16),
+            ],
+            16,
+        );
+        assert_eq!((products.len(), products[0].rows), (1, 800));
+
+        let TokenMixer::Attention(attention) = placed.layers[1].mixer else {
+            panic!("layer 1 is an attention layer");
+        };
+        assert_eq!([attention.key_cache, attention.value_cache], states[1]);
+        assert!(attention.query_norm.is_some() && attention.key_norm.is_some());
+        assert_eq!(attention.qkv_bias, None);
+        let products = adjacent_products(
+            &[
+                (attention.query, 32),
+                (attention.key, 16),
+                (attention.value, 16),
+                (attention.output_gate.unwrap(), 32),
+            ],
+            16,
+        );
+        assert_eq!((products.len(), products[0].rows), (1, 96));
+    }
+
+    #[test]
+    fn refuses_dimensions_that_are_not_whole_blocks() {
+        // An embedding length of 8.
+        let model = load(one_layer_model("qwen2")).unwrap();
+        assert!(matches!(
+            decoder_shape(&model, 8),
+            Err(DeviceError::Unsupported(_))
+        ));
     }
 
     #[test]
@@ -798,38 +1168,5 @@ mod tests {
             Err(DeviceError::Unsupported(_))
         ));
         assert!(whole_blocks("x", 0).is_err());
-    }
-
-    #[test]
-    fn rebasing_moves_weights_only() {
-        let layer = DecoderLayer {
-            attention_norm: 0,
-            query: DeviceMatrix::q4_k(64),
-            key: DeviceMatrix::q4_k(80),
-            value: DeviceMatrix::q6_k(96),
-            qkv_bias: Some(128),
-            query_norm: Some(160),
-            key_norm: None,
-            attention_output: DeviceMatrix::f16(192),
-            feed_forward_norm: 256,
-            gate_up: DeviceMatrix::q8_0(320),
-            down: DeviceMatrix::q8_0(384),
-            key_cache: 7,
-            value_cache: 9,
-        };
-        let placed = rebased(layer, 0x1000);
-        assert_eq!(placed.qkv_bias, Some(0x1080));
-        assert_eq!(
-            (placed.query, placed.key, placed.value),
-            (
-                DeviceMatrix::q4_k(0x1000 + 64),
-                DeviceMatrix::q4_k(0x1000 + 80),
-                DeviceMatrix::q6_k(0x1000 + 96)
-            )
-        );
-        assert_eq!((placed.query_norm, placed.key_norm), (Some(0x10A0), None));
-        assert_eq!(placed.down, DeviceMatrix::q8_0(0x1000 + 384));
-        assert_eq!(placed.attention_output, DeviceMatrix::f16(0x1000 + 192));
-        assert_eq!((placed.key_cache, placed.value_cache), (7, 9));
     }
 }

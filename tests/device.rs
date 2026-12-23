@@ -7,12 +7,15 @@
 //! - `ET_LLAMA_QWEN2`: `qwen2.5-0.5b-instruct-q8_0.gguf`, or a Q4_K_M file
 //!   such as `qwen2.5-1.5b-instruct-q4_k_m.gguf`, whose Q4_K and Q6_K
 //!   products are then checked;
+//! - `ET_LLAMA_QWEN35`: `Qwen3.5-0.8B-Q8_0.gguf`, whose Gated DeltaNet and
+//!   gated-attention layers are then checked;
 //! - `ET_LLAMA_DECODE_KERNEL`: the `decode-rs` image of et-llm-k-rs, built
 //!   with `cargo build --release` in `et-llm-k-rs`;
 //! - `ET_LLAMA_DEVICE`: the device index (default 0).
 //!
 //! ```text
 //! ET_LLAMA_QWEN2=~/models/qwen2.5-0.5b-instruct-q8_0.gguf \
+//! ET_LLAMA_QWEN35=~/models/Qwen3.5-0.8B-Q8_0.gguf \
 //! ET_LLAMA_DECODE_KERNEL=../et-rs/et-llm-k-rs/target/riscv64imac-unknown-none-elf/release/decode-rs \
 //!     cargo test --release --test device -- --nocapture --test-threads 1
 //! ```
@@ -38,7 +41,7 @@ fn variable(variable: &str) -> Option<PathBuf> {
     }
 }
 
-fn load_qwen2(path: &PathBuf, rounding: WeightRounding) -> (ReferenceModel, Tokeniser) {
+fn load(path: &PathBuf, rounding: WeightRounding) -> (ReferenceModel, Tokeniser) {
     let weights = ModelWeights::open(path).expect("model opens");
     let tokeniser = Tokeniser::from_gguf(weights.gguf()).expect("tokeniser loads");
     let model = ReferenceModel::load(weights)
@@ -54,7 +57,7 @@ fn qwen2_reference_with_f16_weights_generates() {
     let Some(path) = variable("ET_LLAMA_QWEN2") else {
         return;
     };
-    let (model, tokeniser) = load_qwen2(&path, WeightRounding::F16);
+    let (model, tokeniser) = load(&path, WeightRounding::F16);
     let prompt = tokeniser.encode("The capital of France is", true, false);
     let mut session = model.session(prompt.len() + 8);
     let (last, earlier) = prompt.split_last().unwrap();
@@ -71,6 +74,34 @@ fn qwen2_reference_with_f16_weights_generates() {
     assert!(text.starts_with(" Paris."), "{text:?}");
 }
 
+/// A prompt and the beginning of its greedy continuation.
+struct Continuation {
+    prompt: &'static str,
+    text: &'static str,
+}
+
+#[test]
+fn qwen2_device_agrees_with_reference() {
+    device_agrees_with_reference(
+        "ET_LLAMA_QWEN2",
+        &Continuation {
+            prompt: "The capital of France is",
+            text: " Paris.",
+        },
+    );
+}
+
+#[test]
+fn qwen35_device_agrees_with_reference() {
+    device_agrees_with_reference(
+        "ET_LLAMA_QWEN35",
+        &Continuation {
+            prompt: "The Fibonacci sequence begins 0, 1, 1, 2, 3, 5,",
+            text: " 8, 13, 21",
+        },
+    );
+}
+
 /// The device and the host reference, with the weights rounded as the
 /// device holds them, evaluate the same tokens; their logits must agree
 /// closely and their greedy choices must agree wherever the host's choice is
@@ -78,13 +109,12 @@ fn qwen2_reference_with_f16_weights_generates() {
 /// kept in Q8_0, under each schedule, with every matrix converted to f16,
 /// under the program schedule, and with the Q8_0 matrices and an f16
 /// key/value cache (rounded identically in the reference), under the program
-/// schedule.
-#[test]
-fn qwen2_device_agrees_with_reference() {
-    let (Some(model_path), Some(kernel_path)) = (
-        variable("ET_LLAMA_QWEN2"),
-        variable("ET_LLAMA_DECODE_KERNEL"),
-    ) else {
+/// schedule. The second schedule evaluates a second sequence on the same
+/// model, which must not depend on the recurrent state left by the first.
+fn device_agrees_with_reference(model_variable: &str, continuation: &Continuation) {
+    let (Some(model_path), Some(kernel_path)) =
+        (variable(model_variable), variable("ET_LLAMA_DECODE_KERNEL"))
+    else {
         return;
     };
     let device_index = std::env::var("ET_LLAMA_DEVICE").ok().map_or(0, |index| {
@@ -122,18 +152,20 @@ fn qwen2_device_agrees_with_reference() {
             &[DecodeSchedule::Program][..],
         ),
     ] {
-        let (model, tokeniser) = load_qwen2(&model_path, rounding);
+        let (model, tokeniser) = load(&model_path, rounding);
         let model = model.with_cache_format(cache_format);
-        let prompt = tokeniser.encode("The capital of France is", true, false);
+        let prompt = tokeniser.encode(continuation.prompt, true, false);
         let capacity = prompt.len() + generate_count;
         let mut on_device =
             DeviceModel::upload(&model, &device, &kernel, n_shires, capacity, storage)
                 .expect("upload");
         eprintln!(
-            "{storage:?}, {cache_format:?} cache: {} of {} weight bytes quantised, {} cache bytes",
+            "{storage:?}, {cache_format:?} cache: {} of {} weight bytes quantised, {} cache bytes, \
+             {} recurrent-state bytes",
             on_device.quantised_bytes(),
             on_device.weight_bytes(),
-            on_device.cache_bytes()
+            on_device.cache_bytes(),
+            on_device.recurrent_state_bytes()
         );
         if storage == MatrixStorage::QuantisedWherePossible {
             assert!(
@@ -146,6 +178,7 @@ fn qwen2_device_agrees_with_reference() {
             &tokeniser,
             &mut on_device,
             &prompt,
+            continuation.text,
             generate_count,
             schedules,
         );
@@ -159,6 +192,7 @@ fn check_schedules<Tr: et_soc1::transport::Transport>(
     tokeniser: &Tokeniser,
     on_device: &mut DeviceModel<'_, Tr>,
     prompt: &[TokenId],
+    expected_text: &str,
     generate_count: usize,
     schedules: &[DecodeSchedule],
 ) {
@@ -167,7 +201,14 @@ fn check_schedules<Tr: et_soc1::transport::Transport>(
         on_device.reset();
         on_device.set_schedule(schedule);
         on_device.clear_profile().expect("profile clears");
-        check_agreement(model, tokeniser, on_device, prompt, generate_count);
+        check_agreement(
+            model,
+            tokeniser,
+            on_device,
+            prompt,
+            expected_text,
+            generate_count,
+        );
         // Under the program schedule each position is one launch.
         let profile = on_device.profile().expect("profile reads");
         let programs = profile.total(DecodeOperator::Program).launches;
@@ -191,6 +232,7 @@ fn check_agreement<Tr: et_soc1::transport::Transport>(
     tokeniser: &Tokeniser,
     on_device: &mut DeviceModel<'_, Tr>,
     prompt: &[TokenId],
+    expected_text: &str,
     generate_count: usize,
 ) {
     let mut on_host = model.session(prompt.len() + generate_count);
@@ -244,14 +286,15 @@ fn check_agreement<Tr: et_soc1::transport::Transport>(
         profile.phases(),
         on_device.position()
     );
-    assert!(text.starts_with(" Paris."), "{text:?}");
+    assert!(text.starts_with(expected_text), "{text:?}");
     // The host and the device compute each key and value in f32 in different
     // orders of accumulation, with relative differences of about 1e-6. With
     // an f16 cache an element within that distance of a rounding boundary is
     // rounded to adjacent f16 values by the two (a relative difference of
     // up to 2^-11), so the logits agree less closely than with an f32 cache,
     // although both apply the same rounding. Qwen2.5 0.5B Q8_0 measured
-    // 2.9e-5 with an f32 cache and 1.2e-2 with an f16 cache.
+    // 2.9e-5 with an f32 cache and 1.2e-2 with an f16 cache. The tolerances
+    // are applied to Qwen3.5 before any measurement of it.
     let tolerance = match model.cache_format() {
         KvCacheFormat::F32 => 0.01,
         KvCacheFormat::F16 => 0.03,

@@ -628,6 +628,12 @@ impl ReferenceModel {
         &self.layers
     }
 
+    /// The layers, for tests that alter them.
+    #[cfg(test)]
+    pub(crate) fn layers_mut(&mut self) -> &mut [Layer] {
+        &mut self.layers
+    }
+
     /// Output projection: the token embedding when the embeddings are tied.
     pub fn output(&self) -> &Matrix {
         &self.output
@@ -1117,56 +1123,57 @@ pub(crate) mod tests {
     }
 
     /// A model of the Qwen3.5 architecture with one recurrent and one
-    /// attention layer, every tensor zero.
+    /// attention layer, every tensor zero, whose dimensions the device
+    /// supports.
     pub(crate) fn hybrid_model() -> GgufBuilder {
         let mut builder = GgufBuilder::new()
             .string("general.architecture", "qwen35")
             .f32("qwen35.attention.layer_norm_rms_epsilon", 1e-6)
-            .tensor(TOKEN_EMBEDDING_TENSOR, &[8, 4], GgmlType::F32)
-            .tensor(OUTPUT_NORM_TENSOR, &[8], GgmlType::F32);
+            .tensor(TOKEN_EMBEDDING_TENSOR, &[16, 16], GgmlType::F32)
+            .tensor(OUTPUT_NORM_TENSOR, &[16], GgmlType::F32);
         for (suffix, value) in [
             ("block_count", 2),
             ("context_length", 8),
-            ("embedding_length", 8),
+            ("embedding_length", 16),
             ("attention.head_count", 2),
             ("attention.head_count_kv", 1),
-            ("attention.key_length", 8),
-            ("attention.value_length", 8),
+            ("attention.key_length", 16),
+            ("attention.value_length", 16),
             ("rope.dimension_count", 4),
             ("ssm.conv_kernel", 4),
-            ("ssm.group_count", 2),
-            ("ssm.inner_size", 16),
-            ("ssm.state_size", 4),
-            ("ssm.time_step_rank", 4),
+            ("ssm.group_count", 8),
+            ("ssm.inner_size", 256),
+            ("ssm.state_size", 16),
+            ("ssm.time_step_rank", 16),
             ("full_attention_interval", 2),
         ] {
             builder = builder.u32(&format!("qwen35.{suffix}"), value);
         }
         let common: [(&str, &[u64]); 5] = [
-            ("attn_norm.weight", &[8]),
-            ("post_attention_norm.weight", &[8]),
-            ("ffn_gate.weight", &[8, 16]),
-            ("ffn_up.weight", &[8, 16]),
-            ("ffn_down.weight", &[16, 8]),
+            ("attn_norm.weight", &[16]),
+            ("post_attention_norm.weight", &[16]),
+            ("ffn_gate.weight", &[16, 16]),
+            ("ffn_up.weight", &[16, 16]),
+            ("ffn_down.weight", &[16, 16]),
         ];
         let recurrent: [(&str, &[u64]); 9] = [
-            ("attn_qkv.weight", &[8, 32]),
-            ("attn_gate.weight", &[8, 16]),
-            ("ssm_conv1d.weight", &[4, 32]),
-            ("ssm_alpha.weight", &[8, 4]),
-            ("ssm_dt.bias", &[4]),
-            ("ssm_a", &[4]),
-            ("ssm_beta.weight", &[8, 4]),
-            ("ssm_norm.weight", &[4]),
-            ("ssm_out.weight", &[16, 8]),
+            ("attn_qkv.weight", &[16, 512]),
+            ("attn_gate.weight", &[16, 256]),
+            ("ssm_conv1d.weight", &[4, 512]),
+            ("ssm_alpha.weight", &[16, 16]),
+            ("ssm_dt.bias", &[16]),
+            ("ssm_a", &[16]),
+            ("ssm_beta.weight", &[16, 16]),
+            ("ssm_norm.weight", &[16]),
+            ("ssm_out.weight", &[256, 16]),
         ];
         let attention: [(&str, &[u64]); 6] = [
-            ("attn_q.weight", &[8, 32]),
-            ("attn_k.weight", &[8, 8]),
-            ("attn_v.weight", &[8, 8]),
-            ("attn_q_norm.weight", &[8]),
-            ("attn_k_norm.weight", &[8]),
-            ("attn_output.weight", &[16, 8]),
+            ("attn_q.weight", &[16, 64]),
+            ("attn_k.weight", &[16, 16]),
+            ("attn_v.weight", &[16, 16]),
+            ("attn_q_norm.weight", &[16]),
+            ("attn_k_norm.weight", &[16]),
+            ("attn_output.weight", &[32, 16]),
         ];
         for (layer, mixer) in [&recurrent[..], &attention[..]].into_iter().enumerate() {
             for (suffix, dimensions) in common.iter().chain(mixer) {

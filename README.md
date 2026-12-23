@@ -13,7 +13,10 @@ The project builds on:
   driver for the ET-SoC-1;
 - [`et-llm-rs`](https://crates.io/crates/et-llm-rs) and
   [`et-llm-k-rs`](https://crates.io/crates/et-llm-k-rs), the transformer
-  operators (the `decode-rs` kernel image of et-llm 0.9.0).
+  operators (the `decode-rs` kernel image). Qwen3.5 requires the
+  operators of et-llm 0.10.0; until it is published, the `[patch.crates-io]`
+  entries of `Cargo.toml` take both from an et-rs checkout beside this
+  project.
 
 ## Status
 
@@ -23,16 +26,18 @@ are used as stored. On aifoundry3, with 32 shires, generation runs at 82.9
 tokens/s for Qwen2.5 0.5B Q8_0, 45.9 for Qwen2.5 1.5B Q4_K_M and 12.1 for
 Llama 3.1 8B Q4_K_M. The next major goal is Qwen 4 (Qwen4-35B-A3B),
 approached through Qwen3.5 and Qwen3.6. Qwen3.5 0.8B runs on the host
-reference (`--cpu`), in agreement with llama.cpp; its recurrent layers have no
-device operators yet.
+reference (`--cpu`), in agreement with llama.cpp; its recurrent and
+gated-attention layers are connected to the device operators, but have not
+yet been run on the hardware.
 
 `et-llama info` assesses a GGUF model against the device; `et-llama tokenise`
 runs the tokeniser; `et-llama generate` runs the model on the device, with
 its Q8_0, Q4_K and Q6_K matrices used as stored and its other weights
 converted to f16 at load time, or with `--cpu` an f32 forward pass on the
-host. Both accept Llama- and Qwen2-architecture models stored as F32, F16,
-BF16, Q8_0, Q4_K or Q6_K, and the host also those of Qwen3.5 (`qwen35`). The device path requires every model dimension (width,
-head dimension, feed-forward length, vocabulary) to be a multiple of 16.
+host. Both accept models of the Llama, Qwen2 and Qwen3.5 (`qwen35`)
+architectures stored as F32, F16, BF16, Q8_0, Q4_K or Q6_K. The device path
+requires every model dimension (width, head dimension, feed-forward length,
+vocabulary, and the value heads of recurrent layers) to be a multiple of 16.
 
 ## Building
 
@@ -169,10 +174,11 @@ ET_LLAMA_LLAMA31_8B=~/models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf \
 ```
 
 The tests in `tests/device.rs` compare the device with the host reference on
-Qwen2.5 0.5B, given the model and the `decode-rs` image:
+Qwen2.5 0.5B and Qwen3.5 0.8B, given the models and the `decode-rs` image:
 
 ```bash
 ET_LLAMA_QWEN2=~/models/qwen2.5-0.5b-instruct-q8_0.gguf \
+ET_LLAMA_QWEN35=~/models/Qwen3.5-0.8B-Q8_0.gguf \
 ET_LLAMA_DECODE_KERNEL=../et-rs/et-llm-k-rs/target/riscv64imac-unknown-none-elf/release/decode-rs \
     cargo test --release --test device -- --nocapture --test-threads 1
 ```
