@@ -775,7 +775,7 @@ may recover part of it.
       matrix-vector products, for which the split over positions and the
       prefetch lead would be re-measured at long context. A prompt-progress
       report on standard error would make long prompt evaluations visible.
-      The f16 cache is implemented (et-llm 0.9.0, unreleased:
+      The f16 cache is implemented (et-llm 0.9.0:
       `KvCacheFormat::F16`; `--kv-cache f16`, the reference rounding each
       key after RoPE and each value as the device does, with subnormal
       results flushed) and verified on hardware (2026-12-22). Llama 3.1 8B
@@ -801,7 +801,7 @@ may recover part of it.
       f32 cache.
 
       The rate of the f16 operator was then raised in et-llm (0.9.0,
-      unreleased, 2026-12-22). The value loop accumulates four output
+      2026-12-22). The value loop accumulates four output
       lines per pass over the positions, so each value line is loaded once
       per item rather than once per output line it holds (twice for an
       f16 line); only the first query head of each group issues the L2
@@ -815,6 +815,9 @@ may recover part of it.
       former cycles, about 62 bytes per cycle against about 47, with the
       same answer. Remaining: the split over positions at long context and
       the prompt-progress report.
+- [x] et-llm 0.9.0 published (2026-12-23, tag et-llm-v0.9.0), and
+      et-llama built against it from crates.io (`et-llm-rs = "0.9"`, the
+      `[patch.crates-io]` entries commented out).
 - [ ] The dense Qwen3 models (0.6B to 8B): RMSNorm of each query and key
       head before RoPE, and no bias on the QKV product. The device side is
       in et-llm 0.6.0 (`DecoderLayer::query_norm` and `key_norm`, and

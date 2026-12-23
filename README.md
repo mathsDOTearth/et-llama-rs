@@ -13,7 +13,7 @@ The project builds on:
   driver for the ET-SoC-1;
 - [`et-llm-rs`](https://crates.io/crates/et-llm-rs) and
   [`et-llm-k-rs`](https://crates.io/crates/et-llm-k-rs), the transformer
-  operators (the `decode-rs` kernel image of et-llm 0.4.0).
+  operators (the `decode-rs` kernel image of et-llm 0.9.0).
 
 ## Status
 
