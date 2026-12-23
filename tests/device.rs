@@ -255,6 +255,7 @@ fn check_agreement<Tr: et_soc1::transport::Transport>(
     let tolerance = match model.cache_format() {
         KvCacheFormat::F32 => 0.01,
         KvCacheFormat::F16 => 0.03,
+        other => panic!("no tolerance is established for the cache format {other:?}"),
     };
     assert!(
         largest_difference < tolerance,
