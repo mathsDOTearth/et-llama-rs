@@ -168,16 +168,18 @@ given:
 ET_LLAMA_STORIES=~/models/stories260K.gguf \
 ET_LLAMA_QWEN2=~/models/qwen2.5-0.5b-instruct-q8_0.gguf \
 ET_LLAMA_QWEN35=~/models/Qwen3.5-0.8B-Q8_0.gguf \
+ET_LLAMA_QWEN35_4B=~/models/Qwen3.5-4B-Q8_0.gguf \
 ET_LLAMA_LLAMA31_8B=~/models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf \
     cargo test --release --test models
 ```
 
 The tests in `tests/device.rs` compare the device with the host reference on
-Qwen2.5 0.5B and Qwen3.5 0.8B, given the models and the `decode-rs` image:
+Qwen2.5 0.5B and Qwen3.5 0.8B and 4B, given the models and the `decode-rs` image:
 
 ```bash
 ET_LLAMA_QWEN2=~/models/qwen2.5-0.5b-instruct-q8_0.gguf \
 ET_LLAMA_QWEN35=~/models/Qwen3.5-0.8B-Q8_0.gguf \
+ET_LLAMA_QWEN35_4B=~/models/Qwen3.5-4B-Q8_0.gguf \
 ET_LLAMA_DECODE_KERNEL=../et-rs/et-llm-k-rs/target/riscv64imac-unknown-none-elf/release/decode-rs \
     cargo test --release --test device -- --nocapture --test-threads 1
 ```

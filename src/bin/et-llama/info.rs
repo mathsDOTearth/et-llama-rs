@@ -12,7 +12,9 @@ use std::path::PathBuf;
 
 use et_llama::device_budget::DeviceBudget;
 use et_llama::gguf::{GgmlType, GgufFile};
-use et_llama::model::{HOST_ARCHITECTURES, KV_CACHE_ELEMENT_BYTES, ModelConfig, ModelFootprint};
+use et_llama::model::{
+    HOST_ARCHITECTURES, KV_CACHE_ELEMENT_BYTES, LayerPattern, ModelConfig, ModelFootprint,
+};
 
 pub const USAGE: &str = "\
 usage: et-llama info <model.gguf> [options]
@@ -188,10 +190,19 @@ pub fn run(options: &InfoOptions) -> Result<(), String> {
     if let Some(recurrent) = &config.recurrent {
         let shape = &recurrent.shape;
         println!(
-            "  {} recurrent layers (Gated DeltaNet) and {} attention layers, every {}th",
+            "  {} recurrent layers (Gated DeltaNet) and {} attention layers{}",
             config.recurrent_layer_count(),
             config.attention_layer_count(),
-            recurrent.attention_interval
+            match &recurrent.pattern {
+                LayerPattern::AttentionInterval(interval) => format!(", every {interval}th"),
+                LayerPattern::PerLayer(recurrent) => {
+                    let attention_layers: Vec<String> = (0..recurrent.len())
+                        .filter(|&layer| !recurrent[layer])
+                        .map(|layer| layer.to_string())
+                        .collect();
+                    format!(" ({})", attention_layers.join(", "))
+                }
+            }
         );
         println!(
             "  recurrent layers: {} value heads over {} key heads, head dimension {}, \

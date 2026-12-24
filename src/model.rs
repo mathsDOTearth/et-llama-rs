@@ -70,32 +70,48 @@ impl From<MetadataTypeError> for ModelConfigError {
     }
 }
 
+/// Which layers of a hybrid model are recurrent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LayerPattern {
+    /// Layer `i` is an attention layer when `i + 1` is a multiple of this
+    /// interval, and recurrent otherwise (`full_attention_interval`).
+    AttentionInterval(u64),
+    /// Whether each layer is recurrent (`attention.recurrent_layers`).
+    PerLayer(Vec<bool>),
+}
+
 /// The recurrent layers of a hybrid model.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecurrentLayers {
     /// Dimensions common to every recurrent layer.
     pub shape: DeltaNetShape,
-    /// Layer `i` is an attention layer when `i + 1` is a multiple of this
-    /// interval, and recurrent otherwise.
-    pub attention_interval: u64,
+    /// Which layers are recurrent.
+    pub pattern: LayerPattern,
 }
 
 impl RecurrentLayers {
-    /// Reads the hyperparameters of the recurrent layers of `architecture`.
-    fn from_gguf(file: &GgufFile, architecture: &str) -> Result<Self, ModelConfigError> {
+    /// Reads the hyperparameters of the recurrent layers of `architecture`, a
+    /// model of `layer_count` layers.
+    ///
+    /// As in llama.cpp, `attention.recurrent_layers` takes precedence over
+    /// `full_attention_interval`.
+    fn from_gguf(
+        file: &GgufFile,
+        architecture: &str,
+        layer_count: u64,
+    ) -> Result<Self, ModelConfigError> {
         let key = |suffix: &str| format!("{architecture}.{suffix}");
         let integer = |suffix: &str| {
             file.optional_u64(&key(suffix))?
                 .ok_or_else(|| ModelConfigError::MissingKey(key(suffix)))
         };
-        // Either key would alter which layers are evaluated, and how.
-        for suffix in ["attention.recurrent_layers", "nextn_predict_layers"] {
-            if file.metadata(&key(suffix)).is_some() {
-                return Err(ModelConfigError::Unsupported(format!(
-                    "metadata key {}",
-                    key(suffix)
-                )));
-            }
+        // The layers that predict further tokens are counted in
+        // `block_count` but are not part of the forward pass.
+        let prediction_layers = key("nextn_predict_layers");
+        if file.metadata(&prediction_layers).is_some() {
+            return Err(ModelConfigError::Unsupported(format!(
+                "metadata key {prediction_layers}"
+            )));
         }
         let inner_length = integer("ssm.inner_size")?;
         let shape = DeltaNetShape {
@@ -104,15 +120,27 @@ impl RecurrentLayers {
             value_heads: integer("ssm.time_step_rank")? as usize,
             convolution_length: integer("ssm.conv_kernel")? as usize,
         };
-        let attention_interval = integer("full_attention_interval")?;
+        let pattern = match file.optional_bool_array(&key("attention.recurrent_layers"))? {
+            Some(recurrent) if recurrent.len() as u64 == layer_count => {
+                LayerPattern::PerLayer(recurrent)
+            }
+            Some(recurrent) => {
+                return Err(ModelConfigError::Inconsistent(format!(
+                    "{} has {} elements for {layer_count} layers",
+                    key("attention.recurrent_layers"),
+                    recurrent.len()
+                )));
+            }
+            None => LayerPattern::AttentionInterval(integer("full_attention_interval")?),
+        };
         if shape.head_length == 0
             || shape.key_heads == 0
             || shape.value_heads == 0
             || shape.convolution_length == 0
-            || attention_interval == 0
+            || pattern == LayerPattern::AttentionInterval(0)
         {
             return Err(ModelConfigError::Inconsistent(format!(
-                "zero dimension in {shape:?} with attention interval {attention_interval}"
+                "zero dimension in {shape:?} with {pattern:?}"
             )));
         }
         // Value heads of another length would require a state that is not
@@ -126,10 +154,18 @@ impl RecurrentLayers {
                 shape.value_heads, shape.head_length, shape.key_heads
             )));
         }
-        Ok(Self {
-            shape,
-            attention_interval,
-        })
+        Ok(Self { shape, pattern })
+    }
+
+    /// Whether layer `layer` is recurrent.
+    fn contains(&self, layer: u64) -> bool {
+        match &self.pattern {
+            LayerPattern::AttentionInterval(interval) => !(layer + 1).is_multiple_of(*interval),
+            LayerPattern::PerLayer(recurrent) => usize::try_from(layer)
+                .ok()
+                .and_then(|layer| recurrent.get(layer).copied())
+                .unwrap_or(false),
+        }
     }
 }
 
@@ -215,7 +251,7 @@ impl ModelConfig {
             _ => optional_integer("feed_forward_length")?,
         };
         let recurrent = (architecture == QWEN35_ARCHITECTURE)
-            .then(|| RecurrentLayers::from_gguf(file, &architecture))
+            .then(|| RecurrentLayers::from_gguf(file, &architecture, layer_count))
             .transpose()?;
 
         Ok(Self {
@@ -251,15 +287,19 @@ impl ModelConfig {
     pub fn recurrent_layer(&self, layer: u64) -> Option<&DeltaNetShape> {
         self.recurrent
             .as_ref()
-            .filter(|recurrent| !(layer + 1).is_multiple_of(recurrent.attention_interval))
+            .filter(|recurrent| recurrent.contains(layer))
             .map(|recurrent| &recurrent.shape)
     }
 
     /// Number of attention layers, each of which holds a key/value cache.
     pub fn attention_layer_count(&self) -> u64 {
-        self.recurrent.map_or(self.layer_count, |recurrent| {
-            self.layer_count / recurrent.attention_interval
-        })
+        match self.recurrent.as_ref().map(|recurrent| &recurrent.pattern) {
+            None => self.layer_count,
+            Some(LayerPattern::AttentionInterval(interval)) => self.layer_count / interval,
+            Some(LayerPattern::PerLayer(recurrent)) => {
+                recurrent.iter().filter(|&&recurrent| !recurrent).count() as u64
+            }
+        }
     }
 
     /// Number of recurrent layers.
@@ -270,7 +310,7 @@ impl ModelConfig {
     /// Bytes of recurrent state over all layers: the state matrices and the
     /// convolution history. Their size does not depend on the context.
     pub fn recurrent_state_bytes(&self) -> u64 {
-        self.recurrent.map_or(0, |recurrent| {
+        self.recurrent.as_ref().map_or(0, |recurrent| {
             let shape = recurrent.shape;
             self.recurrent_layer_count()
                 * (shape.state_elements() + shape.history_elements()) as u64
@@ -282,7 +322,7 @@ impl ModelConfig {
     /// state matrix is read and written once, and of the convolution window
     /// the past tokens are read and the current one is written.
     pub fn recurrent_state_traffic_per_token(&self) -> u64 {
-        self.recurrent.map_or(0, |recurrent| {
+        self.recurrent.as_ref().map_or(0, |recurrent| {
             let shape = recurrent.shape;
             self.recurrent_layer_count()
                 * (2 * shape.state_elements() + shape.convolution_length * shape.channels()) as u64
@@ -462,6 +502,32 @@ mod tests {
             config.recurrent_state_traffic_per_token(),
             2 * matrices + 4 * channels
         );
+    }
+
+    #[test]
+    fn flags_per_layer_take_precedence_over_the_interval() {
+        let flags = |count: usize| -> Vec<bool> { (0..count).map(|layer| layer != 5).collect() };
+        for omitted in ["", "full_attention_interval"] {
+            let builder =
+                qwen35(omitted).bool_array("qwen35.attention.recurrent_layers", &flags(24));
+            let config = ModelConfig::from_gguf(&parse(&builder.build()).unwrap()).unwrap();
+            let attention_layers: Vec<u64> = (0..24)
+                .filter(|&layer| config.recurrent_layer(layer).is_none())
+                .collect();
+            assert_eq!(attention_layers, [5]);
+            assert_eq!(config.attention_layer_count(), 1);
+            assert_eq!(config.recurrent_layer_count(), 23);
+        }
+        let builder = qwen35("").bool_array("qwen35.attention.recurrent_layers", &flags(23));
+        assert!(matches!(
+            ModelConfig::from_gguf(&parse(&builder.build()).unwrap()),
+            Err(ModelConfigError::Inconsistent(_))
+        ));
+        let builder = qwen35("").u32("qwen35.attention.recurrent_layers", 1);
+        assert!(matches!(
+            ModelConfig::from_gguf(&parse(&builder.build()).unwrap()),
+            Err(ModelConfigError::WrongType(_))
+        ));
     }
 
     #[test]

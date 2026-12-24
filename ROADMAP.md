@@ -985,9 +985,25 @@ the query and key norms and the routing. Operators: et-llm 0.10.0.
       5.5% RMSNorm and 2.9% attention; the two largest products per layer
       read 89 and 95 bytes per cycle and the output projection 102, at
       the measured DRAM ceiling.
-- [ ] Both agreements on 4B, which has two value heads per key head, as has
-      Qwen 4 (the 0.8B has one). Q8_0 files need no new weight format; the
-      Q4_K_M files of Unsloth also use Q5_K.
+- [x] Agreement of the host reference with llama.cpp (b8cf501, CPU) on
+      Qwen3.5 4B Q8_0 (2026-12-24, the ggml-org file), which has two value
+      heads per key head, as has Qwen 4 (the 0.8B has one). Q8_0 files need
+      no new weight format; the Q4_K_M files of Unsloth also use Q5_K. The
+      file states the kind of each layer (`attention.recurrent_layers`),
+      which takes precedence over the interval, as in llama.cpp. Over 312
+      positions of five texts, the longest of 230 tokens, with the method
+      used for the 0.8B:
+
+      | compared                                | rms logit difference, by text | largest | same greedy choice |
+      |-----------------------------------------|-------------------------------|---------|--------------------|
+      | reference, llama.cpp with F32 weights   | 0.0002 to 0.0014              | 0.084   | 312 of 312         |
+      | reference, llama.cpp with Q8_0 weights  | 0.04 to 0.16                  | 10.1    | 304 of 312         |
+      | llama.cpp, Q8_0 against F32 weights     | 0.04 to 0.16                  | 10.1    | 304 of 312         |
+
+- [ ] Agreement of the device with the reference on Qwen3.5 4B Q8_0
+      (`tests/device.rs`), and its generation rate. A token reads 4.47 GB of
+      weights, which at the measured DRAM ceiling of about 100 bytes per
+      cycle allows about 13 tokens/s.
 
 ### 6. Mixture of experts: Qwen3.6-35B-A3B
 

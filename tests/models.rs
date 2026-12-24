@@ -8,6 +8,8 @@
 //!   Q8_0, attention biases);
 //! - `ET_LLAMA_QWEN35`: `Qwen3.5-0.8B-Q8_0.gguf` (Gated DeltaNet layers, gated
 //!   attention);
+//! - `ET_LLAMA_QWEN35_4B`: `Qwen3.5-4B-Q8_0.gguf` (two value heads per key
+//!   head, layer kinds given per layer);
 //! - `ET_LLAMA_LLAMA31_8B`: `Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf` (rotary
 //!   frequency factors of `rope_freqs.weight`).
 //!
@@ -15,6 +17,7 @@
 //! ET_LLAMA_STORIES=~/models/stories260K.gguf \
 //! ET_LLAMA_QWEN2=~/models/qwen2.5-0.5b-instruct-q8_0.gguf \
 //! ET_LLAMA_QWEN35=~/models/Qwen3.5-0.8B-Q8_0.gguf \
+//! ET_LLAMA_QWEN35_4B=~/models/Qwen3.5-4B-Q8_0.gguf \
 //! ET_LLAMA_LLAMA31_8B=~/models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf \
 //!     cargo test --release --test models -- --nocapture
 //! ```
@@ -128,11 +131,20 @@ fn qwen2_tokenises_and_generates() {
     assert!(text.starts_with(" Paris."), "{text:?}");
 }
 
-/// The expected tokens are those of llama.cpp. The words written with
-/// combining marks distinguish the pre-tokeniser "qwen35" from "qwen2".
 #[test]
 fn qwen35_tokenises_and_generates() {
-    let Some(path) = model_path("ET_LLAMA_QWEN35") else {
+    check_qwen35("ET_LLAMA_QWEN35");
+}
+
+#[test]
+fn qwen35_4b_tokenises_and_generates() {
+    check_qwen35("ET_LLAMA_QWEN35_4B");
+}
+
+/// The expected tokens are those of llama.cpp. The words written with
+/// combining marks distinguish the pre-tokeniser "qwen35" from "qwen2".
+fn check_qwen35(model_variable: &str) {
+    let Some(path) = model_path(model_variable) else {
         return;
     };
     let (model, tokeniser) = load(&path);

@@ -9,6 +9,8 @@
 //!   products are then checked;
 //! - `ET_LLAMA_QWEN35`: `Qwen3.5-0.8B-Q8_0.gguf`, whose Gated DeltaNet and
 //!   gated-attention layers are then checked;
+//! - `ET_LLAMA_QWEN35_4B`: `Qwen3.5-4B-Q8_0.gguf`, whose value heads share key
+//!   heads in pairs;
 //! - `ET_LLAMA_DECODE_KERNEL`: the `decode-rs` image of et-llm-k-rs, built
 //!   with `cargo build --release` in `et-llm-k-rs`;
 //! - `ET_LLAMA_DEVICE`: the device index (default 0).
@@ -16,6 +18,7 @@
 //! ```text
 //! ET_LLAMA_QWEN2=~/models/qwen2.5-0.5b-instruct-q8_0.gguf \
 //! ET_LLAMA_QWEN35=~/models/Qwen3.5-0.8B-Q8_0.gguf \
+//! ET_LLAMA_QWEN35_4B=~/models/Qwen3.5-4B-Q8_0.gguf \
 //! ET_LLAMA_DECODE_KERNEL=../et-rs/et-llm-k-rs/target/riscv64imac-unknown-none-elf/release/decode-rs \
 //!     cargo test --release --test device -- --nocapture --test-threads 1
 //! ```
@@ -95,6 +98,18 @@ fn qwen2_device_agrees_with_reference() {
 fn qwen35_device_agrees_with_reference() {
     device_agrees_with_reference(
         "ET_LLAMA_QWEN35",
+        &Continuation {
+            prompt: "The Fibonacci sequence begins 0, 1, 1, 2, 3, 5,",
+            text: " 8, 13, 21",
+        },
+    );
+}
+
+/// Two value heads share each key head, as in Qwen 4.
+#[test]
+fn qwen35_4b_device_agrees_with_reference() {
+    device_agrees_with_reference(
+        "ET_LLAMA_QWEN35_4B",
         &Continuation {
             prompt: "The Fibonacci sequence begins 0, 1, 1, 2, 3, 5,",
             text: " 8, 13, 21",

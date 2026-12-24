@@ -591,6 +591,17 @@ impl GgufFile {
         self.optional(key, "a boolean", MetadataValue::as_bool)
     }
 
+    /// The array of booleans stored under `key`.
+    pub fn optional_bool_array(&self, key: &str) -> Result<Option<Vec<bool>>, MetadataTypeError> {
+        self.optional(key, "an array of booleans", |value| {
+            value
+                .as_array()?
+                .iter()
+                .map(MetadataValue::as_bool)
+                .collect()
+        })
+    }
+
     /// The string stored under `key`.
     pub fn optional_str(&self, key: &str) -> Result<Option<&str>, MetadataTypeError> {
         self.optional(key, "a string", MetadataValue::as_str)
@@ -818,6 +829,13 @@ pub(crate) mod tests {
 
         pub(crate) fn f32(self, key: &str, value: f32) -> Self {
             self.raw(key, 6, value.to_le_bytes().to_vec())
+        }
+
+        pub(crate) fn bool_array(self, key: &str, values: &[bool]) -> Self {
+            let mut payload = 7_u32.to_le_bytes().to_vec();
+            payload.extend((values.len() as u64).to_le_bytes());
+            payload.extend(values.iter().map(|&value| u8::from(value)));
+            self.raw(key, 9, payload)
         }
 
         pub(crate) fn string_array(self, key: &str, values: &[&str]) -> Self {
