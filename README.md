@@ -98,7 +98,10 @@ et-llama generate <model.gguf> [--prompt <text>] [--tokens <count>]
 ```
 
 Continues the prompt by greedy decoding, streaming the text to standard output
-and the timings to standard error. Generation stops at an end-of-generation
+and the timings to standard error. The prompt appears once it has been
+evaluated; an evaluation longer than 10 s reports its progress on standard
+error every 10 s (tokens evaluated, rate and estimated time remaining).
+Generation stops at an end-of-generation
 token, after `--tokens` tokens (default 128; 0 evaluates the prompt only), or
 when the context is full.
 `--parse-special` recognises control tokens in the prompt, so that a chat
@@ -124,7 +127,9 @@ converted to f16 on the host. The query, key and value matrices each keep
 their own format: in a Q4_K_M file whose value matrix is Q6_K in some
 layers, those layers run their projection as a Q4_K product and a Q6_K
 one. `--f16-weights` converts every matrix to f16, as before milestone
-4. The device time of each operator per token is reported at the end.
+4. The device cycles of each operator per token are reported at the end, with
+the lower bound on the mean Minion clock that they imply: the firmware varies
+the clock, so cycles do not convert to time at the boot frequency.
 `--compare` evaluates the host reference in lock-step, its weights held as
 the device holds them (quantised products exactly, the others rounded to
 f16), and reports

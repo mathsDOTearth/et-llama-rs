@@ -5,12 +5,13 @@
 //! implementation with `--cpu`. With `--compare` the device and the host
 //! reference, its weights rounded to f16 as the device rounds them, evaluate
 //! the same tokens in lock-step, and the agreement of their logits is
-//! reported. The prompt is processed one token at a time; generated text is
-//! streamed to standard output and timings are written to standard error.
+//! reported. The prompt is processed one token at a time, and its progress is
+//! reported at intervals; the text is streamed to standard output, and
+//! progress and timings are written to standard error.
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use et_llama::device::{DeviceModel, MatrixStorage};
 use et_llama::reference::{ReferenceModel, ReferenceSession, WeightRounding, greedy};
@@ -108,6 +109,10 @@ const DEFAULT_ATTENTION_PREFETCH_LEAD_BYTES: u32 = 512;
 
 /// Environment variable naming the decode-rs image when `--kernel` is absent.
 const KERNEL_VARIABLE: &str = "ET_LLAMA_DECODE_KERNEL";
+
+/// Interval between the progress reports of the prompt evaluation. A prompt
+/// evaluated in less time produces none.
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Number of disagreements between device and host listed by `--compare`.
 const LISTED_DISAGREEMENTS: usize = 8;
@@ -476,25 +481,64 @@ struct Timings {
     stop_reason: &'static str,
 }
 
-/// Evaluates the prompt and generates greedily, streaming the text.
+/// Progress of the prompt evaluation, due for report once per
+/// [`PROGRESS_INTERVAL`].
+struct PromptProgress {
+    prompt_tokens: usize,
+    next_report: Duration,
+}
+
+impl PromptProgress {
+    fn new(prompt_tokens: usize) -> Self {
+        Self {
+            prompt_tokens,
+            next_report: PROGRESS_INTERVAL,
+        }
+    }
+
+    /// The report due after `evaluated` tokens in `elapsed`, if any. The
+    /// remaining time assumes the mean rate so far.
+    fn report(&mut self, evaluated: usize, elapsed: Duration) -> Option<String> {
+        if elapsed < self.next_report || evaluated == 0 || evaluated >= self.prompt_tokens {
+            return None;
+        }
+        self.next_report = elapsed + PROGRESS_INTERVAL;
+        let seconds = elapsed.as_secs_f64();
+        let remaining = seconds / evaluated as f64 * (self.prompt_tokens - evaluated) as f64;
+        Some(format!(
+            "prompt: {evaluated} of {} tokens in {seconds:.0} s ({:.1} tokens/s), about \
+             {remaining:.0} s remaining",
+            self.prompt_tokens,
+            rate(evaluated, seconds)
+        ))
+    }
+}
+
+/// Evaluates the prompt and generates greedily, streaming the text. The
+/// prompt is written to standard output once it has been evaluated, so that
+/// the progress reports do not interrupt the text on a terminal.
 fn generate(
     sequence: &mut dyn Sequence,
     tokeniser: &Tokeniser,
     options: &GenerateOptions,
     prompt_tokens: &[u32],
 ) -> Result<Timings, String> {
-    let mut stdout = std::io::stdout().lock();
-    let _ = write!(stdout, "{}", options.prompt);
-    let _ = stdout.flush();
-
     let prompt_start = Instant::now();
     let (last_prompt_token, earlier_prompt_tokens) =
         prompt_tokens.split_last().expect("prompt is not empty");
-    for &token in earlier_prompt_tokens {
+    let mut progress = PromptProgress::new(prompt_tokens.len());
+    for (index, &token) in earlier_prompt_tokens.iter().enumerate() {
         sequence.evaluate(token)?;
+        if let Some(report) = progress.report(index + 1, prompt_start.elapsed()) {
+            eprintln!("{report}");
+        }
     }
     let mut next_token = greedy(sequence.evaluate_with_logits(*last_prompt_token)?);
     let prompt_seconds = prompt_start.elapsed().as_secs_f64();
+
+    let mut stdout = std::io::stdout().lock();
+    let _ = write!(stdout, "{}", options.prompt);
+    let _ = stdout.flush();
 
     let generation_start = Instant::now();
     let mut stream = Utf8Stream::default();
@@ -558,14 +602,13 @@ fn report_timings(timings: &Timings) {
 }
 
 /// Reports the device cycles of each operator per evaluated token, as
-/// launches and as program phases, and, when the clock frequency is known,
-/// the share of the wall-clock time `seconds` in which the device executed
-/// launches.
+/// launches and as program phases, and the clock frequency that the cycles
+/// imply over the wall-clock time `seconds`.
 fn report_profile(
     profile: &LaunchProfile,
     tokens: usize,
     seconds: f64,
-    frequency_mhz: Option<u32>,
+    boot_frequency_mhz: Option<u32>,
 ) {
     if tokens == 0 {
         return;
@@ -616,16 +659,31 @@ fn report_profile(
             );
         }
     }
-    if let Some(frequency_mhz) = frequency_mhz.filter(|&frequency| frequency > 0)
-        && seconds > 0.0
-    {
-        let device_seconds = profile.cycles() as f64 / (f64::from(frequency_mhz) * 1.0e6);
+    if seconds > 0.0 {
         eprintln!(
-            "device: launches executed for {device_seconds:.2} s of {seconds:.2} s ({:.0}%) at \
-             {frequency_mhz} MHz; the remainder is launch overhead and host work",
-            100.0 * device_seconds / seconds
+            "{}",
+            clock_report(profile.cycles(), seconds, boot_frequency_mhz)
         );
     }
+}
+
+/// States the lower bound on the mean Minion clock given by `cycles` of
+/// launches within `seconds` of wall-clock time. The launches do not overlap,
+/// so their cycles cannot exceed the clock times the elapsed time. The
+/// firmware varies the clock with power and temperature and reports only its
+/// boot value, so the share of the time spent in launches is not known.
+fn clock_report(cycles: u64, seconds: f64, boot_frequency_mhz: Option<u32>) -> String {
+    let boot = boot_frequency_mhz
+        .filter(|&frequency| frequency > 0)
+        .map_or(String::new(), |frequency| {
+            format!(" ({frequency} MHz at boot)")
+        });
+    format!(
+        "device: {:.1}M cycles of launches in {seconds:.2} s, a mean Minion clock of at least \
+         {:.0} MHz{boot}",
+        cycles as f64 / 1.0e6,
+        cycles as f64 / seconds / 1.0e6
+    )
 }
 
 /// Totals of the phases of one operator and matrix shape.
@@ -784,7 +842,7 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
             topology.shire_mask.trailing_ones().min(63)
         }
     };
-    let frequency_mhz = device
+    let boot_frequency_mhz = device
         .properties()
         .ok()
         .and_then(|properties| properties.minion_boot_freq);
@@ -847,7 +905,7 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
             &device_model.profile().map_err(|error| error.to_string())?,
             device_model.position(),
             timings.prompt_seconds + timings.generation_seconds,
-            frequency_mhz,
+            boot_frequency_mhz,
         );
         if options.phase_profile {
             report_phase_profile(
@@ -864,6 +922,34 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_progress_is_reported_once_per_interval() {
+        let mut progress = PromptProgress::new(400);
+        assert_eq!(progress.report(99, Duration::from_millis(9_900)), None);
+        assert_eq!(
+            progress.report(100, Duration::from_secs(10)).as_deref(),
+            Some("prompt: 100 of 400 tokens in 10 s (10.0 tokens/s), about 30 s remaining")
+        );
+        assert_eq!(progress.report(101, Duration::from_millis(10_100)), None);
+        assert_eq!(
+            progress.report(200, Duration::from_secs(25)).as_deref(),
+            Some("prompt: 200 of 400 tokens in 25 s (8.0 tokens/s), about 25 s remaining")
+        );
+        assert_eq!(progress.report(210, Duration::from_secs(34)), None);
+        assert!(progress.report(220, Duration::from_secs(35)).is_some());
+        assert_eq!(progress.report(400, Duration::from_secs(60)), None);
+    }
+
+    #[test]
+    fn clock_report_bounds_the_mean_frequency() {
+        assert_eq!(
+            clock_report(4_567_600_000, 5.96, Some(600)),
+            "device: 4567.6M cycles of launches in 5.96 s, a mean Minion clock of at least \
+             766 MHz (600 MHz at boot)"
+        );
+        assert!(clock_report(600_000_000, 1.0, None).ends_with("at least 600 MHz"));
+    }
 
     #[test]
     fn matvec_split_values_parse() {

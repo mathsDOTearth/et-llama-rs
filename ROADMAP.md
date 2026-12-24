@@ -979,7 +979,9 @@ the query and key norms and the routing. Operators: et-llm 0.10.0.
       to an earlier position, so that returning to a shared prefix requires
       a saved copy (milestone 9).
 - [x] `et-llama info` for recurrent layers.
-- [ ] Prompt-progress report on standard error.
+- [x] Prompt-progress report on standard error, every 10 s, with the rate and
+      the estimated time remaining; and the lower bound on the mean Minion
+      clock in place of a share of the time at the boot frequency.
 - [x] Agreement of the device with the reference on Qwen3.5 0.8B Q8_0
       (`tests/device.rs`, aifoundry3, 2026-12-23): the same continuation
       under both schedules, over 45 positions. The largest logit difference
