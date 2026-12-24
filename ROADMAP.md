@@ -21,7 +21,11 @@ The `et-llama info` command computes the resulting nominal ceilings. The rate
 measured on aifoundry3 is lower: streaming reads from every Minion saturate at
 about 100 bytes per cycle (the et-llm stream probe, and the quantised products
 of Qwen2.5 1.5B, which read their weights at 99 bytes per cycle), about
-60 GB/s at 600 MHz. For an empty key/value cache:
+60 GB/s at 600 MHz. The clock is not constant: 600 MHz is the boot frequency,
+and the firmware of the card raises and lowers it with power and temperature.
+Two runs on Qwen3.5 4B averaged at least 766 and 789 MHz, with fewer bytes per
+cycle but about the same bytes per second, so rates in bytes per second are the
+ones to compare between runs. For an empty key/value cache:
 
 | Model (GGUF)                  | Weights read per token | Nominal ceiling  | At 60 GB/s       |
 |-------------------------------|------------------------|------------------|------------------|
@@ -83,7 +87,8 @@ generation, and off for prompts:
 
 The two tables share no model and format, and the pull request does not state
 the clock of its device. Both programmes were therefore measured on
-aifoundry3 (600 MHz, 32 shires) with the same GGUF files on 2026-12-23:
+aifoundry3 (32 shires, boot clock 600 MHz; the clock during each run was not
+recorded) with the same GGUF files on 2026-12-23:
 llama.cpp b8cf501 by `llama-bench` with a prompt of 128 tokens, 64 generated
 tokens and 3 repetitions; et-llama with 64 generated tokens, on Qwen2.5 at
 edee223 with a prompt of 4 tokens and on Qwen3.5 at bff18c2 with one of 22.
@@ -1000,10 +1005,19 @@ the query and key norms and the routing. Operators: et-llm 0.10.0.
       | reference, llama.cpp with Q8_0 weights  | 0.04 to 0.16                  | 10.1    | 304 of 312         |
       | llama.cpp, Q8_0 against F32 weights     | 0.04 to 0.16                  | 10.1    | 304 of 312         |
 
-- [ ] Agreement of the device with the reference on Qwen3.5 4B Q8_0
-      (`tests/device.rs`), and its generation rate. A token reads 4.47 GB of
-      weights, which at the measured DRAM ceiling of about 100 bytes per
-      cycle allows about 13 tokens/s.
+- [x] Agreement of the device with the reference on Qwen3.5 4B Q8_0
+      (`tests/device.rs`, aifoundry3, 2026-12-24): the same continuation
+      under both schedules, over 45 positions. The largest logit difference
+      is 3.1e-5 with an f32 cache, 2.8e-5 with f16 weights and 5.5e-4 with
+      an f16 cache. Generation runs at 13.8 tokens/s and the prompt at 15.7
+      (22 tokens, whose logits are computed for the last alone), with 338
+      phases and 53.7M cycles per token. Of the phase cycles, 92% are
+      matrix-vector products, 3.7% the delta rule, 1.9% RMSNorm and 0.8%
+      attention. The products read 77 to 90 bytes per cycle, fewer than
+      those of the 0.8B, at a higher clock: the cycles of the launches
+      exceed 600 MHz times the elapsed time by 28% and 31% in the two runs,
+      so the clock averaged at least 766 and 789 MHz. At 13.8 tokens/s the
+      weights alone are read at 62 GB/s.
 
 ### 6. Mixture of experts: Qwen3.6-35B-A3B
 
