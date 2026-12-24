@@ -14,13 +14,11 @@ The project builds on:
 - [`et-llm-rs`](https://crates.io/crates/et-llm-rs) and
   [`et-llm-k-rs`](https://crates.io/crates/et-llm-k-rs), the transformer
   operators (the `decode-rs` kernel image). Qwen3.5 requires the
-  operators of et-llm 0.10.0; until it is published, the `[patch.crates-io]`
-  entries of `Cargo.toml` take both from an et-rs checkout beside this
-  project.
+  operators of et-llm 0.10.0.
 
 ## Status
 
-Milestones 0 to 4 are complete: a token is one program on the device, its
+Milestones 0 to 5 are complete: a token is one program on the device, its
 phases separated by a device-wide barrier, and Q8_0, Q4_K and Q6_K matrices
 are used as stored. On aifoundry3, with 32 shires, generation runs at 82.9
 tokens/s for Qwen2.5 0.5B Q8_0, 45.9 for Qwen2.5 1.5B Q4_K_M and 12.1 for

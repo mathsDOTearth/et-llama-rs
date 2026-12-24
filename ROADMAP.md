@@ -6,8 +6,8 @@ model, hold a conversation from the command line, and serve an
 Ollama-compatible HTTP API.
 
 This document records the plan as of 2026-12-24, after et-rs 0.7.0 and
-et-llm 0.9.0. Milestones 0 to 4 are complete. The next major goal is Qwen 4
-(Qwen4-35B-A3B) on the ET-SoC-1, which milestones 5 to 7 approach in steps
+et-llm 0.10.0. Milestones 0 to 5 are complete. The next major goal is Qwen 4
+(Qwen4-35B-A3B) on the ET-SoC-1, which milestones 6 and 7 approach in steps
 that each add one new mechanism to a model that llama.cpp also runs. The
 plans of the SDK and of the et-llm crates are in the `ROADMAP.md` of the
 et-rs repository.
@@ -964,7 +964,7 @@ the query and key norms and the routing. Operators: et-llm 0.10.0.
       delta-rule recurrence, whose heads and state rows divide evenly over the
       workers; the sigmoid gate on the attention output. Verified by the
       `decode` example on aifoundry3 (2026-12-23), with one and two value
-      heads per key head; et-llm 0.10.0 is unpublished. The query and key
+      heads per key head; published in et-llm 0.10.0. The query and key
       norms and RoPE on part of a head exist since et-llm 0.6.0.
 - [x] A decoding step whose layers differ in kind: `Decoder` takes one of
       several token mixers per layer, and later of several feed-forward
@@ -1023,6 +1023,9 @@ the query and key norms and the routing. Operators: et-llm 0.10.0.
       exceed 600 MHz times the elapsed time by 28% and 31% in the two runs,
       so the clock averaged at least 766 and 789 MHz. At 13.8 tokens/s the
       weights alone are read at 62 GB/s.
+- [x] et-llm 0.10.0 published (2026-12-24, tag et-llm-v0.10.0), and
+      et-llama built against it from crates.io (`et-llm-rs = "0.10"`, the
+      `[patch.crates-io]` entries commented out).
 
 ### 6. Mixture of experts: Qwen3.6-35B-A3B
 
