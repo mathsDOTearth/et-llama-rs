@@ -5,7 +5,7 @@ manner of Ollama, running on the Esperanto ET-SoC-1: it should load a GGUF
 model, hold a conversation from the command line, and serve an
 Ollama-compatible HTTP API.
 
-This document records the plan as of 2026-12-23, after et-rs 0.7.0 and
+This document records the plan as of 2026-12-24, after et-rs 0.7.0 and
 et-llm 0.9.0. Milestones 0 to 4 are complete. The next major goal is Qwen 4
 (Qwen4-35B-A3B) on the ET-SoC-1, which milestones 5 to 7 approach in steps
 that each add one new mechanism to a model that llama.cpp also runs. The
@@ -23,7 +23,7 @@ about 100 bytes per cycle (the et-llm stream probe, and the quantised products
 of Qwen2.5 1.5B, which read their weights at 99 bytes per cycle), about
 60 GB/s at 600 MHz. The clock is not constant: 600 MHz is the boot frequency,
 and the firmware of the card raises and lowers it with power and temperature.
-Two runs on Qwen3.5 4B averaged at least 766 and 789 MHz, with fewer bytes per
+Three runs on Qwen3.5 4B averaged at least 766 to 791 MHz, with fewer bytes per
 cycle but about the same bytes per second, so rates in bytes per second are the
 ones to compare between runs. For an empty key/value cache:
 
@@ -981,7 +981,10 @@ the query and key norms and the routing. Operators: et-llm 0.10.0.
 - [x] `et-llama info` for recurrent layers.
 - [x] Prompt-progress report on standard error, every 10 s, with the rate and
       the estimated time remaining; and the lower bound on the mean Minion
-      clock in place of a share of the time at the boot frequency.
+      clock in place of a share of the time at the boot frequency. Run on
+      aifoundry3 (2026-12-24) with Qwen3.5 4B and a prompt of 251 tokens:
+      one report at 10 s, the prompt at 16.0 tokens/s, generation at 13.8
+      tokens/s, and a clock of at least 791 MHz.
 - [x] Agreement of the device with the reference on Qwen3.5 0.8B Q8_0
       (`tests/device.rs`, aifoundry3, 2026-12-23): the same continuation
       under both schedules, over 45 positions. The largest logit difference
