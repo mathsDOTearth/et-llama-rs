@@ -7,7 +7,8 @@ Ollama-compatible HTTP API.
 
 This document records the plan as of 2026-12-26, after et-rs 0.7.0 and
 et-llm 0.11.0. Milestones 0 to 6 are complete. The next major goal is Qwen 4
-(Qwen4-35B-A3B) on the ET-SoC-1, which milestone 7 addresses. The plans of the
+(Qwen4-35B-A3B) on the ET-SoC-1, which milestone 7 addresses: it runs at 13.2
+tokens/s within 2048 tokens of context. The plans of the
 SDK and of the et-llm crates are in the `ROADMAP.md` of the et-rs repository.
 
 ## What bounds performance
@@ -1134,14 +1135,16 @@ Beyond milestones 5 and 6:
       device. The reference generates 6.4 tokens/s on the development host.
       The device refused the architecture until the connection described
       next.
-- [ ] The connection of the items below to the device, up to 2048 tokens of
-      context (2026-12-26; agreement on hardware remains to be shown). The
-      upload and four steps of the complete model were run on the
-      development host through a transport that acknowledges commands
-      without executing them, which checks the arguments of every operator
-      but no result: 20.77 GB of weights, 20.36 GB of them as stored, 69 MB
-      of recurrent state, and 940 operators per token.
-- [ ] The residual stream of 4 branches (hyper-connections). Before each
+- [x] The connection of the items below to the device, up to 2048 tokens of
+      context, verified on aifoundry3 (8cb4f06, 2026-12-26). In a
+      sequence of 45 positions, of which the last 24 were compared, the logits
+      differ from those of the host reference by at most 2.2e-5, under both
+      schedules, with the same greedy choice at each. The
+      smallest margin by which an expert was chosen was 5.2e-6. No sequence
+      near the limit of the context has been compared yet. The device holds
+      20.77 GB of weights, 20.36 GB of them as stored, and 69 MB of recurrent
+      state. A token takes 940 operators.
+- [x] The residual stream of 4 branches (hyper-connections). Before each
       mixer and each feed-forward network, the branches are normalised
       (RMSNorm of each) and gated by a bottleneck of rank 256 (down product,
       SiLU, up product, sigmoid), and their mean is the input of the block.
@@ -1152,19 +1155,18 @@ Beyond milestones 5 and 6:
       products read about 520 MB per token in the ggml-org file.
       The operators and the decoder of et-llm-rs provide it (0.12.0, not yet
       published), verified on hardware on 2026-12-26, and are connected
-      here. An F16 mixer takes about 150 k cycles and a Q8_0 mixer an
-      estimated 96 k, thus about 10 M cycles per token for the 81 mixers,
-      where their traffic alone would take about 5 M at 100 bytes per cycle.
-- [ ] BF16 matrices re-encoded as F16 on upload (connected), since the device products do
-      not read BF16: the products of the feed-forward and output mixers, the
+      here. In the complete model the 81 mixers take 12.5 M cycles per token
+      (22%), where their traffic alone would take about 5 M at 100 bytes per
+      cycle: their products read at 45 to 66 bytes per cycle.
+- [x] BF16 matrices re-encoded as F16 on upload, since the device products
+      do not read BF16: the products of the feed-forward and output mixers, the
       projections of the indexer and `ssm_beta_alpha`. Every value of at least
       2^-14 in magnitude is represented exactly; the smaller ones (below 0.8%
       of any of these matrices) are flushed to zero by the device, a relative
       RMS error of at most 1e-4. The kernel of the n-gram convolution, also
       BF16, would incur 1e-3 and is expanded to F32 (32 K values).
-- [ ] The Gated DeltaNet output gate is a sigmoid rather than SiLU
-      (connected).
-- [ ] The n-gram embedding, which enters at the second layer (index 1): 16
+- [x] The Gated DeltaNet output gate is a sigmoid rather than SiLU.
+- [x] The n-gram embedding, which enters at the second layer (index 1): 16
       rows of 128 values, chosen by a 64-bit hash of the last two and three
       tokens, then a key and a value product, a gate for each branch and a
       dilated causal convolution with its own state. The table (11.5 GB,
@@ -1173,9 +1175,9 @@ Beyond milestones 5 and 6:
       of device weights it would leave less than 2 GB for the caches. The
       injection was verified on hardware as an operator sequence of
       et-llm-rs on 2026-12-26, and is connected here.
-- [ ] Sparse attention, first as dense attention, which is exact while no
+- [x] Sparse attention, first as dense attention, which is exact while no
       more than 512 complete blocks of 4 positions exist (2048 tokens);
-      longer contexts are refused until the next item (connected).
+      longer contexts are refused until the next item.
 - [ ] The indexer: keys averaged over blocks of 4 positions, normalised and
       rotated; the score of a block, the sum over 4 query heads of the
       positive parts of the products; the 512 best blocks and the incomplete
@@ -1193,9 +1195,12 @@ Beyond milestones 5 and 6:
 - [x] GGUF files in several parts (`split.count`), in which form the model is
       published: the first part is named, and the others are found beside it
       (2026-12-26).
-- [ ] Agreement with llama.cpp; then the rate against the ceiling of 18
-      tokens/s, and the power of the device measured on aifoundry3, for
-      tokens per second per watt.
+- [x] The rate against the ceiling of 18 tokens/s: 13.2 tokens/s in
+      generation and 15.2 on a prompt of 22 tokens (2026-12-26; 56.3 M cycles
+      per token at a mean clock of at least 771 MHz). The division of the
+      cycles follows below.
+- [ ] The power of the device measured on aifoundry3, for tokens per second
+      per watt.
 
 The weights read per token of the ggml-org Q4_K_M file divide as follows.
 
@@ -1213,6 +1218,22 @@ would have to be assessed first. A second loss to expect is latency: of the
 order of 9 products per layer at a floor of about 20 k cycles are 7 M cycles
 per token, against about 34 M for the traffic. Merging small products into
 one phase will therefore matter more than in the Llama family.
+
+The first run on the device divides its 55.7 M phase cycles per token as
+follows.
+
+| Phases                                         | Cycles | Share | Bytes per cycle |
+|------------------------------------------------|--------|-------|-----------------|
+| Stream mixers (81)                             | 12.5 M | 22%   | 45 to 66        |
+| Input projections of the Gated DeltaNet layers | 10.5 M | 19%   | 77              |
+| Routed experts                                 | 9.9 M  | 18%   | 51 to 61        |
+| Output projections of the mixers of tokens     | 4.6 M  | 8%    | 77              |
+| Output projection of the model                 | 4.6 M  | 8%    | 89              |
+| Everything else                                | 13.6 M | 24%   |                 |
+
+The model reads 3.27 GB in 56.3 M cycles, 58 bytes per cycle on average. The
+distance from the ceiling is thus largely the lower rate of the smaller
+products, as expected above.
 
 The multi-token prediction module and image input are omitted.
 

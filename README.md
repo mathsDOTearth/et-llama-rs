@@ -29,10 +29,11 @@ approached through Qwen3.5 and Qwen3.6. Qwen3.5 0.8B Q8_0, with its
 recurrent and gated-attention layers, runs on the device at 59.5 tokens/s, in
 agreement with the host reference and through it with llama.cpp. So does
 Qwen3.6 35B-A3B Q4_K_M, a mixture of 256 experts whose weights occupy 20.2 GB
-of device memory, at 17.4 tokens/s. Qwen4-35B-A3B Q4_K_M runs on the host
-reference, in agreement with llama.cpp. Its evaluation on the device, limited
-to 2048 tokens of context, is implemented and awaits its first run on
-hardware.
+of device memory, at 17.4 tokens/s. Qwen4-35B-A3B Q4_K_M, with
+four residual streams and an n-gram embedding read from the host, runs at
+13.2 tokens/s in agreement with the host reference; its context on the device
+is limited to 2048 tokens until the indexer of its sparse attention is
+implemented.
 
 `et-llama info` assesses a GGUF model against the device; `et-llama tokenise`
 runs the tokeniser; `et-llama generate` runs the model on the device, with its
