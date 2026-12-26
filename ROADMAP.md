@@ -6,10 +6,9 @@ model, hold a conversation from the command line, and serve an
 Ollama-compatible HTTP API.
 
 This document records the plan as of 2026-12-26, after et-rs 0.7.0 and
-et-llm 0.11.0. Milestones 0 to 6 are complete but for the publication of the
-latter. The next major goal is Qwen 4 (Qwen4-35B-A3B) on the ET-SoC-1, which
-milestone 7 addresses. The plans of the SDK and of the et-llm crates are in
-the `ROADMAP.md` of the et-rs repository.
+et-llm 0.11.0. Milestones 0 to 6 are complete. The next major goal is Qwen 4
+(Qwen4-35B-A3B) on the ET-SoC-1, which milestone 7 addresses. The plans of the
+SDK and of the et-llm crates are in the `ROADMAP.md` of the et-rs repository.
 
 ## What bounds performance
 
@@ -1081,7 +1080,9 @@ already handles; those of Unsloth would add Q5_K. Operators: et-llm 0.11.0.
       Qwen3.5 0.8B changed no expert in three runs with an f32 cache, and one
       expert in two of three runs with an f16 cache, which moved a logit by
       0.52 and no greedy choice (2026-12-26).
-- [ ] et-llm 0.11.0 published, and et-llama built against it from crates.io.
+- [x] et-llm 0.11.0 published (2026-12-26, tag et-llm-v0.11.0), and
+      et-llama built against it from crates.io (`et-llm-rs = "0.11"`, the
+      `[patch.crates-io]` entries commented out).
 
 The phase cycles per token, averaged over the 16 tokens of the prompt and 25
 generated tokens (581 phases, 41.1 M cycles), divide as follows. Bytes per
