@@ -31,6 +31,18 @@
 //! head before the rotary embedding and whose output is multiplied by the
 //! sigmoid of a gate, a further projection of `h`.
 //!
+//! In Qwen3.6 35B-A3B the feed-forward network is a mixture of experts. A
+//! router chooses the few experts evaluated for each token, and one further
+//! expert, shared by all tokens, is scaled by a gate of its own:
+//!
+//! ```text
+//!     p = softmax(Wrouter h)                         (over all experts)
+//!     E = the experts of largest p
+//!     w[e] = p[e] / sum over E of p
+//!     f[e] = Wdown[e] (silu(Wgate[e] h) * Wup[e] h)
+//!     x = x + sum over E of w[e] f[e] + sigmoid(ws h) f[shared]
+//! ```
+//!
 //! Weights are read in place from the memory-mapped file and converted to f32
 //! as they are used; activations are held in f32, and the key/value cache in
 //! f32 or, with [`ReferenceModel::with_cache_format`], in f16 rounded as the
@@ -47,7 +59,7 @@ use rayon::prelude::*;
 use crate::delta_net::{ConvolutionHistory, DeltaNetShape, DeltaNetState, l2_normalise, softplus};
 use crate::gguf::GgufFile;
 use crate::model::{
-    ModelConfig, ModelConfigError, OUTPUT_TENSOR, QWEN35_ARCHITECTURE, TOKEN_EMBEDDING_TENSOR,
+    ExpertShape, ModelConfig, ModelConfigError, OUTPUT_TENSOR, TOKEN_EMBEDDING_TENSOR,
 };
 use crate::weights::{Matrix, ModelWeights, WeightsError, shared_quantised_format};
 
@@ -65,6 +77,10 @@ const LISTED_UNUSED_TENSORS: usize = 4;
 
 /// Rows of a matrix-vector product given to one rayon task.
 const ROWS_PER_TASK: usize = 16;
+
+/// Least value by which the weights of the chosen experts are divided, the
+/// smallest normal f16 number, as in llama.cpp.
+const SMALLEST_ROUTING_SUM: f32 = 6.103_515_6e-5;
 
 /// Failure to load a model or to evaluate a token.
 #[derive(Debug)]
@@ -191,9 +207,35 @@ pub struct Layer {
     pub mixer_norm: Vec<f32>,
     pub mixer: TokenMixer,
     pub feed_forward_norm: Vec<f32>,
+    pub feed_forward: FeedForwardNetwork,
+}
+
+/// The part of a layer that transforms each token independently.
+pub enum FeedForwardNetwork {
+    Dense(GatedNetwork),
+    Experts(MixtureOfExperts),
+}
+
+/// Weights of a gated feed-forward network, `down (silu(gate h) * up h)`.
+#[derive(Clone, Copy, Debug)]
+pub struct GatedNetwork {
     pub gate: Matrix,
     pub up: Matrix,
     pub down: Matrix,
+}
+
+/// Weights of a mixture of experts.
+pub struct MixtureOfExperts {
+    /// Projection to the logit of each routed expert.
+    pub router: Matrix,
+    pub experts: Vec<GatedNetwork>,
+    /// Number of routed experts evaluated for each token.
+    pub used_count: usize,
+    /// The expert evaluated for every token.
+    pub shared: GatedNetwork,
+    /// Projection, of one row, to the gate of the shared expert, before the
+    /// sigmoid.
+    pub shared_gate: Matrix,
 }
 
 /// The part of a layer that combines the current token with earlier ones.
@@ -255,7 +297,7 @@ impl Attention {
         let embedding_length = config.embedding_length as usize;
         let key_length = config.key_length as usize;
         let value_length = config.value_length as usize;
-        let output_gated = config.architecture == QWEN35_ARCHITECTURE;
+        let output_gated = config.is_hybrid();
         if output_gated && key_length != value_length {
             return Err(ReferenceError::Unsupported(format!(
                 "an output gate with key length {key_length} and value length {value_length}"
@@ -342,6 +384,101 @@ impl DeltaNet {
     }
 }
 
+impl GatedNetwork {
+    /// Locates the matrices `ffn_gate`, `ffn_up` and `ffn_down`, each name
+    /// being followed by `suffix`.
+    fn load(
+        weights: &ModelWeights,
+        embedding_length: usize,
+        feed_forward_length: usize,
+        suffix: &str,
+        name: &mut impl FnMut(&str) -> String,
+    ) -> Result<Self, ReferenceError> {
+        let mut matrix = |projection: &str, input_length: usize, output_length: usize| {
+            weights.matrix(
+                &name(&format!("{projection}{suffix}")),
+                input_length,
+                output_length,
+            )
+        };
+        Ok(Self {
+            gate: matrix("ffn_gate", embedding_length, feed_forward_length)?,
+            up: matrix("ffn_up", embedding_length, feed_forward_length)?,
+            down: matrix("ffn_down", feed_forward_length, embedding_length)?,
+        })
+    }
+}
+
+impl MixtureOfExperts {
+    /// Locates the tensors of a mixture of experts, whose names `name`
+    /// derives from their suffixes.
+    fn load(
+        weights: &ModelWeights,
+        embedding_length: usize,
+        shape: &ExpertShape,
+        name: &mut impl FnMut(&str) -> String,
+    ) -> Result<Self, ReferenceError> {
+        let expert_count = shape.expert_count as usize;
+        let feed_forward_length = shape.feed_forward_length as usize;
+        let mut matrices = |suffix: &str, input_length: usize, output_length: usize| {
+            weights.matrices(&name(suffix), input_length, output_length, expert_count)
+        };
+        let gates = matrices(
+            "ffn_gate_exps.weight",
+            embedding_length,
+            feed_forward_length,
+        )?;
+        let ups = matrices("ffn_up_exps.weight", embedding_length, feed_forward_length)?;
+        let downs = matrices(
+            "ffn_down_exps.weight",
+            feed_forward_length,
+            embedding_length,
+        )?;
+        Ok(Self {
+            router: weights.matrix(&name("ffn_gate_inp.weight"), embedding_length, expert_count)?,
+            experts: gates
+                .into_iter()
+                .zip(ups)
+                .zip(downs)
+                .map(|((gate, up), down)| GatedNetwork { gate, up, down })
+                .collect(),
+            used_count: shape.used_count as usize,
+            shared: GatedNetwork::load(
+                weights,
+                embedding_length,
+                shape.shared_feed_forward_length as usize,
+                "_shexp.weight",
+                name,
+            )?,
+            shared_gate: weights
+                .row_matrix(&name("ffn_gate_inp_shexp.weight"), embedding_length)?,
+        })
+    }
+}
+
+/// The `used_count` experts of largest logit, in descending order, and their
+/// weights: the softmax over the logits of all experts, divided by its sum
+/// over the chosen ones. Of experts of equal logit the first is chosen.
+///
+/// `logits` is replaced by its softmax.
+pub fn route_experts(logits: &mut [f32], used_count: usize) -> Vec<(usize, f32)> {
+    softmax(logits);
+    let probabilities = &*logits;
+    let mut order: Vec<usize> = (0..probabilities.len()).collect();
+    // The sort is stable, which keeps experts of equal probability in order.
+    order.sort_by(|&left, &right| probabilities[right].total_cmp(&probabilities[left]));
+    order.truncate(used_count);
+    let sum = order
+        .iter()
+        .map(|&expert| probabilities[expert])
+        .sum::<f32>()
+        .max(SMALLEST_ROUTING_SUM);
+    order
+        .into_iter()
+        .map(|expert| (expert, probabilities[expert] / sum))
+        .collect()
+}
+
 /// Returns an error naming the tensors of `file` that are not in
 /// `used_tensors`, if there are any.
 fn reject_unused_tensors(
@@ -398,7 +535,8 @@ impl ReferenceModel {
             "llama" => RopeStyle::Interleaved,
             // The three sections of the rotary embedding of Qwen3.5 differ
             // only for images: the positions of a text token are equal.
-            "qwen2" | QWEN35_ARCHITECTURE => RopeStyle::Halves,
+            "qwen2" => RopeStyle::Halves,
+            _ if config.is_hybrid() => RopeStyle::Halves,
             other => {
                 return Err(ReferenceError::Unsupported(format!("architecture {other}")));
             }
@@ -438,7 +576,7 @@ impl ReferenceModel {
         ]
         .map(str::to_owned)
         .into();
-        let feed_forward_norm_suffix = if config.architecture == QWEN35_ARCHITECTURE {
+        let feed_forward_norm_suffix = if config.is_hybrid() {
             "post_attention_norm.weight"
         } else {
             "ffn_norm.weight"
@@ -450,34 +588,37 @@ impl ReferenceModel {
                 used_tensors.insert(name.clone());
                 name
             };
-            let gate_info = weights.tensor_info(&name("ffn_gate.weight"))?;
-            let feed_forward_length = gate_info.dimensions.get(1).copied().unwrap_or(0) as usize;
             let mixer = match config.recurrent_layer(index) {
                 Some(shape) => {
                     TokenMixer::DeltaNet(DeltaNet::load(&weights, &config, *shape, &mut name)?)
                 }
                 None => TokenMixer::Attention(Attention::load(&weights, &config, &mut name)?),
             };
+            let feed_forward = match &config.experts {
+                Some(shape) => FeedForwardNetwork::Experts(MixtureOfExperts::load(
+                    &weights,
+                    embedding_length,
+                    shape,
+                    &mut name,
+                )?),
+                None => {
+                    let gate = weights.tensor_info(&name("ffn_gate.weight"))?;
+                    let feed_forward_length = gate.dimensions.get(1).copied().unwrap_or(0) as usize;
+                    FeedForwardNetwork::Dense(GatedNetwork::load(
+                        &weights,
+                        embedding_length,
+                        feed_forward_length,
+                        ".weight",
+                        &mut name,
+                    )?)
+                }
+            };
             layers.push(Layer {
                 mixer_norm: weights.vector(&name("attn_norm.weight"), embedding_length)?,
                 mixer,
                 feed_forward_norm: weights
                     .vector(&name(feed_forward_norm_suffix), embedding_length)?,
-                gate: weights.matrix(
-                    &name("ffn_gate.weight"),
-                    embedding_length,
-                    feed_forward_length,
-                )?,
-                up: weights.matrix(
-                    &name("ffn_up.weight"),
-                    embedding_length,
-                    feed_forward_length,
-                )?,
-                down: weights.matrix(
-                    &name("ffn_down.weight"),
-                    feed_forward_length,
-                    embedding_length,
-                )?,
+                feed_forward,
             });
         }
 
@@ -808,17 +949,11 @@ pub struct ReferenceSession<'model> {
     residual: Vec<f32>,
     normalised: Vec<f32>,
     projected: Vec<f32>,
-    gate: Vec<f32>,
-    up: Vec<f32>,
     logits: Vec<f32>,
 }
 
 impl<'model> ReferenceSession<'model> {
     fn new(model: &'model ReferenceModel, capacity: usize) -> Self {
-        let feed_forward_length = model
-            .layers
-            .first()
-            .map_or(0, |layer| layer.gate.output_length);
         Self {
             model,
             capacity,
@@ -831,8 +966,6 @@ impl<'model> ReferenceSession<'model> {
             residual: vec![0.0; model.embedding_length],
             normalised: vec![0.0; model.embedding_length],
             projected: vec![0.0; model.embedding_length],
-            gate: vec![0.0; feed_forward_length],
-            up: vec![0.0; feed_forward_length],
             logits: vec![0.0; model.vocabulary_size()],
         }
     }
@@ -916,13 +1049,14 @@ impl<'model> ReferenceSession<'model> {
                 model.rms_norm_epsilon,
                 &mut self.normalised,
             );
-            let gate_up = [&layer.gate, &layer.up];
-            model.multiply(&layer.gate, &gate_up, &self.normalised, &mut self.gate);
-            model.multiply(&layer.up, &gate_up, &self.normalised, &mut self.up);
-            for (gate, up) in self.gate.iter_mut().zip(&self.up) {
-                *gate = silu(*gate) * up;
+            match &layer.feed_forward {
+                FeedForwardNetwork::Dense(network) => {
+                    model.transform(network, &self.normalised, &mut self.projected);
+                }
+                FeedForwardNetwork::Experts(mixture) => {
+                    model.mix_experts(mixture, &self.normalised, &mut self.projected);
+                }
             }
-            model.multiply(&layer.down, &[&layer.down], &self.gate, &mut self.projected);
             add_in_place(&mut self.residual, &self.projected);
         }
         self.position += 1;
@@ -937,6 +1071,39 @@ impl ReferenceModel {
         let mut output = vec![0.0; matrix.output_length];
         self.multiply(matrix, &[matrix], input, &mut output);
         output
+    }
+
+    /// Gated feed-forward network, whose gate and up matrices form one device
+    /// product.
+    fn transform(&self, network: &GatedNetwork, input: &[f32], output: &mut [f32]) {
+        let gate_up = [&network.gate, &network.up];
+        let mut hidden = vec![0.0; network.gate.output_length];
+        let mut up = vec![0.0; network.up.output_length];
+        self.multiply(&network.gate, &gate_up, input, &mut hidden);
+        self.multiply(&network.up, &gate_up, input, &mut up);
+        for (hidden, up) in hidden.iter_mut().zip(&up) {
+            *hidden = silu(*hidden) * up;
+        }
+        self.multiply(&network.down, &[&network.down], &hidden, output);
+    }
+
+    /// Mixture of experts: the outputs of the routed experts chosen for the
+    /// token, combined with their routing weights, and that of the shared
+    /// expert, scaled by its gate. The other experts are not read.
+    fn mix_experts(&self, mixture: &MixtureOfExperts, input: &[f32], output: &mut [f32]) {
+        let mut logits = self.project(&mixture.router, input);
+        let shared_gate = sigmoid(self.project(&mixture.shared_gate, input)[0]);
+        let mut contribution = vec![0.0; output.len()];
+        output.fill(0.0);
+        let routed = route_experts(&mut logits, mixture.used_count)
+            .into_iter()
+            .map(|(expert, weight)| (&mixture.experts[expert], weight));
+        for (network, weight) in routed.chain([(&mixture.shared, shared_gate)]) {
+            self.transform(network, input, &mut contribution);
+            for (out, x) in output.iter_mut().zip(&contribution) {
+                *out += weight * x;
+            }
+        }
     }
 
     /// Causal grouped-query attention of the token at `position`, whose
@@ -1126,9 +1293,45 @@ pub(crate) mod tests {
     /// attention layer, every tensor zero, whose dimensions the device
     /// supports.
     pub(crate) fn hybrid_model() -> GgufBuilder {
+        hybrid_layers(
+            "qwen35",
+            &[
+                ("ffn_gate.weight", &[16, 16]),
+                ("ffn_up.weight", &[16, 16]),
+                ("ffn_down.weight", &[16, 16]),
+            ],
+        )
+    }
+
+    /// The model of [`hybrid_model`] with mixtures of 4 experts of 32
+    /// elements, 2 of them used, and a shared expert of 48.
+    pub(crate) fn experts_model() -> GgufBuilder {
+        hybrid_layers(
+            "qwen35moe",
+            &[
+                ("ffn_gate_inp.weight", &[16, 4]),
+                ("ffn_gate_exps.weight", &[16, 32, 4]),
+                ("ffn_up_exps.weight", &[16, 32, 4]),
+                ("ffn_down_exps.weight", &[32, 16, 4]),
+                ("ffn_gate_inp_shexp.weight", &[16]),
+                ("ffn_gate_shexp.weight", &[16, 48]),
+                ("ffn_up_shexp.weight", &[16, 48]),
+                ("ffn_down_shexp.weight", &[48, 16]),
+            ],
+        )
+        .u32("qwen35moe.expert_count", 4)
+        .u32("qwen35moe.expert_used_count", 2)
+        .u32("qwen35moe.expert_feed_forward_length", 32)
+        .u32("qwen35moe.expert_shared_feed_forward_length", 48)
+    }
+
+    /// The model of [`hybrid_model`] under the name `architecture`, with the
+    /// tensors `feed_forward` in each layer.
+    fn hybrid_layers(architecture: &str, feed_forward: &[(&str, &[u64])]) -> GgufBuilder {
+        let key = |suffix: &str| format!("{architecture}.{suffix}");
         let mut builder = GgufBuilder::new()
-            .string("general.architecture", "qwen35")
-            .f32("qwen35.attention.layer_norm_rms_epsilon", 1e-6)
+            .string("general.architecture", architecture)
+            .f32(&key("attention.layer_norm_rms_epsilon"), 1e-6)
             .tensor(TOKEN_EMBEDDING_TENSOR, &[16, 16], GgmlType::F32)
             .tensor(OUTPUT_NORM_TENSOR, &[16], GgmlType::F32);
         for (suffix, value) in [
@@ -1147,14 +1350,11 @@ pub(crate) mod tests {
             ("ssm.time_step_rank", 16),
             ("full_attention_interval", 2),
         ] {
-            builder = builder.u32(&format!("qwen35.{suffix}"), value);
+            builder = builder.u32(&key(suffix), value);
         }
-        let common: [(&str, &[u64]); 5] = [
+        let norms: [(&str, &[u64]); 2] = [
             ("attn_norm.weight", &[16]),
             ("post_attention_norm.weight", &[16]),
-            ("ffn_gate.weight", &[16, 16]),
-            ("ffn_up.weight", &[16, 16]),
-            ("ffn_down.weight", &[16, 16]),
         ];
         let recurrent: [(&str, &[u64]); 9] = [
             ("attn_qkv.weight", &[16, 512]),
@@ -1176,7 +1376,7 @@ pub(crate) mod tests {
             ("attn_output.weight", &[32, 16]),
         ];
         for (layer, mixer) in [&recurrent[..], &attention[..]].into_iter().enumerate() {
-            for (suffix, dimensions) in common.iter().chain(mixer) {
+            for (suffix, dimensions) in norms.iter().chain(feed_forward).chain(mixer) {
                 builder =
                     builder.tensor(&format!("blk.{layer}.{suffix}"), dimensions, GgmlType::F32);
             }
@@ -1201,6 +1401,127 @@ pub(crate) mod tests {
         assert!(matches!(
             session.evaluate(0),
             Err(ReferenceError::ContextFull(3))
+        ));
+    }
+
+    #[test]
+    fn routes_to_the_experts_of_largest_logit() {
+        // Softmax proportional to 1, 4, 2, 4 and 1: the first of the equal
+        // pair precedes the second.
+        let mut logits = [1.0_f32, 4.0, 2.0, 4.0, 1.0].map(f32::ln);
+        let routed = route_experts(&mut logits, 3);
+        let chosen: Vec<usize> = routed.iter().map(|&(expert, _)| expert).collect();
+        assert_eq!(chosen, [1, 3, 2]);
+        for (&(_, weight), expected) in routed.iter().zip([0.4, 0.4, 0.2]) {
+            assert!((weight - expected).abs() < 1e-6, "{routed:?}");
+        }
+        assert!((logits[0] - 1.0 / 12.0).abs() < 1e-6);
+    }
+
+    /// Replaces the data of the F32 tensor `name` of the file `bytes` by
+    /// pseudo-random values in [-0.5, 0.5), which are returned.
+    fn randomise_tensor(bytes: &mut [u8], name: &str, seed: u64) -> Vec<f64> {
+        let file = crate::gguf::tests::parse(bytes).unwrap();
+        let info = file.tensor(name).unwrap();
+        let start = (file.data_offset + info.offset) as usize;
+        let count = info.dimensions.iter().product::<u64>() as usize;
+        let mut state = seed;
+        bytes[start..start + 4 * count]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .map(|element| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let value = (state >> 48) as f32 / 65_536.0 - 0.5;
+                *element = value.to_le_bytes();
+                f64::from(value)
+            })
+            .collect()
+    }
+
+    /// The mixture agrees with its definition, evaluated in f64 directly from
+    /// the values of the tensors.
+    #[test]
+    fn evaluates_a_mixture_of_experts() {
+        let mut bytes = experts_model().build();
+        let mut seed = 0;
+        let mut tensor = |suffix: &str| {
+            seed += 1;
+            randomise_tensor(&mut bytes, &format!("blk.0.{suffix}.weight"), seed)
+        };
+        let router = tensor("ffn_gate_inp");
+        let routed = ["gate", "up", "down"].map(|part| tensor(&format!("ffn_{part}_exps")));
+        let shared_gate = tensor("ffn_gate_inp_shexp");
+        let shared = ["gate", "up", "down"].map(|part| tensor(&format!("ffn_{part}_shexp")));
+        let input: Vec<f32> = (0..16)
+            .map(|index| (index as f32 * 0.7).sin() * 3.0)
+            .collect();
+
+        let product = |matrix: &[f64], input: &[f64]| -> Vec<f64> {
+            matrix
+                .chunks_exact(input.len())
+                .map(|row| row.iter().zip(input).map(|(w, x)| w * x).sum())
+                .collect()
+        };
+        let wide_input: Vec<f64> = input.iter().map(|&x| f64::from(x)).collect();
+        let network = |parts: &[Vec<f64>; 3], length: usize, index: usize| -> Vec<f64> {
+            let part = |which: usize| &parts[which][index * 16 * length..(index + 1) * 16 * length];
+            let hidden: Vec<f64> = product(part(0), &wide_input)
+                .iter()
+                .zip(product(part(1), &wide_input))
+                .map(|(gate, up)| gate / (1.0 + (-gate).exp()) * up)
+                .collect();
+            product(part(2), &hidden)
+        };
+        let exponentials: Vec<f64> = product(&router, &wide_input)
+            .iter()
+            .map(|logit| logit.exp())
+            .collect();
+        let mut ascending = exponentials.clone();
+        ascending.sort_by(f64::total_cmp);
+        let sum = ascending[2] + ascending[3];
+        let shared_scale = 1.0 / (1.0 + (-product(&shared_gate, &wide_input)[0]).exp());
+        let mut expected: Vec<f64> = network(&shared, 48, 0)
+            .iter()
+            .map(|x| shared_scale * x)
+            .collect();
+        for (expert, &exponential) in exponentials.iter().enumerate() {
+            if exponential >= ascending[2] {
+                for (total, x) in expected.iter_mut().zip(network(&routed, 32, expert)) {
+                    *total += exponential / sum * x;
+                }
+            }
+        }
+
+        let model = ReferenceModel::load(ModelWeights::from_bytes(&bytes)).unwrap();
+        let FeedForwardNetwork::Experts(mixture) = &model.layers()[0].feed_forward else {
+            panic!("the feed-forward network is a mixture of experts");
+        };
+        let mut output = vec![f32::NAN; 16];
+        model.mix_experts(mixture, &input, &mut output);
+        for (index, (&value, expected)) in output.iter().zip(&expected).enumerate() {
+            assert!(
+                (f64::from(value) - expected).abs() < 1e-5,
+                "element {index}: {value} against {expected}"
+            );
+        }
+
+        let mut session = model.session(2);
+        assert!(session.evaluate_with_logits(1).is_ok());
+    }
+
+    #[test]
+    fn rejects_experts_of_another_count() {
+        let model = hybrid_layers("qwen35moe", &[("ffn_gate_exps.weight", &[16, 32, 3])])
+            .u32("qwen35moe.expert_count", 4)
+            .u32("qwen35moe.expert_used_count", 2)
+            .u32("qwen35moe.expert_feed_forward_length", 32)
+            .u32("qwen35moe.expert_shared_feed_forward_length", 48);
+        assert!(matches!(
+            load(model),
+            Err(ReferenceError::Weights(WeightsError::Shape { .. }))
         ));
     }
 

@@ -32,9 +32,11 @@ runs the tokeniser; `et-llama generate` runs the model on the device, with
 its Q8_0, Q4_K and Q6_K matrices used as stored and its other weights
 converted to f16 at load time, or with `--cpu` an f32 forward pass on the
 host. Both accept models of the Llama, Qwen2 and Qwen3.5 (`qwen35`)
-architectures stored as F32, F16, BF16, Q8_0, Q4_K or Q6_K. The device path
-requires every model dimension (width, head dimension, feed-forward length,
-vocabulary, and the value heads of recurrent layers) to be a multiple of 16.
+architectures stored as F32, F16, BF16, Q8_0, Q4_K or Q6_K; the host
+reference also evaluates the mixture of experts of Qwen3.6 (`qwen35moe`),
+which the device path does not yet support. The device path requires every
+model dimension (width, head dimension, feed-forward length, vocabulary, and
+the value heads of recurrent layers) to be a multiple of 16.
 
 ## Building
 
@@ -172,6 +174,7 @@ ET_LLAMA_STORIES=~/models/stories260K.gguf \
 ET_LLAMA_QWEN2=~/models/qwen2.5-0.5b-instruct-q8_0.gguf \
 ET_LLAMA_QWEN35=~/models/Qwen3.5-0.8B-Q8_0.gguf \
 ET_LLAMA_QWEN35_4B=~/models/Qwen3.5-4B-Q8_0.gguf \
+ET_LLAMA_QWEN36=~/models/Qwen3.6-35B-A3B-Q4_K_M.gguf \
 ET_LLAMA_LLAMA31_8B=~/models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf \
     cargo test --release --test models
 ```

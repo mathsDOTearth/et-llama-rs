@@ -138,17 +138,50 @@ impl ModelWeights {
         self.matrix_of_rows(info, input_length, output_length)
     }
 
-    /// Reads the one-dimensional tensor `name` of `length` elements as f32.
-    pub fn vector(&self, name: &str, length: usize) -> Result<Vec<f32>, WeightsError> {
+    /// Locates the `count` matrices stored as the three-dimensional tensor
+    /// `name`, whose outermost dimension selects the matrix. Each has
+    /// `input_length` columns and `output_length` rows.
+    pub fn matrices(
+        &self,
+        name: &str,
+        input_length: usize,
+        output_length: usize,
+        count: usize,
+    ) -> Result<Vec<Matrix>, WeightsError> {
         let info = self.tensor_info(name)?;
-        if info.dimensions != [length as u64] {
+        if info.dimensions != [input_length as u64, output_length as u64, count as u64] {
             return Err(WeightsError::Shape {
                 tensor: name.to_owned(),
-                expected: format!("[{length}]"),
+                expected: format!("[{input_length}, {output_length}, {count}]"),
                 found: info.dimensions.clone(),
             });
         }
-        let matrix = self.matrix_of_rows(info, length, 1)?;
+        let first = self.matrix_of_rows(info, input_length, output_length)?;
+        Ok((0..count)
+            .map(|index| Matrix {
+                data_offset: first.data_offset + index * first.byte_size(),
+                ..first
+            })
+            .collect())
+    }
+
+    /// Locates the one-dimensional tensor `name` as a matrix of one row of
+    /// `input_length` elements.
+    pub fn row_matrix(&self, name: &str, input_length: usize) -> Result<Matrix, WeightsError> {
+        let info = self.tensor_info(name)?;
+        if info.dimensions != [input_length as u64] {
+            return Err(WeightsError::Shape {
+                tensor: name.to_owned(),
+                expected: format!("[{input_length}]"),
+                found: info.dimensions.clone(),
+            });
+        }
+        self.matrix_of_rows(info, input_length, 1)
+    }
+
+    /// Reads the one-dimensional tensor `name` of `length` elements as f32.
+    pub fn vector(&self, name: &str, length: usize) -> Result<Vec<f32>, WeightsError> {
+        let matrix = self.row_matrix(name, length)?;
         let mut values = vec![0.0; length];
         matrix.dequantise_row(self, 0, &mut values);
         Ok(values)

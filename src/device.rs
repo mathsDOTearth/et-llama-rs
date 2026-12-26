@@ -395,13 +395,14 @@ impl WeightLayout {
                 })
             }
         };
+        let network = dense_network(layer).expect("decoder_shape refuses a mixture of experts");
         DecoderLayer {
             mixer_norm,
             mixer,
             feed_forward_norm: self.reserve_vector(layer.feed_forward_norm.len()),
             feed_forward: FeedForward::Dense {
-                gate_up: self.reserve_product(storage, &[&layer.gate, &layer.up]),
-                down: self.reserve_product(storage, &[&layer.down]),
+                gate_up: self.reserve_product(storage, &[&network.gate, &network.up]),
+                down: self.reserve_product(storage, &[&network.down]),
             },
         }
     }
@@ -455,14 +456,23 @@ pub struct DeviceModel<'a, Tr: Transport> {
     logits: Vec<f32>,
 }
 
+/// The feed-forward network of `layer`, which the device evaluates only if it
+/// is dense.
+fn dense_network(layer: &reference::Layer) -> Result<&reference::GatedNetwork, DeviceError> {
+    match &layer.feed_forward {
+        reference::FeedForwardNetwork::Dense(network) => Ok(network),
+        reference::FeedForwardNetwork::Experts(_) => Err(DeviceError::Unsupported(
+            "a mixture of experts (evaluated by the host reference only, with generate --cpu)"
+                .to_owned(),
+        )),
+    }
+}
+
 /// The dimensions of `reference` on the device, with a cache of `capacity`
 /// positions, rounded up to a multiple of [`DECODE_BLOCK`].
 fn decoder_shape(reference: &ReferenceModel, capacity: usize) -> Result<DecoderShape, DeviceError> {
     let config = reference.config();
     let layers = reference.layers();
-    let first_layer = layers
-        .first()
-        .ok_or_else(|| DeviceError::Unsupported("a model without layers".to_owned()))?;
     if config.key_length != config.value_length {
         return Err(DeviceError::Unsupported(format!(
             "key length {} differs from value length {}",
@@ -477,11 +487,18 @@ fn decoder_shape(reference: &ReferenceModel, capacity: usize) -> Result<DecoderS
     }
     let embedding_length = whole_blocks("embedding length", config.embedding_length as usize)?;
     let head_dim = whole_blocks("head dimension", config.key_length as usize)?;
-    let feed_forward_length = whole_blocks("feed-forward length", first_layer.gate.output_length)?;
-    let vocabulary_size = whole_blocks("vocabulary size", reference.vocabulary_size())?;
-    if layers
+    let feed_forward_lengths = layers
         .iter()
-        .any(|layer| layer.gate.output_length != feed_forward_length as usize)
+        .map(|layer| dense_network(layer).map(|network| network.gate.output_length))
+        .collect::<Result<Vec<usize>, DeviceError>>()?;
+    let first_length = *feed_forward_lengths
+        .first()
+        .ok_or_else(|| DeviceError::Unsupported("a model without layers".to_owned()))?;
+    let feed_forward_length = whole_blocks("feed-forward length", first_length)?;
+    let vocabulary_size = whole_blocks("vocabulary size", reference.vocabulary_size())?;
+    if feed_forward_lengths
+        .iter()
+        .any(|&length| length != first_length)
     {
         return Err(DeviceError::Unsupported(
             "feed-forward lengths that differ between layers".to_owned(),
@@ -698,8 +715,9 @@ fn upload_layer<Tr: Transport>(
     let FeedForward::Dense { gate_up, down } = placed.feed_forward else {
         unreachable!("reserve_layer places dense feed-forward networks");
     };
-    upload_product(device, weights, &[&layer.gate, &layer.up], gate_up)?;
-    upload_product(device, weights, &[&layer.down], down)
+    let network = dense_network(layer)?;
+    upload_product(device, weights, &[&network.gate, &network.up], gate_up)?;
+    upload_product(device, weights, &[&network.down], down)
 }
 
 /// Bytes of the ring and of the state matrices of one Gated DeltaNet layer,
@@ -1004,7 +1022,7 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reference::tests::{hybrid_model, load, one_layer_model};
+    use crate::reference::tests::{experts_model, hybrid_model, load, one_layer_model};
     use et_llm::decoder::adjacent_products;
 
     #[test]
@@ -1036,6 +1054,18 @@ mod tests {
         assert_eq!((bias[15], bias[16]), (15.0, 32.0));
         assert_eq!((bias[32], bias[48]), (0.0, -1.0));
         assert_eq!((bias[64], bias[79], bias[80]), (16.0, 31.0, 48.0));
+    }
+
+    #[test]
+    fn refuses_a_mixture_of_experts() {
+        let model = load(experts_model()).unwrap();
+        match decoder_shape(&model, 8) {
+            Err(DeviceError::Unsupported(reason)) => {
+                assert!(reason.contains("mixture of experts"), "{reason}");
+            }
+            Err(error) => panic!("{error}"),
+            Ok(_) => panic!("the mixture of experts was accepted"),
+        }
     }
 
     #[test]

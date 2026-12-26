@@ -1044,14 +1044,22 @@ already handles; those of Unsloth would add Q5_K. Operators: et-llm 0.11.0.
       routing at run time; the shapes are constant, so the division of work
       is not affected. The outputs are combined with the routing weights.
 - [ ] The shared expert, scaled by the sigmoid of its own gate.
-- [ ] Host: architecture `qwen35moe` and a reference that evaluates the
+- [x] Host: architecture `qwen35moe` and a reference that evaluates the
       chosen experts from the mapped file, without conversion of the whole
-      model.
+      model (2026-12-26). Over 35 positions of the complete model its logits
+      differ by at most 2.2e-5 from those of llama.cpp given the same
+      weights expanded to F32. On the file as stored llama.cpp also rounds
+      activations to 8 bits; its logits then depart from its own F32
+      evaluation by 8.9% (median relative rms), and from the reference by as
+      much. The most probable token is the same at all 35 positions in all
+      three evaluations, as are two greedy continuations of 60 tokens. The
+      reference generates 8.0 tokens/s on the development host.
 - [ ] Upload of about 20 GB from a mapped file, without holding a second
       packed copy in host memory. The memory of the aifoundry3 host is to be
       checked first.
-- [ ] `et-llama info` for experts.
-- [ ] Agreement with llama.cpp; measured against the ceiling of 22 tokens/s.
+- [x] `et-llama info` for experts.
+- [ ] Agreement of the device with the host reference; measured against the
+      ceiling of 22 tokens/s.
 
 ### 7. Qwen 4: Qwen4-35B-A3B
 

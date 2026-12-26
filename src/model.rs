@@ -5,7 +5,8 @@
 //! for example `llama.block_count`. The keys read here are common to the
 //! decoder-only architectures of the Llama family (`llama`, `qwen2` and
 //! others that share the same tensor layout). The hybrid architecture
-//! `qwen35` adds those of its recurrent (Gated DeltaNet) layers.
+//! `qwen35` adds those of its recurrent (Gated DeltaNet) layers, and
+//! `qwen35moe` further adds those of its mixtures of experts.
 
 use std::fmt;
 
@@ -15,8 +16,17 @@ use crate::gguf::{GgufFile, MetadataTypeError, MetadataValue};
 /// Architecture whose layers are Gated DeltaNet or gated attention (Qwen3.5).
 pub const QWEN35_ARCHITECTURE: &str = "qwen35";
 
+/// Architecture with the layers of Qwen3.5 whose feed-forward networks are
+/// mixtures of experts (Qwen3.6 35B-A3B).
+pub const QWEN35MOE_ARCHITECTURE: &str = "qwen35moe";
+
 /// Architectures that the host reference evaluates.
-pub const HOST_ARCHITECTURES: &[&str] = &["llama", "qwen2", QWEN35_ARCHITECTURE];
+pub const HOST_ARCHITECTURES: &[&str] = &[
+    "llama",
+    "qwen2",
+    QWEN35_ARCHITECTURE,
+    QWEN35MOE_ARCHITECTURE,
+];
 
 /// Architectures that the device evaluates.
 pub const DEVICE_ARCHITECTURES: &[&str] = &["llama", "qwen2", QWEN35_ARCHITECTURE];
@@ -30,6 +40,10 @@ pub const TOKEN_EMBEDDING_TENSOR: &str = "token_embd.weight";
 /// Name of the output (logit) projection tensor. When absent, the output
 /// projection reuses the token embedding (tied embeddings).
 pub const OUTPUT_TENSOR: &str = "output.weight";
+
+/// Suffix of the names of the tensors that hold one matrix for each routed
+/// expert.
+const EXPERT_TENSOR_SUFFIX: &str = "_exps.weight";
 
 /// Failure to derive a [`ModelConfig`] from GGUF metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,6 +183,46 @@ impl RecurrentLayers {
     }
 }
 
+/// Dimensions of the mixture of experts that forms the feed-forward network
+/// of every layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpertShape {
+    /// Number of routed experts.
+    pub expert_count: u64,
+    /// Number of routed experts evaluated for each token.
+    pub used_count: u64,
+    /// Width of the hidden layer of each routed expert.
+    pub feed_forward_length: u64,
+    /// Width of the hidden layer of the shared expert, which is evaluated for
+    /// every token.
+    pub shared_feed_forward_length: u64,
+}
+
+impl ExpertShape {
+    /// Reads the dimensions of the mixtures of experts of `architecture`.
+    fn from_gguf(file: &GgufFile, architecture: &str) -> Result<Self, ModelConfigError> {
+        let integer = |suffix: &str| {
+            let key = format!("{architecture}.{suffix}");
+            file.optional_u64(&key)?
+                .ok_or(ModelConfigError::MissingKey(key))
+        };
+        let shape = Self {
+            expert_count: integer("expert_count")?,
+            used_count: integer("expert_used_count")?,
+            feed_forward_length: integer("expert_feed_forward_length")?,
+            shared_feed_forward_length: integer("expert_shared_feed_forward_length")?,
+        };
+        if shape.used_count == 0
+            || shape.used_count > shape.expert_count
+            || shape.feed_forward_length == 0
+            || shape.shared_feed_forward_length == 0
+        {
+            return Err(ModelConfigError::Inconsistent(format!("{shape:?}")));
+        }
+        Ok(shape)
+    }
+}
+
 /// Hyperparameters of a decoder-only transformer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelConfig {
@@ -202,6 +256,9 @@ pub struct ModelConfig {
     /// Recurrent layers of a hybrid model; `None` when every layer is an
     /// attention layer.
     pub recurrent: Option<RecurrentLayers>,
+    /// Mixture of experts of every layer; `None` when the feed-forward
+    /// networks are dense.
+    pub experts: Option<ExpertShape>,
 }
 
 impl ModelConfig {
@@ -250,8 +307,11 @@ impl ModelConfig {
             Some(MetadataValue::Array { .. }) => None,
             _ => optional_integer("feed_forward_length")?,
         };
-        let recurrent = (architecture == QWEN35_ARCHITECTURE)
+        let recurrent = is_hybrid(&architecture)
             .then(|| RecurrentLayers::from_gguf(file, &architecture, layer_count))
+            .transpose()?;
+        let experts = (architecture == QWEN35MOE_ARCHITECTURE)
+            .then(|| ExpertShape::from_gguf(file, &architecture))
             .transpose()?;
 
         Ok(Self {
@@ -269,7 +329,14 @@ impl ModelConfig {
             value_length,
             vocabulary_size,
             recurrent,
+            experts,
         })
+    }
+
+    /// Whether the layers are those of Qwen3.5: Gated DeltaNet or gated
+    /// attention.
+    pub fn is_hybrid(&self) -> bool {
+        is_hybrid(&self.architecture)
     }
 
     /// Whether the host reference evaluates the architecture.
@@ -345,6 +412,11 @@ impl ModelConfig {
     }
 }
 
+/// Whether the layers of `architecture` are Gated DeltaNet or gated attention.
+fn is_hybrid(architecture: &str) -> bool {
+    matches!(architecture, QWEN35_ARCHITECTURE | QWEN35MOE_ARCHITECTURE)
+}
+
 /// Memory traffic and residency of a model, independent of the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ModelFootprint {
@@ -352,7 +424,8 @@ pub struct ModelFootprint {
     pub weight_bytes: u64,
     /// Bytes of weights read to generate one token. Every weight is read once,
     /// except the token embedding, of which only one row is read, unless it
-    /// also serves as the output projection.
+    /// also serves as the output projection, and the routed experts, of which
+    /// only those chosen for the token are read.
     pub weight_bytes_per_token: u64,
     /// Bytes of key/value cache per token position, in f16.
     pub kv_cache_bytes_per_position: u64,
@@ -377,7 +450,12 @@ impl ModelFootprint {
             .iter()
             .zip(&sizes)
             .filter(|(tensor, _)| embedding_is_streamed || tensor.name != TOKEN_EMBEDDING_TENSOR)
-            .map(|(_, size)| size)
+            .map(|(tensor, &size)| match &config.experts {
+                Some(experts) if tensor.name.ends_with(EXPERT_TENSOR_SUFFIX) => {
+                    size / experts.expert_count * experts.used_count
+                }
+                _ => size,
+            })
             .sum();
         Self {
             weight_bytes,
@@ -565,6 +643,98 @@ mod tests {
             ModelConfig::from_gguf(&file),
             Err(ModelConfigError::Unsupported(_))
         ));
+    }
+
+    /// The dimensions of the mixtures of experts of Qwen3.6 35B-A3B, that of
+    /// key `replaced` being `value`.
+    fn qwen35moe(replaced: &str, value: Option<u32>) -> GgufBuilder {
+        [
+            ("block_count", 4),
+            ("context_length", 262_144),
+            ("embedding_length", 256),
+            ("attention.head_count", 16),
+            ("ssm.conv_kernel", 4),
+            ("ssm.group_count", 16),
+            ("ssm.inner_size", 4096),
+            ("ssm.state_size", 128),
+            ("ssm.time_step_rank", 32),
+            ("full_attention_interval", 4),
+            ("expert_count", 256),
+            ("expert_used_count", 8),
+            ("expert_feed_forward_length", 512),
+            ("expert_shared_feed_forward_length", 512),
+        ]
+        .into_iter()
+        .filter_map(|(suffix, default)| {
+            let value = if suffix == replaced { value? } else { default };
+            Some((suffix, value))
+        })
+        .fold(
+            GgufBuilder::new().string("general.architecture", QWEN35MOE_ARCHITECTURE),
+            |builder, (suffix, value)| builder.u32(&format!("qwen35moe.{suffix}"), value),
+        )
+    }
+
+    #[test]
+    fn reads_experts_and_counts_only_those_used() {
+        let builder = qwen35moe("", None)
+            .tensor(TOKEN_EMBEDDING_TENSOR, &[256, 4], GgmlType::F16)
+            .tensor(OUTPUT_TENSOR, &[256, 4], GgmlType::F16)
+            .tensor("blk.0.ffn_gate_inp.weight", &[256, 256], GgmlType::F32)
+            .tensor("blk.0.ffn_up_exps.weight", &[256, 512, 256], GgmlType::Q4_K)
+            .tensor("blk.0.ffn_up_shexp.weight", &[256, 512], GgmlType::Q8_0);
+        let file = parse(&builder.build()).unwrap();
+        let config = ModelConfig::from_gguf(&file).unwrap();
+        assert_eq!(
+            config.experts,
+            Some(ExpertShape {
+                expert_count: 256,
+                used_count: 8,
+                feed_forward_length: 512,
+                shared_feed_forward_length: 512,
+            })
+        );
+        assert!(config.is_hybrid() && config.recurrent_layer_count() == 3);
+        assert!(config.is_host_architecture() && !config.is_device_architecture());
+
+        let embedding = 256 * 4 * 2;
+        let router = 256 * 256 * 4;
+        let expert = 512 * 144;
+        let shared = 512 * 8 * 34;
+        let footprint = ModelFootprint::new(&file, &config);
+        assert_eq!(
+            footprint.weight_bytes,
+            2 * embedding + router + 256 * expert + shared
+        );
+        assert_eq!(
+            footprint.weight_bytes_per_token,
+            embedding + router + 8 * expert + shared
+        );
+    }
+
+    #[test]
+    fn rejects_incomplete_or_inconsistent_experts() {
+        let file = parse(&qwen35moe("expert_used_count", None).build()).unwrap();
+        assert_eq!(
+            ModelConfig::from_gguf(&file),
+            Err(ModelConfigError::MissingKey(
+                "qwen35moe.expert_used_count".to_owned()
+            ))
+        );
+        for (suffix, value) in [
+            ("expert_used_count", 0),
+            ("expert_used_count", 257),
+            ("expert_feed_forward_length", 0),
+        ] {
+            let file = parse(&qwen35moe(suffix, Some(value)).build()).unwrap();
+            assert!(
+                matches!(
+                    ModelConfig::from_gguf(&file),
+                    Err(ModelConfigError::Inconsistent(_))
+                ),
+                "{suffix} = {value}"
+            );
+        }
     }
 
     #[test]

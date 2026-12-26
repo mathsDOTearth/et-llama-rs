@@ -176,9 +176,17 @@ pub fn run(options: &InfoOptions) -> Result<(), String> {
         "  {} layers, width {}, feed-forward {}",
         config.layer_count,
         config.embedding_length,
-        config
-            .feed_forward_length
-            .map_or_else(|| "per layer".to_owned(), |length| length.to_string())
+        match (&config.experts, config.feed_forward_length) {
+            (Some(experts), _) => format!(
+                "of {} experts of {}, {} evaluated per token, and a shared expert of {}",
+                experts.expert_count,
+                experts.feed_forward_length,
+                experts.used_count,
+                experts.shared_feed_forward_length
+            ),
+            (None, Some(length)) => length.to_string(),
+            (None, None) => "per layer".to_owned(),
+        }
     );
     println!(
         "  {} query heads over {} key/value heads ({} per group), head dimension {}",
