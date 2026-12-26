@@ -13,9 +13,12 @@
 //! attention (the QKV product, the head norms of models that have them, the
 //! rotary embedding with the cache append, attention and, in Qwen3.5, the
 //! output gate) or a Gated DeltaNet (the projections, the short convolution,
-//! the delta rule and the output gate). The embedding of each token is
-//! converted on the host and written to the residual stream, and the logits
-//! are read back to the host.
+//! the delta rule and the output gate). In a model with mixtures of experts
+//! the router and the selection of the experts precede the gate/up products,
+//! which, like the down products, are computed for the chosen experts and the
+//! shared expert, and the outputs are added with the routing weights. The
+//! embedding of each token is converted on the host and written to the
+//! residual stream, and the logits are read back to the host.
 //!
 //! By default the operators of a token run as the phases of one program
 //! ([`DecodeSchedule::Program`]), separated by device-wide barriers, rather
@@ -50,6 +53,11 @@
 //! the output gate, alternating by head; on the device the two are separate
 //! matrices, of the same rows.
 //!
+//! The gate and up matrices of all the experts of a mixture share one format,
+//! as do their down matrices, since the device addresses each kind as an array
+//! of constant stride. The rows of the router and the gate of the shared
+//! expert form one matrix, always in f16.
+//!
 //! # Memory
 //!
 //! Every weight is placed in one region of device DRAM, which is evicted from
@@ -65,12 +73,13 @@ use std::fmt;
 use et_llm::abi::DECODE_BLOCK;
 use et_llm::decode::{
     DecodeLauncher, DeltaRuleShape, DeviceMatrix, GateActivation, HeadShape, LaunchProfile,
-    MatrixFormat, MatvecSplitPolicy, RopeStyle, pack_convolution_kernel, pack_f16_matrix,
-    pack_q4_k_matrix, pack_q6_k_matrix, pack_q8_0_matrix, rope_table,
+    MatrixArray, MatrixFormat, MatvecSplitPolicy, RopeStyle, pack_convolution_kernel,
+    pack_f16_matrix, pack_q4_k_matrix, pack_q6_k_matrix, pack_q8_0_matrix, rope_table,
 };
 use et_llm::decoder::{
     AttentionLayer, DecodeSchedule, Decoder, DecoderLayer, DecoderShape, DecoderWeights,
-    DeltaNetLayer, DeltaNetShape, FeedForward, StepPhaseTotal, TokenMixer,
+    DeltaNetLayer, DeltaNetShape, FeedForward, MixtureLayer, MixtureShape, SharedExpert,
+    StepPhaseTotal, TokenMixer,
 };
 use et_soc1::transport::Transport;
 use et_soc1::{Device, DeviceRegion, LoadedKernel};
@@ -85,6 +94,10 @@ const TENSOR_ALIGNMENT: u64 = 64;
 
 /// Rows of a weight matrix converted and written per upload.
 const UPLOAD_ROWS: usize = 4096;
+
+/// Greatest size, in bytes, of the packed matrices of experts written per
+/// upload, unless one matrix alone exceeds it.
+const EXPERT_UPLOAD_BYTES: u64 = 64 << 20;
 
 /// Failure to place a model on the device or to evaluate a token there.
 #[derive(Debug)]
@@ -395,15 +408,77 @@ impl WeightLayout {
                 })
             }
         };
-        let network = dense_network(layer).expect("decoder_shape refuses a mixture of experts");
         DecoderLayer {
             mixer_norm,
             mixer,
             feed_forward_norm: self.reserve_vector(layer.feed_forward_norm.len()),
-            feed_forward: FeedForward::Dense {
-                gate_up: self.reserve_product(storage, &[&network.gate, &network.up]),
-                down: self.reserve_product(storage, &[&network.down]),
+            feed_forward: match &layer.feed_forward {
+                reference::FeedForwardNetwork::Dense(network) => {
+                    let [gate_up, down] = self.reserve_network(storage, network);
+                    FeedForward::Dense { gate_up, down }
+                }
+                reference::FeedForwardNetwork::Experts(mixture) => {
+                    FeedForward::Mixture(self.reserve_mixture(storage, mixture, embedding_length))
+                }
             },
+        }
+    }
+
+    /// Reserves the gate/up and the down matrix of `network`.
+    fn reserve_network(
+        &mut self,
+        storage: MatrixStorage,
+        network: &reference::GatedNetwork,
+    ) -> [DeviceMatrix; 2] {
+        [
+            self.reserve_product(storage, &[&network.gate, &network.up]),
+            self.reserve_product(storage, &[&network.down]),
+        ]
+    }
+
+    /// Reserves the weights of `mixture`, whose input has `embedding_length`
+    /// elements.
+    fn reserve_mixture(
+        &mut self,
+        storage: MatrixStorage,
+        mixture: &reference::MixtureOfExperts,
+        embedding_length: usize,
+    ) -> MixtureLayer {
+        let shape = mixture_shape(mixture).expect("decoder_shape has checked the mixture");
+        let router = self.reserve_matrix(
+            MatrixFormat::F16,
+            shape.router_rows() as usize,
+            embedding_length,
+        );
+        let (gate_up_matrices, down_matrices) = expert_matrices(mixture);
+        let [gate_up, down] = [
+            (gate_up_matrices, MixtureShape::gate_up_array as ExpertArray),
+            (down_matrices, MixtureShape::down_array),
+        ]
+        .map(|(matrices, array)| {
+            // The dimensions and the format determine the size, and the
+            // address follows from it.
+            let mut matrix = DeviceMatrix {
+                address: 0,
+                format: storage.format(&matrices.concat()),
+            };
+            let array = array(&shape, matrix, embedding_length as u32);
+            if matrix.format != MatrixFormat::F16 {
+                self.quantised_bytes +=
+                    matrix.format.matrix_bytes(array.rows, array.columns) * u64::from(array.count);
+            }
+            matrix.address = self.reserve(array.bytes());
+            matrix
+        });
+        let [shared_gate_up, shared_down] = self.reserve_network(storage, &mixture.shared);
+        MixtureLayer {
+            router,
+            gate_up,
+            down,
+            shared: Some(SharedExpert {
+                gate_up: shared_gate_up,
+                down: shared_down,
+            }),
         }
     }
 
@@ -456,23 +531,78 @@ pub struct DeviceModel<'a, Tr: Transport> {
     logits: Vec<f32>,
 }
 
-/// The feed-forward network of `layer`, which the device evaluates only if it
-/// is dense.
-fn dense_network(layer: &reference::Layer) -> Result<&reference::GatedNetwork, DeviceError> {
-    match &layer.feed_forward {
-        reference::FeedForwardNetwork::Dense(network) => Ok(network),
-        reference::FeedForwardNetwork::Experts(_) => Err(DeviceError::Unsupported(
-            "a mixture of experts (evaluated by the host reference only, with generate --cpu)"
-                .to_owned(),
-        )),
+/// [`MixtureShape::gate_up_array`] or [`MixtureShape::down_array`].
+type ExpertArray = fn(&MixtureShape, DeviceMatrix, u32) -> MatrixArray;
+
+/// The matrices of each expert of `mixture` that form its gate/up product,
+/// and those that form its down product.
+fn expert_matrices(
+    mixture: &reference::MixtureOfExperts,
+) -> (Vec<Vec<&Matrix>>, Vec<Vec<&Matrix>>) {
+    mixture
+        .experts
+        .iter()
+        .map(|expert| (vec![&expert.gate, &expert.up], vec![&expert.down]))
+        .unzip()
+}
+
+/// The dimensions of `mixture` on the device.
+fn mixture_shape(mixture: &reference::MixtureOfExperts) -> Result<MixtureShape, DeviceError> {
+    let expert_length = mixture
+        .experts
+        .first()
+        .map_or(0, |expert| expert.gate.output_length);
+    let count = |value: usize| {
+        u32::try_from(value)
+            .map_err(|_| DeviceError::Unsupported(format!("a mixture of {value} experts")))
+    };
+    Ok(MixtureShape {
+        experts: count(mixture.experts.len())?,
+        used: count(mixture.used_count)?,
+        expert_length: whole_blocks("feed-forward length of an expert", expert_length)?,
+        shared_length: Some(whole_blocks(
+            "feed-forward length of the shared expert",
+            mixture.shared.gate.output_length,
+        )?),
+    })
+}
+
+/// The feed-forward length of the dense networks of `layers`, zero if every
+/// network is a mixture, and the shape of the mixtures, if there are any.
+fn feed_forward_shape(
+    layers: &[reference::Layer],
+) -> Result<(u32, Option<MixtureShape>), DeviceError> {
+    if layers.is_empty() {
+        return Err(DeviceError::Unsupported(
+            "a model without layers".to_owned(),
+        ));
     }
+    let mut dense_length = None;
+    let mut mixture = None;
+    for layer in layers {
+        let uniform = match &layer.feed_forward {
+            reference::FeedForwardNetwork::Dense(network) => {
+                let length = whole_blocks("feed-forward length", network.gate.output_length)?;
+                *dense_length.get_or_insert(length) == length
+            }
+            reference::FeedForwardNetwork::Experts(experts) => {
+                let shape = mixture_shape(experts)?;
+                *mixture.get_or_insert(shape) == shape
+            }
+        };
+        if !uniform {
+            return Err(DeviceError::Unsupported(
+                "feed-forward dimensions that differ between layers".to_owned(),
+            ));
+        }
+    }
+    Ok((dense_length.unwrap_or(0), mixture))
 }
 
 /// The dimensions of `reference` on the device, with a cache of `capacity`
 /// positions, rounded up to a multiple of [`DECODE_BLOCK`].
 fn decoder_shape(reference: &ReferenceModel, capacity: usize) -> Result<DecoderShape, DeviceError> {
     let config = reference.config();
-    let layers = reference.layers();
     if config.key_length != config.value_length {
         return Err(DeviceError::Unsupported(format!(
             "key length {} differs from value length {}",
@@ -487,23 +617,8 @@ fn decoder_shape(reference: &ReferenceModel, capacity: usize) -> Result<DecoderS
     }
     let embedding_length = whole_blocks("embedding length", config.embedding_length as usize)?;
     let head_dim = whole_blocks("head dimension", config.key_length as usize)?;
-    let feed_forward_lengths = layers
-        .iter()
-        .map(|layer| dense_network(layer).map(|network| network.gate.output_length))
-        .collect::<Result<Vec<usize>, DeviceError>>()?;
-    let first_length = *feed_forward_lengths
-        .first()
-        .ok_or_else(|| DeviceError::Unsupported("a model without layers".to_owned()))?;
-    let feed_forward_length = whole_blocks("feed-forward length", first_length)?;
+    let (feed_forward_length, mixture) = feed_forward_shape(reference.layers())?;
     let vocabulary_size = whole_blocks("vocabulary size", reference.vocabulary_size())?;
-    if feed_forward_lengths
-        .iter()
-        .any(|&length| length != first_length)
-    {
-        return Err(DeviceError::Unsupported(
-            "feed-forward lengths that differ between layers".to_owned(),
-        ));
-    }
     if capacity == 0 {
         return Err(DeviceError::Unsupported("a context of 0 tokens".to_owned()));
     }
@@ -543,6 +658,7 @@ fn decoder_shape(reference: &ReferenceModel, capacity: usize) -> Result<DecoderS
         rms_norm_epsilon: reference.rms_norm_epsilon(),
         attention_scale: 1.0 / (head_dim as f32).sqrt(),
         delta_net,
+        mixture,
     };
     shape.validate()?;
     Ok(shape)
@@ -651,6 +767,117 @@ fn upload_product<Tr: Transport>(
     Ok(())
 }
 
+/// Writes the gate/up and down matrices of `network`.
+fn upload_network<Tr: Transport>(
+    device: &Device<Tr>,
+    weights: &ModelWeights,
+    network: &reference::GatedNetwork,
+    gate_up: DeviceMatrix,
+    down: DeviceMatrix,
+) -> Result<(), DeviceError> {
+    upload_product(device, weights, &[&network.gate, &network.up], gate_up)?;
+    upload_product(device, weights, &[&network.down], down)
+}
+
+/// The router of `mixture` in f16, as the device multiplies it: the rows of
+/// the experts, the gate of the shared expert, and rows of zeros up to
+/// `rows`.
+fn pack_router(
+    weights: &ModelWeights,
+    mixture: &reference::MixtureOfExperts,
+    rows: u32,
+) -> et_soc1::Result<Vec<u32>> {
+    let cols = mixture.router.input_length;
+    let mut values = vec![0.0_f32; rows as usize * cols];
+    let stored_rows = [&mixture.router, &mixture.shared_gate]
+        .into_iter()
+        .flat_map(|matrix| (0..matrix.output_length).map(move |row| (matrix, row)));
+    for ((matrix, row), row_values) in stored_rows.zip(values.chunks_exact_mut(cols)) {
+        matrix.dequantise_row(weights, row, row_values);
+    }
+    pack_f16_matrix(rows, cols as u32, &values)
+}
+
+/// Packs the products of consecutive experts, each the concatenation of the
+/// matrices of one element of `experts`, in `format`, each at a multiple of
+/// `stride` bytes and followed by zeros.
+fn pack_experts(
+    weights: &ModelWeights,
+    experts: &[Vec<&Matrix>],
+    format: MatrixFormat,
+    stride: usize,
+) -> et_soc1::Result<Vec<u8>> {
+    let block = DECODE_BLOCK as usize;
+    let mut packed = vec![0_u8; experts.len() * stride];
+    packed
+        .par_chunks_exact_mut(stride)
+        .zip(experts)
+        .try_for_each(|(expert_bytes, matrices)| {
+            let mut offset = 0;
+            for matrix in matrices {
+                let rows = RowSelection::all(matrix.output_length);
+                for first_row in (0..matrix.output_length).step_by(block) {
+                    let bytes = pack_block(weights, matrix, rows, first_row, format)?;
+                    expert_bytes[offset..offset + bytes.len()].copy_from_slice(&bytes);
+                    offset += bytes.len();
+                }
+            }
+            Ok(())
+        })?;
+    Ok(packed)
+}
+
+/// Writes the products of the experts, given as for [`pack_experts`], at the
+/// addresses of `array`, several experts per transfer.
+fn upload_experts<Tr: Transport>(
+    device: &Device<Tr>,
+    weights: &ModelWeights,
+    experts: &[Vec<&Matrix>],
+    array: &MatrixArray,
+) -> Result<(), DeviceError> {
+    let experts_per_upload = (EXPERT_UPLOAD_BYTES / array.stride).max(1) as usize;
+    let mut address = array.matrix.address;
+    for batch in experts.chunks(experts_per_upload) {
+        let packed = pack_experts(weights, batch, array.matrix.format, array.stride as usize)?;
+        device.upload_slice(&packed, address)?;
+        address += packed.len() as u64;
+    }
+    Ok(())
+}
+
+/// Writes the weights of `mixture` at the addresses of `placed`.
+fn upload_mixture<Tr: Transport>(
+    device: &Device<Tr>,
+    weights: &ModelWeights,
+    mixture: &reference::MixtureOfExperts,
+    placed: &MixtureLayer,
+) -> Result<(), DeviceError> {
+    let shape = mixture_shape(mixture)?;
+    let embedding_length = mixture.router.input_length as u32;
+    let router = pack_router(weights, mixture, shape.router_rows())?;
+    device.upload_slice(&router, placed.router.address)?;
+    let (gate_up, down) = expert_matrices(mixture);
+    for (experts, array) in [
+        (
+            gate_up,
+            shape.gate_up_array(placed.gate_up, embedding_length),
+        ),
+        (down, shape.down_array(placed.down, embedding_length)),
+    ] {
+        upload_experts(device, weights, &experts, &array)?;
+    }
+    let shared = placed
+        .shared
+        .expect("reserve_mixture places the shared expert");
+    upload_network(
+        device,
+        weights,
+        &mixture.shared,
+        shared.gate_up,
+        shared.down,
+    )
+}
+
 /// Writes the weights of `layer`, whose attention heads have `head_length`
 /// elements, at the addresses of `placed`.
 fn upload_layer<Tr: Transport>(
@@ -712,12 +939,15 @@ fn upload_layer<Tr: Transport>(
         _ => unreachable!("reserve_layer keeps the kind of each token mixer"),
     }
     device.upload_slice(&layer.feed_forward_norm, placed.feed_forward_norm)?;
-    let FeedForward::Dense { gate_up, down } = placed.feed_forward else {
-        unreachable!("reserve_layer places dense feed-forward networks");
-    };
-    let network = dense_network(layer)?;
-    upload_product(device, weights, &[&network.gate, &network.up], gate_up)?;
-    upload_product(device, weights, &[&network.down], down)
+    match (&layer.feed_forward, &placed.feed_forward) {
+        (reference::FeedForwardNetwork::Dense(network), &FeedForward::Dense { gate_up, down }) => {
+            upload_network(device, weights, network, gate_up, down)
+        }
+        (reference::FeedForwardNetwork::Experts(mixture), FeedForward::Mixture(placed)) => {
+            upload_mixture(device, weights, mixture, placed)
+        }
+        _ => unreachable!("reserve_layer keeps the kind of each feed-forward network"),
+    }
 }
 
 /// Bytes of the ring and of the state matrices of one Gated DeltaNet layer,
@@ -747,8 +977,8 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
     /// [`DeviceError::Unsupported`] when the key and value lengths differ or
     /// a dimension of the model is not a multiple of [`DECODE_BLOCK`];
     /// [`DeviceError::Device`] for dimensions of the Gated DeltaNet layers
-    /// that et-llm does not support, and for allocation, transfer and launch
-    /// failures.
+    /// or of the mixtures of experts that et-llm does not support, and for
+    /// allocation, transfer and launch failures.
     pub fn upload(
         reference: &'a ReferenceModel,
         device: &'a Device<Tr>,
@@ -1022,7 +1252,9 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reference::tests::{experts_model, hybrid_model, load, one_layer_model};
+    use crate::reference::tests::{
+        experts_model, hybrid_model, load, one_layer_model, randomise_tensor,
+    };
     use et_llm::decoder::adjacent_products;
 
     #[test]
@@ -1057,14 +1289,127 @@ mod tests {
     }
 
     #[test]
-    fn refuses_a_mixture_of_experts() {
+    fn places_a_mixture_of_experts() {
         let model = load(experts_model()).unwrap();
+        let shape = decoder_shape(&model, 8).unwrap();
+        assert_eq!(shape.feed_forward_length, 0);
+        let mixture = shape.mixture.unwrap();
+        assert_eq!(
+            mixture,
+            MixtureShape {
+                experts: 4,
+                used: 2,
+                expert_length: 32,
+                shared_length: Some(48),
+            }
+        );
+        assert_eq!(mixture.router_rows(), 16);
+
+        let states = [[0x100, 0x200], [0x300, 0x400]];
+        let mut layout = WeightLayout::new(0x1000);
+        let placed = layout.reserve_model(MatrixStorage::default(), &model, 8, &states);
+        for layer in &placed.layers {
+            let FeedForward::Mixture(experts) = layer.feed_forward else {
+                panic!("the feed-forward network is a mixture of experts");
+            };
+            let shared = experts.shared.unwrap();
+            // In f16: the router of 16 rows, four gate and up matrices of 64
+            // rows, four down matrices of 16 rows of 32, then the shared
+            // expert.
+            let router = experts.router.address;
+            assert_eq!(router, layer.feed_forward_norm + 64);
+            assert_eq!(experts.gate_up.address, router + 512);
+            assert_eq!(experts.down.address, router + 512 + 4 * 2048);
+            assert_eq!(shared.gate_up.address, router + 512 + 4 * (2048 + 1024));
+            assert_eq!(shared.down.address, shared.gate_up.address + 2 * 1536);
+        }
+        let FeedForward::Mixture(MixtureLayer {
+            shared: Some(last), ..
+        }) = placed.layers[1].feed_forward
+        else {
+            panic!("the last layer has a shared expert");
+        };
+        assert_eq!(layout.base + layout.bytes, last.down.address + 1536);
+    }
+
+    #[test]
+    fn refuses_mixtures_that_differ_between_layers() {
+        let mut model = load(experts_model()).unwrap();
+        let reference::FeedForwardNetwork::Experts(mixture) =
+            &mut model.layers_mut()[1].feed_forward
+        else {
+            panic!("the feed-forward network is a mixture of experts");
+        };
+        mixture.used_count = 1;
         match decoder_shape(&model, 8) {
             Err(DeviceError::Unsupported(reason)) => {
-                assert!(reason.contains("mixture of experts"), "{reason}");
+                assert!(reason.contains("differ between layers"), "{reason}");
             }
             Err(error) => panic!("{error}"),
-            Ok(_) => panic!("the mixture of experts was accepted"),
+            Ok(_) => panic!("mixtures of different shapes were accepted"),
+        }
+    }
+
+    /// The packed experts and router hold the weights of the file, each
+    /// expert at its multiple of the stride.
+    #[test]
+    fn packs_a_mixture_of_experts() {
+        let mut bytes = experts_model().build();
+        let mut seed = 0;
+        let mut tensor = |suffix: &str| -> Vec<f32> {
+            seed += 1;
+            randomise_tensor(&mut bytes, &format!("blk.0.{suffix}.weight"), seed)
+                .into_iter()
+                .map(|value| value as f32)
+                .collect()
+        };
+        let mut router = tensor("ffn_gate_inp");
+        router.extend(tensor("ffn_gate_inp_shexp"));
+        let gates = tensor("ffn_gate_exps");
+        let ups = tensor("ffn_up_exps");
+        let downs = tensor("ffn_down_exps");
+
+        let model = ReferenceModel::load(ModelWeights::from_bytes(&bytes)).unwrap();
+        let weights = model.weights();
+        let reference::FeedForwardNetwork::Experts(mixture) = &model.layers()[0].feed_forward
+        else {
+            panic!("the feed-forward network is a mixture of experts");
+        };
+
+        router.resize(16 * 16, 0.0);
+        assert_eq!(
+            pack_router(weights, mixture, 16).unwrap(),
+            pack_f16_matrix(16, 16, &router).unwrap()
+        );
+
+        let packed_bytes = |rows: u32, cols: u32, values: &[f32]| -> Vec<u8> {
+            pack_f16_matrix(rows, cols, values)
+                .unwrap()
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect()
+        };
+        let (gate_up, down) = expert_matrices(mixture);
+        // A stride beyond the 2048 bytes of a gate and up matrix, so that the
+        // padding is seen.
+        let packed = pack_experts(weights, &gate_up, MatrixFormat::F16, 2112).unwrap();
+        assert_eq!(packed.len(), 4 * 2112);
+        for (expert, packed) in packed.as_chunks::<2112>().0.iter().enumerate() {
+            let range = expert * 32 * 16..(expert + 1) * 32 * 16;
+            let rows = [&gates[range.clone()], &ups[range]].concat();
+            assert_eq!(
+                packed[..2048],
+                packed_bytes(64, 16, &rows),
+                "expert {expert}"
+            );
+            assert_eq!(packed[2048..], [0; 64]);
+        }
+        // Beginning at the second expert, as a later transfer does.
+        let packed = pack_experts(weights, &down[1..], MatrixFormat::F16, 1024).unwrap();
+        for (index, packed) in packed.as_chunks::<1024>().0.iter().enumerate() {
+            let expert = index + 1;
+            let rows = &downs[expert * 16 * 32..(expert + 1) * 16 * 32];
+            assert_eq!(packed[..], packed_bytes(16, 32, rows), "expert {expert}");
         }
     }
 

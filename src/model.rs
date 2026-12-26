@@ -29,7 +29,12 @@ pub const HOST_ARCHITECTURES: &[&str] = &[
 ];
 
 /// Architectures that the device evaluates.
-pub const DEVICE_ARCHITECTURES: &[&str] = &["llama", "qwen2", QWEN35_ARCHITECTURE];
+pub const DEVICE_ARCHITECTURES: &[&str] = &[
+    "llama",
+    "qwen2",
+    QWEN35_ARCHITECTURE,
+    QWEN35MOE_ARCHITECTURE,
+];
 
 /// Bytes per element of the recurrent state, which is held in f32.
 pub const RECURRENT_STATE_ELEMENT_BYTES: u64 = 4;
@@ -695,7 +700,7 @@ mod tests {
             })
         );
         assert!(config.is_hybrid() && config.recurrent_layer_count() == 3);
-        assert!(config.is_host_architecture() && !config.is_device_architecture());
+        assert!(config.is_host_architecture() && config.is_device_architecture());
 
         let embedding = 256 * 4 * 2;
         let router = 256 * 256 * 4;

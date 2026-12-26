@@ -1035,15 +1035,19 @@ and one shared expert. Only routing is new after milestone 5. The ggml-org
 Q4_K_M file (20.5 GB) uses Q4_K, Q8_0 and F32 alone, which the device
 already handles; those of Unsloth would add Q5_K. Operators: et-llm 0.11.0.
 
-- [ ] Router: the product (256 x 2048), softmax over all experts, selection
-      of the largest 8 and renormalisation of their weights, on the device,
-      so that no phase of the program waits for the host.
-- [ ] Routed products: the gate and up, then the down products of the
+- [x] Router: the product (256 x 2048), selection of the 8 largest logits
+      and the softmax over them (equal to that over all experts,
+      renormalised), on the device, so that no phase of the program waits
+      for the host. Operator of et-llm, within tolerance on aifoundry3
+      (2026-12-26).
+- [x] Routed products: the gate and up, then the down products of the
       chosen experts, one phase each. The matrices of the experts are packed
       at a fixed stride, and the kernel derives their addresses from the
       routing at run time; the shapes are constant, so the division of work
       is not affected. The outputs are combined with the routing weights.
-- [ ] The shared expert, scaled by the sigmoid of its own gate.
+      Within tolerance on aifoundry3 (2026-12-26).
+- [x] The shared expert, scaled by the sigmoid of its own gate. Within
+      tolerance on aifoundry3 (2026-12-26).
 - [x] Host: architecture `qwen35moe` and a reference that evaluates the
       chosen experts from the mapped file, without conversion of the whole
       model (2026-12-26). Over 35 positions of the complete model its logits
@@ -1054,12 +1058,24 @@ already handles; those of Unsloth would add Q5_K. Operators: et-llm 0.11.0.
       much. The most probable token is the same at all 35 positions in all
       three evaluations, as are two greedy continuations of 60 tokens. The
       reference generates 8.0 tokens/s on the development host.
-- [ ] Upload of about 20 GB from a mapped file, without holding a second
-      packed copy in host memory. The memory of the aifoundry3 host is to be
-      checked first.
+- [ ] Upload of 20.2 GB from the mapped file, without a second packed copy
+      in host memory: the experts are packed and written in transfers of at
+      most 64 MB. The aifoundry3 host has 31 GB of memory, of which 26 GB
+      are available. Implemented with tests of the layout and the packing
+      (2026-12-26), against the et-llm of the repository
+      (`[patch.crates-io]`); not yet run on the device. The development host
+      packs 5.8 GB/s with the file in memory.
 - [x] `et-llama info` for experts.
-- [ ] Agreement of the device with the host reference; measured against the
-      ceiling of 22 tokens/s.
+- [ ] Agreement of the device with the host reference
+      (`qwen36_device_agrees_with_reference`, with an f32 cache); the rate,
+      against the ceiling of 22 tokens/s. A difference of rounding can change
+      the choice between experts of nearly equal logit. Over the 1800
+      selections of the test sequence the smallest margin is 1.1e-4 with an
+      f32 cache and 1.4e-5 with an f16 cache. Perturbations of the host
+      reference that reproduce the difference of the device from it for
+      Qwen3.5 0.8B changed no expert in three runs with an f32 cache, and one
+      expert in two of three runs with an f16 cache, which moved a logit by
+      0.52 and no greedy choice (2026-12-26).
 
 ### 7. Qwen 4: Qwen4-35B-A3B
 

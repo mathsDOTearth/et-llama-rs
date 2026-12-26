@@ -15,7 +15,8 @@
 //! - [`tokeniser`] encodes and decodes text with the model's vocabulary.
 //! - [`delta_net`] holds the recurrence of the Gated DeltaNet layers.
 //! - [`reference`](mod@reference) evaluates the model on the host in f32.
-//! - [`device`] evaluates the model on the device, with f16 weights.
+//! - [`device`] evaluates the model on the device, with quantised or f16
+//!   weights.
 
 pub mod delta_net;
 pub mod device;

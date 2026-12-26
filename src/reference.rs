@@ -456,6 +456,19 @@ impl MixtureOfExperts {
     }
 }
 
+/// The difference between the smallest of the `used_count` largest `logits`
+/// and the largest of the others; infinite when there are no others. Two
+/// evaluations whose logits differ by less than half of it choose the same
+/// experts.
+pub fn routing_margin(logits: &[f32], used_count: usize) -> f32 {
+    let mut descending = logits.to_vec();
+    descending.sort_by(|left, right| right.total_cmp(left));
+    match descending.get(used_count) {
+        Some(largest_unused) if used_count > 0 => descending[used_count - 1] - largest_unused,
+        _ => f32::INFINITY,
+    }
+}
+
 /// The `used_count` experts of largest logit, in descending order, and their
 /// weights: the softmax over the logits of all experts, divided by its sum
 /// over the chosen ones. Of experts of equal logit the first is chosen.
@@ -950,6 +963,7 @@ pub struct ReferenceSession<'model> {
     normalised: Vec<f32>,
     projected: Vec<f32>,
     logits: Vec<f32>,
+    smallest_routing_margin: f32,
 }
 
 impl<'model> ReferenceSession<'model> {
@@ -967,6 +981,7 @@ impl<'model> ReferenceSession<'model> {
             normalised: vec![0.0; model.embedding_length],
             projected: vec![0.0; model.embedding_length],
             logits: vec![0.0; model.vocabulary_size()],
+            smallest_routing_margin: f32::INFINITY,
         }
     }
 
@@ -978,6 +993,15 @@ impl<'model> ReferenceSession<'model> {
     /// Greatest number of positions of the sequence.
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// The smallest [`routing_margin`] of the mixtures of experts over the
+    /// positions evaluated so far; infinite for a model without mixtures.
+    /// Another implementation whose router logits differ by a comparable
+    /// amount may choose other experts, after which the two depart from each
+    /// other by more than rounding.
+    pub fn smallest_routing_margin(&self) -> f32 {
+        self.smallest_routing_margin
     }
 
     /// Evaluates `token` at the next position, extending the state, without
@@ -1054,7 +1078,8 @@ impl<'model> ReferenceSession<'model> {
                     model.transform(network, &self.normalised, &mut self.projected);
                 }
                 FeedForwardNetwork::Experts(mixture) => {
-                    model.mix_experts(mixture, &self.normalised, &mut self.projected);
+                    let margin = model.mix_experts(mixture, &self.normalised, &mut self.projected);
+                    self.smallest_routing_margin = self.smallest_routing_margin.min(margin);
                 }
             }
             add_in_place(&mut self.residual, &self.projected);
@@ -1090,9 +1115,18 @@ impl ReferenceModel {
     /// Mixture of experts: the outputs of the routed experts chosen for the
     /// token, combined with their routing weights, and that of the shared
     /// expert, scaled by its gate. The other experts are not read.
-    fn mix_experts(&self, mixture: &MixtureOfExperts, input: &[f32], output: &mut [f32]) {
-        let mut logits = self.project(&mixture.router, input);
-        let shared_gate = sigmoid(self.project(&mixture.shared_gate, input)[0]);
+    ///
+    /// Returns the [`routing_margin`] of the choice.
+    fn mix_experts(&self, mixture: &MixtureOfExperts, input: &[f32], output: &mut [f32]) -> f32 {
+        // The device computes the router and the gate of the shared expert as
+        // one product.
+        let selection = [&mixture.router, &mixture.shared_gate];
+        let mut logits = vec![0.0; mixture.router.output_length];
+        let mut shared_logit = [0.0];
+        self.multiply(&mixture.router, &selection, input, &mut logits);
+        self.multiply(&mixture.shared_gate, &selection, input, &mut shared_logit);
+        let shared_gate = sigmoid(shared_logit[0]);
+        let margin = routing_margin(&logits, mixture.used_count);
         let mut contribution = vec![0.0; output.len()];
         output.fill(0.0);
         let routed = route_experts(&mut logits, mixture.used_count)
@@ -1104,6 +1138,7 @@ impl ReferenceModel {
                 *out += weight * x;
             }
         }
+        margin
     }
 
     /// Causal grouped-query attention of the token at `position`, whose
@@ -1420,7 +1455,7 @@ pub(crate) mod tests {
 
     /// Replaces the data of the F32 tensor `name` of the file `bytes` by
     /// pseudo-random values in [-0.5, 0.5), which are returned.
-    fn randomise_tensor(bytes: &mut [u8], name: &str, seed: u64) -> Vec<f64> {
+    pub(crate) fn randomise_tensor(bytes: &mut [u8], name: &str, seed: u64) -> Vec<f64> {
         let file = crate::gguf::tests::parse(bytes).unwrap();
         let info = file.tensor(name).unwrap();
         let start = (file.data_offset + info.offset) as usize;
@@ -1510,6 +1545,13 @@ pub(crate) mod tests {
 
         let mut session = model.session(2);
         assert!(session.evaluate_with_logits(1).is_ok());
+    }
+
+    #[test]
+    fn measures_the_routing_margin() {
+        assert_eq!(routing_margin(&[1.0, 4.0, 3.5, 2.0], 2), 1.5);
+        assert_eq!(routing_margin(&[1.0, 4.0, 4.0], 1), 0.0);
+        assert_eq!(routing_margin(&[1.0, 4.0], 2), f32::INFINITY);
     }
 
     #[test]

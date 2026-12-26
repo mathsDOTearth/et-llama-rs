@@ -898,6 +898,13 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         let timings = generate(&mut lockstep, &tokeniser, options, &prompt_tokens)?;
         report_timings(&timings);
         lockstep.comparison.report();
+        let margin = lockstep.host.smallest_routing_margin();
+        if margin.is_finite() {
+            eprintln!(
+                "compare: smallest margin between a chosen and an unchosen expert {margin:.2e} \
+                 (router logits)"
+            );
+        }
     } else {
         let timings = generate(&mut device_model, &tokeniser, options, &prompt_tokens)?;
         report_timings(&timings);

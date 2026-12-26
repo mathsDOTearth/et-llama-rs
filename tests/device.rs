@@ -11,6 +11,8 @@
 //!   gated-attention layers are then checked;
 //! - `ET_LLAMA_QWEN35_4B`: `Qwen3.5-4B-Q8_0.gguf`, whose value heads share key
 //!   heads in pairs;
+//! - `ET_LLAMA_QWEN36`: `Qwen3.6-35B-A3B-Q4_K_M.gguf`, whose mixtures of
+//!   experts are then checked (20.2 GB of device memory);
 //! - `ET_LLAMA_DECODE_KERNEL`: the `decode-rs` image of et-llm-k-rs, built
 //!   with `cargo build --release` in `et-llm-k-rs`;
 //! - `ET_LLAMA_DEVICE`: the device index (default 0).
@@ -19,6 +21,7 @@
 //! ET_LLAMA_QWEN2=~/models/qwen2.5-0.5b-instruct-q8_0.gguf \
 //! ET_LLAMA_QWEN35=~/models/Qwen3.5-0.8B-Q8_0.gguf \
 //! ET_LLAMA_QWEN35_4B=~/models/Qwen3.5-4B-Q8_0.gguf \
+//! ET_LLAMA_QWEN36=~/models/Qwen3.6-35B-A3B-Q4_K_M.gguf \
 //! ET_LLAMA_DECODE_KERNEL=../et-rs/et-llm-k-rs/target/riscv64imac-unknown-none-elf/release/decode-rs \
 //!     cargo test --release --test device -- --nocapture --test-threads 1
 //! ```
@@ -77,6 +80,35 @@ fn qwen2_reference_with_f16_weights_generates() {
     assert!(text.starts_with(" Paris."), "{text:?}");
 }
 
+/// Placement of a model on the device, with the schedules under which it is
+/// then evaluated.
+struct Configuration {
+    storage: MatrixStorage,
+    cache_format: KvCacheFormat,
+    schedules: &'static [DecodeSchedule],
+}
+
+const QUANTISED: Configuration = Configuration {
+    storage: MatrixStorage::QuantisedWherePossible,
+    cache_format: KvCacheFormat::F32,
+    schedules: &[DecodeSchedule::Program, DecodeSchedule::Launches],
+};
+
+/// Each kind of weight storage and of cache.
+const EVERY_CONFIGURATION: &[Configuration] = &[
+    QUANTISED,
+    Configuration {
+        storage: MatrixStorage::F16,
+        cache_format: KvCacheFormat::F32,
+        schedules: &[DecodeSchedule::Program],
+    },
+    Configuration {
+        storage: MatrixStorage::QuantisedWherePossible,
+        cache_format: KvCacheFormat::F16,
+        schedules: &[DecodeSchedule::Program],
+    },
+];
+
 /// A prompt and the beginning of its greedy continuation.
 struct Continuation {
     prompt: &'static str,
@@ -91,6 +123,7 @@ fn qwen2_device_agrees_with_reference() {
             prompt: "The capital of France is",
             text: " Paris.",
         },
+        EVERY_CONFIGURATION,
     );
 }
 
@@ -102,6 +135,7 @@ fn qwen35_device_agrees_with_reference() {
             prompt: "The Fibonacci sequence begins 0, 1, 1, 2, 3, 5,",
             text: " 8, 13, 21",
         },
+        EVERY_CONFIGURATION,
     );
 }
 
@@ -114,19 +148,43 @@ fn qwen35_4b_device_agrees_with_reference() {
             prompt: "The Fibonacci sequence begins 0, 1, 1, 2, 3, 5,",
             text: " 8, 13, 21",
         },
+        EVERY_CONFIGURATION,
     );
 }
 
-/// The device and the host reference, with the weights rounded as the
-/// device holds them, evaluate the same tokens; their logits must agree
-/// closely and their greedy choices must agree wherever the host's choice is
-/// not a near tie. The device evaluates the sequence with the Q8_0 matrices
-/// kept in Q8_0, under each schedule, with every matrix converted to f16,
-/// under the program schedule, and with the Q8_0 matrices and an f16
-/// key/value cache (rounded identically in the reference), under the program
-/// schedule. The second schedule evaluates a second sequence on the same
-/// model, which must not depend on the recurrent state left by the first.
-fn device_agrees_with_reference(model_variable: &str, continuation: &Continuation) {
+/// The mixture of experts, with the quantised weights and an f32 cache only.
+///
+/// The allocator of the device does not free, and two copies of the weights
+/// exceed its memory, as does one in f16. With an f16 cache the rounding of
+/// the cache would moreover decide the choice between experts of nearly equal
+/// logit. On this sequence the host reference, its products perturbed so that
+/// its logits change as much as those of the device differ, chose another
+/// expert in two of three runs with an f16 cache (smallest margin 1.4e-5),
+/// which changed a logit by 0.52 but no greedy choice, and in none with an
+/// f32 cache (smallest margin 1.1e-4), whose logits changed by 2.4e-5.
+#[test]
+fn qwen36_device_agrees_with_reference() {
+    device_agrees_with_reference(
+        "ET_LLAMA_QWEN36",
+        &Continuation {
+            prompt: "The Fibonacci sequence begins 0, 1, 1, 2, 3, 5,",
+            text: " 8, 13, 21",
+        },
+        &[QUANTISED],
+    );
+}
+
+/// The device and the host reference, with the weights and the key/value
+/// cache rounded as the device holds them, evaluate the same tokens in each
+/// of `configurations`; their logits must agree closely and their greedy
+/// choices must agree wherever the host's choice is not a near tie. A second
+/// schedule evaluates a second sequence on the same model, which must not
+/// depend on the recurrent state left by the first.
+fn device_agrees_with_reference(
+    model_variable: &str,
+    continuation: &Continuation,
+    configurations: &[Configuration],
+) {
     let (Some(model_path), Some(kernel_path)) =
         (variable(model_variable), variable("ET_LLAMA_DECODE_KERNEL"))
     else {
@@ -147,26 +205,16 @@ fn device_agrees_with_reference(model_variable: &str, continuation: &Continuatio
         .min(63);
 
     let generate_count = 24;
-    for (storage, rounding, cache_format, schedules) in [
-        (
-            MatrixStorage::QuantisedWherePossible,
-            WeightRounding::F16ExceptQuantised,
-            KvCacheFormat::F32,
-            &[DecodeSchedule::Program, DecodeSchedule::Launches][..],
-        ),
-        (
-            MatrixStorage::F16,
-            WeightRounding::F16,
-            KvCacheFormat::F32,
-            &[DecodeSchedule::Program][..],
-        ),
-        (
-            MatrixStorage::QuantisedWherePossible,
-            WeightRounding::F16ExceptQuantised,
-            KvCacheFormat::F16,
-            &[DecodeSchedule::Program][..],
-        ),
-    ] {
+    for &Configuration {
+        storage,
+        cache_format,
+        schedules,
+    } in configurations
+    {
+        let rounding = match storage {
+            MatrixStorage::QuantisedWherePossible => WeightRounding::F16ExceptQuantised,
+            MatrixStorage::F16 => WeightRounding::F16,
+        };
         let (model, tokeniser) = load(&model_path, rounding);
         let model = model.with_cache_format(cache_format);
         let prompt = tokeniser.encode(continuation.prompt, true, false);
@@ -293,6 +341,10 @@ fn check_agreement<Tr: et_soc1::transport::Transport>(
     let text = tokeniser.decode(&generated);
     eprintln!("device continuation: {text:?}");
     eprintln!("largest logit difference: {largest_difference}");
+    let routing_margin = on_host.smallest_routing_margin();
+    if routing_margin.is_finite() {
+        eprintln!("smallest routing margin: {routing_margin}");
+    }
     let profile = on_device.profile().expect("profile reads");
     eprintln!(
         "device: {} launches, {} cycles, {} program phases over {} positions",

@@ -31,12 +31,13 @@ agreement with the host reference and through it with llama.cpp.
 runs the tokeniser; `et-llama generate` runs the model on the device, with
 its Q8_0, Q4_K and Q6_K matrices used as stored and its other weights
 converted to f16 at load time, or with `--cpu` an f32 forward pass on the
-host. Both accept models of the Llama, Qwen2 and Qwen3.5 (`qwen35`)
-architectures stored as F32, F16, BF16, Q8_0, Q4_K or Q6_K; the host
-reference also evaluates the mixture of experts of Qwen3.6 (`qwen35moe`),
-which the device path does not yet support. The device path requires every
-model dimension (width, head dimension, feed-forward length, vocabulary, and
-the value heads of recurrent layers) to be a multiple of 16.
+host. Both accept models of the Llama, Qwen2, Qwen3.5 (`qwen35`) and Qwen3.6
+mixture-of-experts (`qwen35moe`) architectures stored as F32, F16, BF16,
+Q8_0, Q4_K or Q6_K. The device path requires every model dimension (width,
+head dimension, feed-forward length, that of an expert included, vocabulary,
+and the value heads of recurrent layers) to be a multiple of 16. The device
+path of the mixture of experts has passed its host-side tests and has yet to
+be run on the device.
 
 ## Building
 
@@ -134,7 +135,11 @@ the clock, so cycles do not convert to time at the boot frequency.
 the device holds them (quantised products exactly, the others rounded to
 f16), and reports
 how many greedy choices agree and the largest difference between the
-logits. Each token is decoded by one launch of the
+logits. For a mixture of experts it also reports the smallest margin by which
+an expert was chosen before another: where the margin is comparable with the
+rounding of the router logits, which an f16 cache raises, the two may choose
+different experts and their logits then differ by more than rounding
+(`--kv-cache f32` makes this less likely). Each token is decoded by one launch of the
 `PROGRAM` operator, which runs every operator of the step with a device-wide
 barrier between them; `--launches` launches each operator separately
 instead, for comparison. `--prefetch-lead` has each matrix-vector
@@ -180,12 +185,13 @@ ET_LLAMA_LLAMA31_8B=~/models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf \
 ```
 
 The tests in `tests/device.rs` compare the device with the host reference on
-Qwen2.5 0.5B and Qwen3.5 0.8B and 4B, given the models and the `decode-rs` image:
+Qwen2.5 0.5B, Qwen3.5 0.8B and 4B and Qwen3.6 35B-A3B, given the models and the `decode-rs` image:
 
 ```bash
 ET_LLAMA_QWEN2=~/models/qwen2.5-0.5b-instruct-q8_0.gguf \
 ET_LLAMA_QWEN35=~/models/Qwen3.5-0.8B-Q8_0.gguf \
 ET_LLAMA_QWEN35_4B=~/models/Qwen3.5-4B-Q8_0.gguf \
+ET_LLAMA_QWEN36=~/models/Qwen3.6-35B-A3B-Q4_K_M.gguf \
 ET_LLAMA_DECODE_KERNEL=../et-rs/et-llm-k-rs/target/riscv64imac-unknown-none-elf/release/decode-rs \
     cargo test --release --test device -- --nocapture --test-threads 1
 ```
