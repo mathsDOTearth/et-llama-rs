@@ -16,9 +16,13 @@
 //! the delta rule and the output gate). In a model with mixtures of experts
 //! the router and the selection of the experts precede the gate/up products,
 //! which, like the down products, are computed for the chosen experts and the
-//! shared expert, and the outputs are added with the routing weights. The
-//! embedding of each token is converted on the host and written to the
-//! residual stream, and the logits are read back to the host.
+//! shared expert, and the outputs are added with the routing weights. In a
+//! model with hyper-connections (Qwen 4) a mixer of the residual streams
+//! takes the place of each normalisation, and one layer begins with the
+//! injection of an n-gram embedding. The embedding of each token is converted
+//! on the host and written to every residual stream, the rows of the n-gram
+//! table that the token selects are converted likewise and written beside it,
+//! and the logits are read back to the host.
 //!
 //! By default the operators of a token run as the phases of one program
 //! ([`DecodeSchedule::Program`]), separated by device-wide barriers, rather
@@ -56,7 +60,16 @@
 //! The gate and up matrices of all the experts of a mixture share one format,
 //! as do their down matrices, since the device addresses each kind as an array
 //! of constant stride. The rows of the router and the gate of the shared
-//! expert form one matrix, always in f16.
+//! expert form one matrix, always in f16. The bottleneck of a stream mixer
+//! and the logits of the weights of the streams form one product, followed by
+//! rows of zeros up to a whole block of rows.
+//!
+//! # Context
+//!
+//! The indexer of sparse attention is not evaluated. A model that has one is
+//! limited to the context in which its attention reads every earlier token
+//! ([`ModelConfig::device_context_length`](crate::model::ModelConfig::device_context_length)),
+//! where the result does not depend on the indexer.
 //!
 //! # Memory
 //!
@@ -64,8 +77,10 @@
 //! the device caches once after upload: the operators read weights without
 //! invalidating them. The caches, the activations and the attention workspace
 //! are allocated after it, and the recurrent state of the Gated DeltaNet
-//! layers (the latest projections and the state matrices), in one region that
-//! is likewise evicted once. The allocator of [`Device`] does not free, so a
+//! layers (the latest projections and the state matrices) and of the n-gram
+//! injection (its latest gated values), in one region that is likewise
+//! evicted once. The table of the n-gram embedding remains in the mapped file
+//! on the host. The allocator of [`Device`] does not free, so a
 //! model occupies its memory for the lifetime of the device handle.
 
 use std::fmt;
@@ -78,14 +93,15 @@ use et_llm::decode::{
 };
 use et_llm::decoder::{
     AttentionLayer, DecodeSchedule, Decoder, DecoderLayer, DecoderShape, DecoderWeights,
-    DeltaNetLayer, DeltaNetShape, FeedForward, MixtureLayer, MixtureShape, SharedExpert,
-    StepPhaseTotal, TokenMixer,
+    DeltaNetLayer, DeltaNetShape, FeedForward, MixtureLayer, MixtureShape, NgramInjection,
+    NgramShape, ResidualInput, SharedExpert, StepPhaseTotal, StreamMixer, StreamShape, TokenMixer,
 };
 use et_soc1::transport::Transport;
 use et_soc1::{Device, DeviceRegion, LoadedKernel};
 use rayon::prelude::*;
 
 use crate::quantisation::HostFormat;
+use crate::reference::qwen4::{self, NgramEmbedding};
 use crate::reference::{self, ReferenceError, ReferenceModel};
 use crate::weights::{Matrix, ModelWeights, shared_quantised_format};
 
@@ -192,6 +208,12 @@ impl RowSelection {
         }
     }
 
+    /// Every row of a matrix of `rows` rows, then rows beyond its end, which
+    /// are packed as zeros, up to a multiple of [`DECODE_BLOCK`].
+    fn padded(rows: usize) -> Self {
+        Self::all(rows.next_multiple_of(DECODE_BLOCK as usize))
+    }
+
     /// The rows of the queries and those of the output gate in the query
     /// matrix of a gated attention, of `rows` rows, whose heads are each
     /// `head_length` rows of queries followed by as many of the gate.
@@ -267,7 +289,15 @@ fn projection_bias(attention: &reference::Attention, head_length: usize) -> Opti
 /// Device addresses of the sequence state of one layer: of the key and value
 /// caches of an attention, or of the ring and the state matrices of a Gated
 /// DeltaNet.
-type SequenceState = [u64; 2];
+type LayerState = [u64; 2];
+
+/// Device addresses of the state of a sequence.
+struct SequenceState {
+    /// The state of each layer.
+    layers: Vec<LayerState>,
+    /// The ring of the n-gram injection; unused in a model without one.
+    ngram_ring: u64,
+}
 
 /// Placement of tensors in the weight region, each aligned to
 /// [`TENSOR_ALIGNMENT`].
@@ -334,17 +364,68 @@ impl WeightLayout {
         placed
     }
 
-    /// Reserves the weights of `layer`, whose attention heads have
-    /// `head_length` elements and whose sequence state is at `state`.
+    /// Reserves the weights with which one part of a model reads the residual:
+    /// `norm` and, in a model with hyper-connections, the matrices of `mixer`.
+    fn reserve_input(
+        &mut self,
+        storage: MatrixStorage,
+        norm: &[f32],
+        mixer: Option<&qwen4::StreamMixer>,
+    ) -> ResidualInput {
+        let norm = self.reserve_vector(norm.len());
+        let Some(mixer) = mixer else {
+            return ResidualInput::Norm(norm);
+        };
+        let down = down_matrices(mixer);
+        let down_rows: usize = down.iter().map(|matrix| matrix.output_length).sum();
+        ResidualInput::Streams(StreamMixer {
+            norm,
+            down: self.reserve_matrix(
+                storage.format(&down),
+                RowSelection::padded(down_rows).count,
+                mixer.down.input_length,
+            ),
+            up: self.reserve_product(storage, &[&mixer.up]),
+        })
+    }
+
+    /// Reserves the weights of `ngram`, whose ring is at `ring`.
+    fn reserve_injection(
+        &mut self,
+        storage: MatrixStorage,
+        ngram: &NgramEmbedding,
+        ring: u64,
+    ) -> NgramInjection {
+        let projections = [&ngram.key, &ngram.value]
+            .map(|matrix| (storage.format(&[matrix]), matrix.output_length));
+        let placed = self.reserve_runs(&projections, ngram.key.input_length);
+        NgramInjection {
+            key: placed[0],
+            value: placed[1],
+            key_norm: self.reserve_vector(ngram.key_norm.len()),
+            query_norm: self.reserve_vector(ngram.query_norm.len()),
+            convolution_norm: self.reserve_vector(ngram.convolution_norm.len()),
+            convolution: self.reserve_vector(ngram.convolution.len()),
+            ring,
+        }
+    }
+
+    /// Reserves the weights of layer `index` of `reference`, whose sequence
+    /// state is that of the layer in `state`.
     fn reserve_layer(
         &mut self,
         storage: MatrixStorage,
-        layer: &reference::Layer,
-        head_length: usize,
-        state: SequenceState,
+        reference: &ReferenceModel,
+        index: usize,
+        state: &SequenceState,
     ) -> DecoderLayer {
-        let embedding_length = layer.mixer_norm.len();
-        let mixer_norm = self.reserve_vector(embedding_length);
+        let layer = &reference.layers()[index];
+        let embedding_length = reference.config().embedding_length as usize;
+        let head_length = reference.config().key_length as usize;
+        let injection = injection_at(reference, index)
+            .map(|ngram| self.reserve_injection(storage, ngram, state.ngram_ring));
+        let mixer_input =
+            self.reserve_input(storage, &layer.mixer_norm, layer.mixer_streams.as_ref());
         let mixer = match &layer.mixer {
             reference::TokenMixer::Attention(attention) => {
                 let (queries, gates) = query_rows(attention, head_length);
@@ -362,7 +443,7 @@ impl WeightLayout {
                 ];
                 projections.extend(gates.map(|gates| (query_format, gates.count)));
                 let placed = self.reserve_runs(&projections, embedding_length);
-                let [key_cache, value_cache] = state;
+                let [key_cache, value_cache] = state.layers[index];
                 TokenMixer::Attention(AttentionLayer {
                     query: placed[0],
                     key: placed[1],
@@ -392,7 +473,7 @@ impl WeightLayout {
                 ]
                 .map(|matrix| (storage.format(&[matrix]), matrix.output_length));
                 let placed = self.reserve_runs(&projections, embedding_length);
-                let [ring, state] = state;
+                let [ring, state] = state.layers[index];
                 TokenMixer::DeltaNet(DeltaNetLayer {
                     qkv: placed[0],
                     gate: placed[1],
@@ -409,9 +490,14 @@ impl WeightLayout {
             }
         };
         DecoderLayer {
-            mixer_norm,
+            injection,
+            mixer_input,
             mixer,
-            feed_forward_norm: self.reserve_vector(layer.feed_forward_norm.len()),
+            feed_forward_input: self.reserve_input(
+                storage,
+                &layer.feed_forward_norm,
+                layer.feed_forward_streams.as_ref(),
+            ),
             feed_forward: match &layer.feed_forward {
                 reference::FeedForwardNetwork::Dense(network) => {
                     let [gate_up, down] = self.reserve_network(storage, network);
@@ -489,28 +575,28 @@ impl WeightLayout {
     }
 
     /// Reserves every weight of `reference` and a rotary table of
-    /// `rope_elements` elements; `states` holds the sequence state of each
-    /// layer.
+    /// `rope_elements` elements; `state` holds the addresses of the sequence
+    /// state.
     fn reserve_model(
         &mut self,
         storage: MatrixStorage,
         reference: &ReferenceModel,
         rope_elements: usize,
-        states: &[SequenceState],
+        state: &SequenceState,
     ) -> DecoderWeights {
-        let head_length = reference.config().key_length as usize;
         DecoderWeights {
             rope_table: DeviceRegion {
                 addr: self.reserve_vector(rope_elements),
                 size: rope_elements as u64 * 4,
             },
-            output_norm: self.reserve_vector(reference.output_norm().len()),
+            output_input: self.reserve_input(
+                storage,
+                reference.output_norm(),
+                reference.output_streams(),
+            ),
             output: self.reserve_product(storage, &[reference.output()]),
-            layers: reference
-                .layers()
-                .iter()
-                .zip(states)
-                .map(|(layer, &state)| self.reserve_layer(storage, layer, head_length, state))
+            layers: (0..reference.layers().len())
+                .map(|index| self.reserve_layer(storage, reference, index, state))
                 .collect(),
         }
     }
@@ -527,8 +613,32 @@ pub struct DeviceModel<'a, Tr: Transport> {
     recurrent_state_bytes: u64,
     capacity: usize,
     position: usize,
+    /// The most recent tokens, the latest last, as far as the n-gram embedding
+    /// of the next one depends on them.
+    preceding_tokens: Vec<u32>,
+    /// The embedding of the current token, once for each residual stream.
     embedding: Vec<f32>,
+    /// The n-gram embedding of the current token; empty in a model without
+    /// one.
+    ngram_embedding: Vec<f32>,
     logits: Vec<f32>,
+}
+
+/// The matrices of the product of the normalised streams in `mixer`: the
+/// bottleneck and, for a part of a layer, the logits of the weights with which
+/// its output is added to the streams.
+fn down_matrices(mixer: &qwen4::StreamMixer) -> Vec<&Matrix> {
+    [Some(&mixer.down), mixer.inject.as_ref()]
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// The n-gram embedding of `reference` if it enters at layer `index`.
+fn injection_at(reference: &ReferenceModel, index: usize) -> Option<&NgramEmbedding> {
+    reference
+        .ngram()
+        .filter(|ngram| ngram.shape.layer == index as u64)
 }
 
 /// [`MixtureShape::gate_up_array`] or [`MixtureShape::down_array`].
@@ -621,6 +731,13 @@ fn decoder_shape(reference: &ReferenceModel, capacity: usize) -> Result<DecoderS
             config.head_count, config.kv_head_count
         )));
     }
+    let greatest_context = config.device_context_length();
+    if config.indexer.is_some() && capacity as u64 > greatest_context {
+        return Err(DeviceError::Unsupported(format!(
+            "a context of {capacity} tokens, since sparse attention over more than \
+             {greatest_context} requires the indexer"
+        )));
+    }
     let embedding_length = whole_blocks("embedding length", config.embedding_length as usize)?;
     let head_dim = whole_blocks("head dimension", config.key_length as usize)?;
     let (feed_forward_length, mixture) = feed_forward_shape(reference.layers())?;
@@ -641,6 +758,9 @@ fn decoder_shape(reference: &ReferenceModel, capacity: usize) -> Result<DecoderS
         reference::RopeStyle::Interleaved => RopeStyle::Interleaved,
         reference::RopeStyle::Halves => RopeStyle::Halves,
     };
+    let sigmoid_gate = reference.layers().iter().any(|layer| {
+        matches!(&layer.mixer, reference::TokenMixer::DeltaNet(delta_net) if delta_net.sigmoid_gate)
+    });
     let delta_net = config.recurrent.as_ref().map(|recurrent| {
         let shape = &recurrent.shape;
         DeltaNetShape {
@@ -651,9 +771,28 @@ fn decoder_shape(reference: &ReferenceModel, capacity: usize) -> Result<DecoderS
             },
             convolution_length: shape.convolution_length as u32,
             epsilon: reference.rms_norm_epsilon(),
-            gate_activation: GateActivation::Silu,
+            gate_activation: if sigmoid_gate {
+                GateActivation::Sigmoid
+            } else {
+                GateActivation::Silu
+            },
         }
     });
+    let streams = match &config.hyper_connections {
+        None => None,
+        Some(shape) => Some(StreamShape {
+            count: shape.stream_count as u32,
+            rank: whole_blocks("rank of the stream mixers", shape.rank as usize)?,
+        }),
+    };
+    let ngram = match reference.ngram().map(|ngram| &ngram.shape) {
+        None => None,
+        Some(shape) => Some(NgramShape {
+            input_length: whole_blocks("n-gram embedding length", shape.embedding_length())?,
+            kernel_length: shape.convolution_length as u32,
+            dilation: shape.ngram_length() as u32,
+        }),
+    };
     let shape = DecoderShape {
         heads,
         embedding_length,
@@ -665,6 +804,8 @@ fn decoder_shape(reference: &ReferenceModel, capacity: usize) -> Result<DecoderS
         attention_scale: 1.0 / (head_dim as f32).sqrt(),
         delta_net,
         mixture,
+        streams,
+        ngram,
     };
     shape.validate()?;
     Ok(shape)
@@ -685,7 +826,8 @@ fn whole_blocks(name: &str, value: usize) -> Result<u32, DeviceError> {
 /// The [`DECODE_BLOCK`] rows of `matrix` that `rows` selects from its row
 /// `first_row`, in the layout of `format`: as stored, rearranged by the
 /// packing function of the format, for a quantised format, which is that of
-/// the matrix, or converted to f16.
+/// the matrix, or converted to f16. Rows beyond the end of the matrix are
+/// zero, which every format represents by zero bytes.
 fn pack_block(
     weights: &ModelWeights,
     matrix: &Matrix,
@@ -700,7 +842,9 @@ fn pack_block(
         MatrixFormat::F16 => {
             let mut values = vec![0.0_f32; block * cols];
             for (row, row_values) in block_rows.zip(values.chunks_exact_mut(cols)) {
-                matrix.dequantise_row(weights, row, row_values);
+                if row < matrix.output_length {
+                    matrix.dequantise_row(weights, row, row_values);
+                }
             }
             let words = pack_f16_matrix(DECODE_BLOCK, cols as u32, &values)?;
             return Ok(words.iter().flat_map(|word| word.to_le_bytes()).collect());
@@ -710,14 +854,19 @@ fn pack_block(
         MatrixFormat::Q6_K => pack_q6_k_matrix,
         other => unreachable!("MatrixStorage::format chooses no {other:?} matrices"),
     };
-    let tensor: Vec<u8> = block_rows
-        .flat_map(|row| matrix.row(weights, row).iter().copied())
-        .collect();
+    let row_bytes = matrix.row(weights, 0).len();
+    let mut tensor = vec![0_u8; block * row_bytes];
+    for (row, bytes) in block_rows.zip(tensor.chunks_exact_mut(row_bytes)) {
+        if row < matrix.output_length {
+            bytes.copy_from_slice(matrix.row(weights, row));
+        }
+    }
     pack(DECODE_BLOCK, cols as u32, &tensor)
 }
 
 /// Writes the rows of `matrix` that `rows` selects, a multiple of
-/// [`DECODE_BLOCK`], at `destination`, in its format. Every layout places
+/// [`DECODE_BLOCK`], at `destination`, in its format, those beyond the end of
+/// the matrix as zeros. Every layout places
 /// each group of [`DECODE_BLOCK`] rows contiguously, so that matrices written
 /// one after another form the packed concatenation.
 fn upload_rows<Tr: Transport>(
@@ -749,15 +898,17 @@ fn upload_rows<Tr: Transport>(
 }
 
 /// Writes the concatenation of `matrices`, which share one column count, at
-/// `destination`.
+/// `destination`, the last followed by rows of zeros up to a multiple of
+/// [`DECODE_BLOCK`]; the others have whole blocks of rows.
 fn upload_product<Tr: Transport>(
     device: &Device<Tr>,
     weights: &ModelWeights,
     matrices: &[&Matrix],
     destination: DeviceMatrix,
 ) -> Result<(), DeviceError> {
-    let mut first_row = 0;
+    let mut first_row = 0_usize;
     for matrix in matrices {
+        debug_assert!(first_row.is_multiple_of(DECODE_BLOCK as usize));
         let offset = destination
             .format
             .matrix_bytes(first_row as u32, matrix.input_length as u32);
@@ -765,7 +916,7 @@ fn upload_product<Tr: Transport>(
             device,
             weights,
             matrix,
-            RowSelection::all(matrix.output_length),
+            RowSelection::padded(matrix.output_length),
             destination.offset(offset),
         )?;
         first_row += matrix.output_length;
@@ -884,16 +1035,69 @@ fn upload_mixture<Tr: Transport>(
     )
 }
 
-/// Writes the weights of `layer`, whose attention heads have `head_length`
-/// elements, at the addresses of `placed`.
-fn upload_layer<Tr: Transport>(
+/// Writes `norm` and the matrices of `mixer`, given as for
+/// [`WeightLayout::reserve_input`], at the addresses of `placed`.
+fn upload_input<Tr: Transport>(
     device: &Device<Tr>,
     weights: &ModelWeights,
-    layer: &reference::Layer,
-    head_length: usize,
+    norm: &[f32],
+    mixer: Option<&qwen4::StreamMixer>,
+    placed: &ResidualInput,
+) -> Result<(), DeviceError> {
+    match (mixer, placed) {
+        (None, &ResidualInput::Norm(address)) => Ok(device.upload_slice(norm, address)?),
+        (Some(mixer), ResidualInput::Streams(placed)) => {
+            device.upload_slice(norm, placed.norm)?;
+            upload_product(device, weights, &down_matrices(mixer), placed.down)?;
+            upload_product(device, weights, &[&mixer.up], placed.up)
+        }
+        _ => unreachable!("reserve_input keeps the kind of the residual"),
+    }
+}
+
+/// Writes the weights of `ngram` at the addresses of `placed`.
+fn upload_injection<Tr: Transport>(
+    device: &Device<Tr>,
+    weights: &ModelWeights,
+    ngram: &NgramEmbedding,
+    placed: &NgramInjection,
+) -> Result<(), DeviceError> {
+    upload_product(device, weights, &[&ngram.key], placed.key)?;
+    upload_product(device, weights, &[&ngram.value], placed.value)?;
+    let convolution =
+        pack_convolution_kernel(&ngram.convolution, ngram.shape.convolution_length as u32)?;
+    for (vector, address) in [
+        (&ngram.key_norm, placed.key_norm),
+        (&ngram.query_norm, placed.query_norm),
+        (&ngram.convolution_norm, placed.convolution_norm),
+        (&convolution, placed.convolution),
+    ] {
+        device.upload_slice(vector, address)?;
+    }
+    Ok(())
+}
+
+/// Writes the weights of layer `index` of `reference` at the addresses of
+/// `placed`.
+fn upload_layer<Tr: Transport>(
+    device: &Device<Tr>,
+    reference: &ReferenceModel,
+    index: usize,
     placed: &DecoderLayer,
 ) -> Result<(), DeviceError> {
-    device.upload_slice(&layer.mixer_norm, placed.mixer_norm)?;
+    let weights = reference.weights();
+    let layer = &reference.layers()[index];
+    let head_length = reference.config().key_length as usize;
+    if let (Some(ngram), Some(placed)) = (injection_at(reference, index), &placed.injection) {
+        upload_injection(device, weights, ngram, placed)?;
+    }
+    upload_input(
+        device,
+        weights,
+        &layer.mixer_norm,
+        layer.mixer_streams.as_ref(),
+        &placed.mixer_input,
+    )?;
     match (&layer.mixer, &placed.mixer) {
         (reference::TokenMixer::Attention(attention), TokenMixer::Attention(placed)) => {
             let (queries, gates) = query_rows(attention, head_length);
@@ -944,7 +1148,13 @@ fn upload_layer<Tr: Transport>(
         }
         _ => unreachable!("reserve_layer keeps the kind of each token mixer"),
     }
-    device.upload_slice(&layer.feed_forward_norm, placed.feed_forward_norm)?;
+    upload_input(
+        device,
+        weights,
+        &layer.feed_forward_norm,
+        layer.feed_forward_streams.as_ref(),
+        &placed.feed_forward_input,
+    )?;
     match (&layer.feed_forward, &placed.feed_forward) {
         (reference::FeedForwardNetwork::Dense(network), &FeedForward::Dense { gate_up, down }) => {
             upload_network(device, weights, network, gate_up, down)
@@ -980,8 +1190,10 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
     ///
     /// # Errors
     ///
-    /// [`DeviceError::Unsupported`] when the key and value lengths differ or
-    /// a dimension of the model is not a multiple of [`DECODE_BLOCK`];
+    /// [`DeviceError::Unsupported`] when the key and value lengths differ,
+    /// a dimension of the model is not a multiple of [`DECODE_BLOCK`], or
+    /// `capacity` exceeds the context in which sparse attention reads every
+    /// earlier token;
     /// [`DeviceError::Device`] for dimensions of the Gated DeltaNet layers
     /// or of the mixtures of experts that et-llm does not support, and for
     /// allocation, transfer and launch failures.
@@ -996,7 +1208,6 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         let shape = decoder_shape(reference, capacity)?;
         let launcher = DecodeLauncher::new(device, kernel, n_shires)?;
         let layers = reference.layers();
-        let head_length = reference.config().key_length as usize;
         let rope_values = rope_table(&reference.rope().inverse_frequencies, shape.heads.context);
 
         // The layout at address zero gives the size of the region.
@@ -1005,7 +1216,10 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             storage,
             reference,
             rope_values.len(),
-            &vec![SequenceState::default(); layers.len()],
+            &SequenceState {
+                layers: vec![LayerState::default(); layers.len()],
+                ngram_ring: 0,
+            },
         );
         let weight_region = device.alloc(layout.bytes)?;
 
@@ -1018,15 +1232,20 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             .iter()
             .filter(|layer| matches!(layer.mixer, reference::TokenMixer::DeltaNet(_)))
             .count() as u64;
-        let recurrent_bytes = recurrent_layers * (ring_bytes + state_bytes);
+        let ngram_ring_bytes = shape.ngram.map_or(0, |ngram| {
+            ngram
+                .ring_bytes(shape.residual_length())
+                .next_multiple_of(TENSOR_ALIGNMENT)
+        });
+        let recurrent_bytes = recurrent_layers * (ring_bytes + state_bytes) + ngram_ring_bytes;
         let mut next_recurrent = 0;
         if recurrent_bytes > 0 {
             next_recurrent = device.alloc(recurrent_bytes)?.addr;
             launcher.evict(next_recurrent, recurrent_bytes)?;
         }
-        let mut states: Vec<SequenceState> = Vec::with_capacity(layers.len());
+        let mut layer_states: Vec<LayerState> = Vec::with_capacity(layers.len());
         for layer in layers {
-            states.push(match layer.mixer {
+            layer_states.push(match layer.mixer {
                 reference::TokenMixer::Attention(_) => [
                     device.alloc(shape.heads.cache_bytes())?.addr,
                     device.alloc(shape.heads.cache_bytes())?.addr,
@@ -1039,15 +1258,26 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             });
         }
 
+        let state = SequenceState {
+            layers: layer_states,
+            ngram_ring: next_recurrent,
+        };
+
         // Convert and write the weights.
         let mut layout = WeightLayout::new(weight_region.addr);
-        let placed = layout.reserve_model(storage, reference, rope_values.len(), &states);
+        let placed = layout.reserve_model(storage, reference, rope_values.len(), &state);
         let weights = reference.weights();
         device.upload_slice(&rope_values, placed.rope_table.addr)?;
-        device.upload_slice(reference.output_norm(), placed.output_norm)?;
+        upload_input(
+            device,
+            weights,
+            reference.output_norm(),
+            reference.output_streams(),
+            &placed.output_input,
+        )?;
         upload_product(device, weights, &[reference.output()], placed.output)?;
-        for (layer, placed) in layers.iter().zip(&placed.layers) {
-            upload_layer(device, weights, layer, head_length, placed)?;
+        for (index, placed) in placed.layers.iter().enumerate() {
+            upload_layer(device, reference, index, placed)?;
         }
         launcher.evict(weight_region.addr, layout.bytes)?;
         launcher.clear_profile()?;
@@ -1063,7 +1293,9 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             recurrent_state_bytes: recurrent_bytes,
             capacity,
             position: 0,
-            embedding: vec![0.0; shape.embedding_length as usize],
+            preceding_tokens: Vec::new(),
+            embedding: vec![0.0; shape.residual_length() as usize],
+            ngram_embedding: vec![0.0; shape.ngram.map_or(0, |ngram| ngram.input_length as usize)],
             logits: Vec::new(),
         })
     }
@@ -1092,8 +1324,9 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         2 * self.decoder.shape().heads.cache_bytes() * attention_layers as u64
     }
 
-    /// Bytes of device DRAM holding the recurrent state of the Gated
-    /// DeltaNet layers: the latest projections and the state matrices.
+    /// Bytes of device DRAM holding the recurrent state: the latest
+    /// projections and the state matrices of the Gated DeltaNet layers, and
+    /// the latest gated values of the n-gram injection.
     pub fn recurrent_state_bytes(&self) -> u64 {
         self.recurrent_state_bytes
     }
@@ -1115,10 +1348,11 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
 
     /// Starts a new sequence. Neither the cache nor the recurrent state is
     /// cleared: attention reads only the positions written since, and the
-    /// operators of a Gated DeltaNet disregard the earlier state at position
-    /// zero.
+    /// operators of a Gated DeltaNet and of the n-gram injection disregard the
+    /// earlier state at position zero.
     pub fn reset(&mut self) {
         self.position = 0;
+        self.preceding_tokens.clear();
     }
 
     /// How the operators of each token are issued.
@@ -1246,10 +1480,33 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         if self.position >= self.capacity {
             return Err(DeviceError::ContextFull(self.capacity));
         }
-        self.reference.embed(token, &mut self.embedding)?;
+        // Every residual stream begins as the embedding of the token.
+        let embedding_length = self.decoder.shape().embedding_length as usize;
+        let (first_stream, _) = self.embedding.split_at_mut(embedding_length);
+        self.reference.embed(token, first_stream)?;
+        for start in (embedding_length..self.embedding.len()).step_by(embedding_length) {
+            self.embedding.copy_within(..embedding_length, start);
+        }
+        let activations = self.decoder.activations();
         self.device
-            .write_buffer(&self.decoder.activations().residual, &self.embedding)?;
+            .write_buffer(&activations.residual, &self.embedding)?;
+        let ngram = self.reference.ngram();
+        if let (Some(ngram), Some(buffers)) = (ngram, &activations.ngram) {
+            ngram.embed(
+                self.reference.weights(),
+                &self.preceding_tokens,
+                token,
+                &mut self.ngram_embedding,
+            );
+            self.device
+                .write_buffer(&buffers.embedding, &self.ngram_embedding)?;
+        }
         self.decoder.step(self.position as u32, logits)?;
+        if let Some(ngram) = ngram {
+            ngram
+                .shape
+                .extend_context(&mut self.preceding_tokens, token);
+        }
         self.position += 1;
         Ok(())
     }
@@ -1257,11 +1514,29 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+
+    use et_soc1::DramInfo;
+    use et_soc1::proto::{self, ResponseHeader, msg_id};
+    use et_soc1::transport::{DeviceConfig, PoppedResponse};
+
     use super::*;
+    use crate::gguf::GgmlType;
+    use crate::gguf::tests::GgufBuilder;
+    use crate::reference::qwen4::tests::qwen4_model;
     use crate::reference::tests::{
         experts_model, hybrid_model, load, one_layer_model, randomise_tensor,
     };
     use et_llm::decoder::adjacent_products;
+
+    /// Distinct addresses for the state of a model of two layers.
+    fn two_layer_state() -> SequenceState {
+        SequenceState {
+            layers: vec![[0x100, 0x200], [0x300, 0x400]],
+            ngram_ring: 0x500,
+        }
+    }
 
     #[test]
     fn separates_queries_and_gates() {
@@ -1311,9 +1586,8 @@ mod tests {
         );
         assert_eq!(mixture.router_rows(), 16);
 
-        let states = [[0x100, 0x200], [0x300, 0x400]];
         let mut layout = WeightLayout::new(0x1000);
-        let placed = layout.reserve_model(MatrixStorage::default(), &model, 8, &states);
+        let placed = layout.reserve_model(MatrixStorage::default(), &model, 8, &two_layer_state());
         for layer in &placed.layers {
             let FeedForward::Mixture(experts) = layer.feed_forward else {
                 panic!("the feed-forward network is a mixture of experts");
@@ -1323,7 +1597,10 @@ mod tests {
             // rows, four down matrices of 16 rows of 32, then the shared
             // expert.
             let router = experts.router.address;
-            assert_eq!(router, layer.feed_forward_norm + 64);
+            let ResidualInput::Norm(norm) = layer.feed_forward_input else {
+                panic!("the residual is a single stream");
+            };
+            assert_eq!(router, norm + 64);
             assert_eq!(experts.gate_up.address, router + 512);
             assert_eq!(experts.down.address, router + 512 + 4 * 2048);
             assert_eq!(shared.gate_up.address, router + 512 + 4 * (2048 + 1024));
@@ -1428,7 +1705,7 @@ mod tests {
         let delta_net = shape.delta_net.unwrap();
         assert_eq!(delta_net.projection_length(), 512 + 256 + 32);
 
-        let states = [[0x100, 0x200], [0x300, 0x400]];
+        let states = two_layer_state();
         let storage = MatrixStorage::default();
         let mut sizing = WeightLayout::default();
         sizing.reserve_model(storage, &model, 8, &states);
@@ -1441,7 +1718,7 @@ mod tests {
         let TokenMixer::DeltaNet(recurrent) = placed.layers[0].mixer else {
             panic!("layer 0 is recurrent");
         };
-        assert_eq!([recurrent.ring, recurrent.state], states[0]);
+        assert_eq!([recurrent.ring, recurrent.state], states.layers[0]);
         let products = adjacent_products(
             &[
                 (recurrent.qkv, 512),
@@ -1456,7 +1733,10 @@ mod tests {
         let TokenMixer::Attention(attention) = placed.layers[1].mixer else {
             panic!("layer 1 is an attention layer");
         };
-        assert_eq!([attention.key_cache, attention.value_cache], states[1]);
+        assert_eq!(
+            [attention.key_cache, attention.value_cache],
+            states.layers[1]
+        );
         assert!(attention.query_norm.is_some() && attention.key_norm.is_some());
         assert_eq!(attention.qkv_bias, None);
         let products = adjacent_products(
@@ -1541,14 +1821,240 @@ mod tests {
         assert_eq!(layout.bytes, 1536);
     }
 
+    /// Beyond the tokens that the indexer chooses, attention would no longer
+    /// read every earlier one.
     #[test]
-    fn refuses_an_architecture_of_the_host_only() {
-        let model = load(crate::reference::qwen4::tests::qwen4_model(true)).unwrap();
-        match decoder_shape(&model, 8) {
+    fn refuses_a_context_that_requires_the_indexer() {
+        let model = load(qwen4_model(true)).unwrap();
+        assert_eq!(decoder_shape(&model, 4).unwrap().heads.context, 16);
+        match decoder_shape(&model, 5) {
             Err(DeviceError::Unsupported(reason)) => {
-                assert!(reason.contains("qwen4exp"), "{reason}");
+                assert!(reason.contains("indexer"), "{reason}");
             }
-            _ => panic!("the architecture is refused"),
+            _ => panic!("the context is refused"),
+        }
+    }
+
+    #[test]
+    fn places_streams_and_ngram_injection() {
+        for joined in [true, false] {
+            let model = load(qwen4_model(joined)).unwrap();
+            let shape = decoder_shape(&model, 4).unwrap();
+            let streams = StreamShape { count: 3, rank: 16 };
+            assert_eq!(shape.streams, Some(streams));
+            assert_eq!(shape.residual_length(), 48);
+            assert_eq!(
+                shape.ngram,
+                Some(NgramShape {
+                    input_length: 16,
+                    kernel_length: 2,
+                    dilation: 3,
+                })
+            );
+            assert_eq!(
+                shape.delta_net.unwrap().gate_activation,
+                GateActivation::Sigmoid
+            );
+
+            let mut layout = WeightLayout::new(0x1000);
+            let placed =
+                layout.reserve_model(MatrixStorage::default(), &model, 8, &two_layer_state());
+            let mixer = |input: ResidualInput| {
+                let ResidualInput::Streams(mixer) = input else {
+                    panic!("the residual has several streams");
+                };
+                mixer
+            };
+            for layer in &placed.layers {
+                for input in [layer.mixer_input, layer.feed_forward_input] {
+                    // 48 norm weights, then 16 + 3 rows of 48 f16, padded to
+                    // 32.
+                    let mixer = mixer(input);
+                    assert_eq!(streams.down_rows(), 32);
+                    assert_eq!(mixer.down.address, mixer.norm + 192);
+                    assert_eq!(mixer.up.address, mixer.down.address + 32 * 48 * 2);
+                }
+            }
+            // The mixer of the logits has the rows of the bottleneck alone.
+            let output = mixer(placed.output_input);
+            assert_eq!(output.up.address, output.down.address + 16 * 48 * 2);
+
+            let injection = placed.layers[0].injection.unwrap();
+            assert_eq!(injection.ring, 0x500);
+            // The key and the value form one product.
+            assert_eq!(
+                injection.value,
+                injection.key.offset(MatrixFormat::F16.matrix_bytes(48, 16))
+            );
+            assert_eq!(injection.convolution, injection.convolution_norm + 192);
+            assert_eq!(placed.layers[1].injection, None);
+        }
+    }
+
+    /// A transport that acknowledges every command without executing it, and
+    /// records the device ranges `(address, bytes)` that DMA writes.
+    #[derive(Default)]
+    struct AcknowledgingTransport {
+        responses: RefCell<VecDeque<PoppedResponse>>,
+        written: RefCell<Vec<(u64, u64)>>,
+        launches: Cell<usize>,
+    }
+
+    impl Transport for AcknowledgingTransport {
+        fn dram_info(&self) -> et_soc1::Result<DramInfo> {
+            Ok(DramInfo {
+                base: 0x80_0000_0000,
+                size: 34 << 30,
+                dma_max_elem_size: 1 << 27,
+                dma_max_elem_count: 4,
+                dma_alignment: 64,
+            })
+        }
+        fn device_config(&self) -> et_soc1::Result<DeviceConfig> {
+            Ok(DeviceConfig {
+                shire_mask: 0xffff_ffff,
+                cache_line: 64,
+            })
+        }
+        fn fw_update(&self, _: &[u8]) -> et_soc1::Result<()> {
+            unreachable!("no firmware is loaded")
+        }
+        fn sq_count(&self) -> et_soc1::Result<u16> {
+            Ok(1)
+        }
+        fn sq_max_msg_size(&self) -> et_soc1::Result<u16> {
+            Ok(4096)
+        }
+        fn push_sq(&self, _: u16, command: &[u8], _: u8) -> et_soc1::Result<bool> {
+            let header = ResponseHeader::parse(command).expect("a command has a header");
+            match header.msg_id {
+                msg_id::KERNEL_LAUNCH_CMD => self.launches.set(self.launches.get() + 1),
+                msg_id::DMA_WRITELIST_CMD => {
+                    let nodes = &command[proto::CMN_HEADER_SIZE..];
+                    for node in nodes.as_chunks::<32>().0 {
+                        let address = u64::from_le_bytes(node[16..24].try_into().unwrap());
+                        let bytes = u32::from_le_bytes(node[24..28].try_into().unwrap());
+                        self.written.borrow_mut().push((address, bytes.into()));
+                    }
+                }
+                _ => {}
+            }
+            // The message identifier of a response follows that of its
+            // command; a status of zero is success.
+            let mut bytes = vec![0; 64];
+            bytes[..2].copy_from_slice(&64_u16.to_le_bytes());
+            bytes[2..4].copy_from_slice(&header.tag_id.to_le_bytes());
+            bytes[4..6].copy_from_slice(&(header.msg_id + 1).to_le_bytes());
+            let response = PoppedResponse { bytes, cq_index: 0 };
+            self.responses.borrow_mut().push_back(response);
+            Ok(true)
+        }
+        fn pop_cq(&self) -> et_soc1::Result<Option<PoppedResponse>> {
+            Ok(self.responses.borrow_mut().pop_front())
+        }
+        fn extract_trace(&self, _: u8) -> et_soc1::Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Uploads `model`, evaluates `tokens`, and checks that the upload writes
+    /// each byte of the weights once, apart from the padding between them.
+    fn check_upload(model: &ReferenceModel, n_shires: u32, capacity: usize, tokens: &[u32]) {
+        let device = Device::with_transport(AcknowledgingTransport::default()).unwrap();
+        let kernel = LoadedKernel {
+            code_start_address: 0x1000,
+        };
+        for storage in [MatrixStorage::QuantisedWherePossible, MatrixStorage::F16] {
+            device.transport().written.borrow_mut().clear();
+            let mut on_device =
+                DeviceModel::upload(model, &device, &kernel, n_shires, capacity, storage).unwrap();
+            let start = on_device.decoder.weights().rope_table.addr;
+            let end = start + on_device.weight_bytes();
+            let mut written = device.transport().written.borrow().clone();
+            written.retain(|&(address, _)| (start..end).contains(&address));
+            written.sort_unstable();
+            let mut next = start;
+            for (address, bytes) in written {
+                assert!(address >= next, "{address:#x} is written twice");
+                assert!(address - next < TENSOR_ALIGNMENT, "a gap at {next:#x}");
+                next = address + bytes;
+            }
+            assert!(next <= end && end - next < TENSOR_ALIGNMENT);
+
+            for schedule in [DecodeSchedule::Program, DecodeSchedule::Launches] {
+                on_device.reset();
+                on_device.set_schedule(schedule);
+                for &token in tokens {
+                    let launches = device.transport().launches.get();
+                    on_device.evaluate_with_logits(token).unwrap();
+                    let launches = device.transport().launches.get() - launches;
+                    match schedule {
+                        DecodeSchedule::Program => assert_eq!(launches, 1),
+                        DecodeSchedule::Launches => assert!(launches > 1),
+                    }
+                }
+                assert_eq!(on_device.position(), tokens.len());
+            }
+        }
+    }
+
+    #[test]
+    fn uploads_every_weight_once() {
+        for joined in [true, false] {
+            check_upload(&load(qwen4_model(joined)).unwrap(), 2, 4, &[1, 2, 3, 1]);
+        }
+        check_upload(&load(experts_model()).unwrap(), 2, 8, &[1, 2, 3]);
+    }
+
+    /// Rows beyond the end of a matrix are zero in f16 and in Q8_0.
+    #[test]
+    fn pads_the_rows_of_a_matrix() {
+        for (tensor_type, format) in [
+            (GgmlType::F32, MatrixFormat::F16),
+            (GgmlType::Q8_0, MatrixFormat::Q8_0),
+        ] {
+            let mut bytes = GgufBuilder::new()
+                .tensor("matrix", &[32, 19], tensor_type)
+                .build();
+            let row_bytes = if format == MatrixFormat::F16 { 128 } else { 34 };
+            let start = bytes.len() - (19_usize * row_bytes).next_multiple_of(32);
+            let mut stored = Vec::new();
+            for (index, byte) in bytes[start..][..19 * row_bytes].iter_mut().enumerate() {
+                // Of an f32 only the two upper bytes are set, so that the
+                // value is exact in f16: 1 + n / 128.
+                *byte = match (format, index % 4) {
+                    (MatrixFormat::F16, 0 | 1) => 0,
+                    (MatrixFormat::F16, 2) => 0x80 | (index / 4 % 64) as u8,
+                    (MatrixFormat::F16, _) => 0x3f,
+                    _ => (index % 59) as u8,
+                };
+                stored.push(*byte);
+            }
+            let weights = ModelWeights::from_bytes(&bytes);
+            let matrix = weights.matrix("matrix", 32, 19).unwrap();
+            let rows = RowSelection::padded(19);
+            assert_eq!(rows.count, 32);
+            let packed = [0, 16]
+                .map(|first_row| pack_block(&weights, &matrix, rows, first_row, format).unwrap())
+                .concat();
+
+            stored.resize(32 * row_bytes, 0);
+            let expected = if format == MatrixFormat::F16 {
+                let values: Vec<f32> = stored
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|bytes| f32::from_le_bytes(*bytes))
+                    .collect();
+                pack_f16_matrix(32, 32, &values)
+                    .unwrap()
+                    .iter()
+                    .flat_map(|word| word.to_le_bytes())
+                    .collect()
+            } else {
+                pack_q8_0_matrix(32, 32, &stored).unwrap()
+            };
+            assert!(packed == expected, "{format:?}");
         }
     }
 

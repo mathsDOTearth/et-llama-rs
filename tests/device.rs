@@ -13,6 +13,9 @@
 //!   heads in pairs;
 //! - `ET_LLAMA_QWEN36`: `Qwen3.6-35B-A3B-Q4_K_M.gguf`, whose mixtures of
 //!   experts are then checked (20.2 GB of device memory);
+//! - `ET_LLAMA_QWEN4`: `Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf`, the first
+//!   of three parts, whose residual streams and n-gram embedding are then
+//!   checked (20.9 GB of device memory);
 //! - `ET_LLAMA_DECODE_KERNEL`: the `decode-rs` image of et-llm-k-rs, built
 //!   with `cargo build --release` in `et-llm-k-rs`;
 //! - `ET_LLAMA_DEVICE`: the device index (default 0).
@@ -22,6 +25,7 @@
 //! ET_LLAMA_QWEN35=~/models/Qwen3.5-0.8B-Q8_0.gguf \
 //! ET_LLAMA_QWEN35_4B=~/models/Qwen3.5-4B-Q8_0.gguf \
 //! ET_LLAMA_QWEN36=~/models/Qwen3.6-35B-A3B-Q4_K_M.gguf \
+//! ET_LLAMA_QWEN4=~/models/Qwen4-35B-A3B-Q4_K_M/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf \
 //! ET_LLAMA_DECODE_KERNEL=../et-rs/et-llm-k-rs/target/riscv64imac-unknown-none-elf/release/decode-rs \
 //!     cargo test --release --test device -- --nocapture --test-threads 1
 //! ```
@@ -166,6 +170,21 @@ fn qwen35_4b_device_agrees_with_reference() {
 fn qwen36_device_agrees_with_reference() {
     device_agrees_with_reference(
         "ET_LLAMA_QWEN36",
+        &Continuation {
+            prompt: "The Fibonacci sequence begins 0, 1, 1, 2, 3, 5,",
+            text: " 8, 13, 21",
+        },
+        &[QUANTISED],
+    );
+}
+
+/// Residual streams, the n-gram embedding and sparse attention within the
+/// context in which it reads every earlier token, in the configuration of
+/// [`qwen36_device_agrees_with_reference`] and for the same reasons.
+#[test]
+fn qwen4_device_agrees_with_reference() {
+    device_agrees_with_reference(
+        "ET_LLAMA_QWEN4",
         &Continuation {
             prompt: "The Fibonacci sequence begins 0, 1, 1, 2, 3, 5,",
             text: " 8, 13, 21",

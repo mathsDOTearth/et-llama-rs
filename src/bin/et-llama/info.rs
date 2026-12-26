@@ -250,6 +250,13 @@ pub fn run(options: &InfoOptions) -> Result<(), String> {
             .map_or_else(|| "unknown".to_owned(), |size| size.to_string())
     );
 
+    if config.is_device_architecture() && config.device_context_length() < config.context_length {
+        println!(
+            "  on the device at most {} tokens (sparse attention over more is not yet evaluated there)",
+            config.device_context_length()
+        );
+    }
+
     let budget = match options.device_index {
         Some(index) => DeviceBudget::query(index)
             .map_err(|error| format!("cannot query device {index}: {error}"))?,

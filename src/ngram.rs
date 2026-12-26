@@ -145,6 +145,14 @@ impl NgramShape {
         self.ngram_length() - 1
     }
 
+    /// Appends `token` to `preceding`, the predecessors of the next token,
+    /// and drops those on which its embedding does not depend.
+    pub fn extend_context(&self, preceding: &mut Vec<u32>, token: u32) {
+        preceding.push(token);
+        let surplus = preceding.len().saturating_sub(self.preceding_tokens());
+        preceding.drain(..surplus);
+    }
+
     /// Elements of the embedding of a token: one row for each hash head.
     pub fn embedding_length(&self) -> usize {
         self.heads.len() * self.row_length

@@ -43,6 +43,7 @@ pub const DEVICE_ARCHITECTURES: &[&str] = &[
     "qwen2",
     QWEN35_ARCHITECTURE,
     QWEN35MOE_ARCHITECTURE,
+    QWEN4_ARCHITECTURE,
 ];
 
 /// Bytes per element of the recurrent state, which is held in f32.
@@ -489,6 +490,18 @@ impl ModelConfig {
         DEVICE_ARCHITECTURES.contains(&self.architecture.as_str())
     }
 
+    /// Greatest number of tokens in a sequence evaluated on the device: the
+    /// context of the model or, with sparse attention, the number of tokens
+    /// that the indexer chooses. Up to that length the attention of a token
+    /// reads every earlier one, whereas beyond it the indexer, which the
+    /// device does not evaluate, would determine the result.
+    pub fn device_context_length(&self) -> u64 {
+        self.indexer.map_or(self.context_length, |indexer| {
+            self.context_length
+                .min(indexer.block_count * indexer.block_length)
+        })
+    }
+
     /// Dimensions of layer `layer` if it is recurrent, or `None` if it is an
     /// attention layer.
     pub fn recurrent_layer(&self, layer: u64) -> Option<&DeltaNetShape> {
@@ -918,13 +931,15 @@ mod tests {
     fn reads_the_dimensions_of_qwen4() {
         let file = parse(&qwen4_model(true).build()).unwrap();
         let config = ModelConfig::from_gguf(&file).unwrap();
-        assert!(config.is_host_architecture() && !config.is_device_architecture());
+        assert!(config.is_host_architecture() && config.is_device_architecture());
+        // Two blocks of two tokens, of a context of 16.
+        assert_eq!(config.device_context_length(), 4);
         assert_eq!(config.stream_count(), 3);
         assert_eq!(
             config.hyper_connections,
             Some(HyperConnectionShape {
                 stream_count: 3,
-                rank: 5
+                rank: 16
             })
         );
         assert_eq!(

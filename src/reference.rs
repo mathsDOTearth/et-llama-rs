@@ -1225,12 +1225,9 @@ impl<'model> ReferenceSession<'model> {
             model.update_residual(&mut self.residual, &self.projected, &stream_weights);
         }
         if let Some(ngram) = &model.ngram {
-            self.preceding_tokens.push(token);
-            let surplus = self
-                .preceding_tokens
-                .len()
-                .saturating_sub(ngram.shape.preceding_tokens());
-            self.preceding_tokens.drain(..surplus);
+            ngram
+                .shape
+                .extend_context(&mut self.preceding_tokens, token);
         }
         self.position += 1;
         Ok(())

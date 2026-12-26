@@ -817,10 +817,22 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
     if options.show_tokens {
         eprintln!("prompt tokens {prompt_tokens:?}");
     }
-    let model_context = model.config().context_length as usize;
-    let capacity = options
-        .context_length
-        .unwrap_or_else(|| (prompt_tokens.len() + options.token_count).min(model_context));
+    let config = model.config();
+    let model_context = if options.on_host {
+        config.context_length
+    } else {
+        config.device_context_length()
+    } as usize;
+    let capacity = options.context_length.unwrap_or_else(|| {
+        let requested = prompt_tokens.len() + options.token_count;
+        if requested > model_context {
+            eprintln!(
+                "context limited to {model_context} tokens, of the {requested} of the prompt \
+                 and --tokens"
+            );
+        }
+        requested.min(model_context)
+    });
     if prompt_tokens.len() > capacity {
         return Err(format!(
             "the prompt of {} tokens exceeds the context of {capacity}",

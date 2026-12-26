@@ -190,6 +190,21 @@ impl NgramEmbedding {
         })
     }
 
+    /// Writes to `output` the rows of the table that `token`, whose
+    /// predecessors are `preceding`, the most recent last, selects:
+    /// [`NgramShape::embedding_length`] elements.
+    pub fn embed(&self, weights: &ModelWeights, preceding: &[u32], token: u32, output: &mut [f32]) {
+        debug_assert_eq!(output.len(), self.shape.embedding_length());
+        for (row, output) in self
+            .shape
+            .rows(preceding, token)
+            .into_iter()
+            .zip(output.chunks_exact_mut(self.shape.row_length))
+        {
+            self.table.dequantise_row(weights, row as usize, output);
+        }
+    }
+
     /// The convolution history before the first token.
     pub(super) fn history(&self) -> ConvolutionHistory {
         ConvolutionHistory::dilated(
@@ -358,16 +373,7 @@ impl ReferenceModel {
         residual: &mut [f32],
     ) {
         let mut selected = vec![0.0; ngram.shape.embedding_length()];
-        for (row, output) in ngram
-            .shape
-            .rows(preceding, token)
-            .into_iter()
-            .zip(selected.chunks_exact_mut(ngram.shape.row_length))
-        {
-            ngram
-                .table
-                .dequantise_row(&self.weights, row as usize, output);
-        }
+        ngram.embed(&self.weights, preceding, token, &mut selected);
         let keys = self.normalise_streams(&self.project(&ngram.key, &selected), &ngram.key_norm);
         let queries = self.normalise_streams(residual, &ngram.query_norm);
         let value = self.project(&ngram.value, &selected);
@@ -412,6 +418,7 @@ pub(crate) mod tests {
     const LENGTH: usize = 16;
     const STREAMS: usize = 3;
     const WIDTH: usize = STREAMS * LENGTH;
+    const RANK: usize = 16;
     const EPSILON: f64 = 1e-6;
 
     /// A model of the Qwen 4 architecture with one recurrent layer, at which
@@ -444,7 +451,7 @@ pub(crate) mod tests {
             ("expert_feed_forward_length", 32),
             ("expert_shared_feed_forward_length", 48),
             ("hyper_connection.count", STREAMS as u32),
-            ("hyper_connection.low_rank", 5),
+            ("hyper_connection.low_rank", RANK as u32),
             ("attention.indexer.head_count", 3),
             ("attention.indexer.key_length", 8),
             ("attention.indexer.top_k", 4),
@@ -471,18 +478,18 @@ pub(crate) mod tests {
             (TOKEN_EMBEDDING_TENSOR, &[16, 16]),
             (NGRAM_TABLE_TENSOR, &[4, 48]),
             ("output_hc_norm.weight", &[48]),
-            ("output_hc_up.weight", &[5, 48]),
+            ("output_hc_up.weight", &[16, 48]),
         ];
         for (name, dimensions) in whole {
             builder = builder.tensor(name, dimensions, GgmlType::F32);
         }
-        builder = builder.tensor("output_hc_down.weight", &[48, 5], GgmlType::F32);
+        builder = builder.tensor("output_hc_down.weight", &[48, 16], GgmlType::F32);
 
         let both: [(&str, &[u64]); 12] = [
             ("hc_attn_norm.weight", &[48]),
-            ("hc_attn_up.weight", &[5, 48]),
+            ("hc_attn_up.weight", &[16, 48]),
             ("hc_ffn_norm.weight", &[48]),
-            ("hc_ffn_up.weight", &[5, 48]),
+            ("hc_ffn_up.weight", &[16, 48]),
             ("ffn_gate_inp.weight", &[16, 4]),
             ("ffn_gate_exps.weight", &[16, 32, 4]),
             ("ffn_up_exps.weight", &[16, 32, 4]),
@@ -561,7 +568,7 @@ pub(crate) mod tests {
             "blk.0.hc_attn_down_inject.weight",
             48,
             [
-                ("blk.0.hc_attn_down.weight", 5),
+                ("blk.0.hc_attn_down.weight", 16),
                 ("blk.0.hc_attn_inject.weight", 3),
             ],
         ),
@@ -569,7 +576,7 @@ pub(crate) mod tests {
             "blk.0.hc_ffn_down_inject.weight",
             48,
             [
-                ("blk.0.hc_ffn_down.weight", 5),
+                ("blk.0.hc_ffn_down.weight", 16),
                 ("blk.0.hc_ffn_inject.weight", 3),
             ],
         ),
@@ -577,7 +584,7 @@ pub(crate) mod tests {
             "blk.1.hc_attn_down_inject.weight",
             48,
             [
-                ("blk.1.hc_attn_down.weight", 5),
+                ("blk.1.hc_attn_down.weight", 16),
                 ("blk.1.hc_attn_inject.weight", 3),
             ],
         ),
@@ -585,7 +592,7 @@ pub(crate) mod tests {
             "blk.1.hc_ffn_down_inject.weight",
             48,
             [
-                ("blk.1.hc_ffn_down.weight", 5),
+                ("blk.1.hc_ffn_down.weight", 16),
                 ("blk.1.hc_ffn_inject.weight", 3),
             ],
         ),
@@ -665,7 +672,7 @@ pub(crate) mod tests {
         let residual = wave(WIDTH, 0.3);
         let streams = normalised(&residual, &tensors["blk.1.hc_ffn_norm.weight"], LENGTH);
         let joined = product(&tensors["blk.1.hc_ffn_down_inject.weight"], &streams);
-        let low_rank: Vec<f64> = joined[..5]
+        let low_rank: Vec<f64> = joined[..RANK]
             .iter()
             .map(|x| x / 3.0 * logistic(x / 3.0))
             .collect();
@@ -695,7 +702,7 @@ pub(crate) mod tests {
             .iter()
             .enumerate()
             .map(|(index, x)| {
-                x + 2.0 * logistic(joined[5 + index / LENGTH] / 3.0) * addend[index % LENGTH]
+                x + 2.0 * logistic(joined[RANK + index / LENGTH] / 3.0) * addend[index % LENGTH]
             })
             .collect();
         assert_close(&updated, &expected);
