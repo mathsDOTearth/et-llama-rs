@@ -14,18 +14,20 @@ The project builds on:
 - [`et-llm-rs`](https://crates.io/crates/et-llm-rs) and
   [`et-llm-k-rs`](https://crates.io/crates/et-llm-k-rs), the transformer
   operators (the `decode-rs` kernel image). Qwen3.5 requires the
-  operators of et-llm 0.10.0.
+  operators of et-llm 0.10.0, and Qwen3.6 those of et-llm 0.11.0.
 
 ## Status
 
-Milestones 0 to 5 are complete: a token is one program on the device, its
+Milestones 0 to 6 are complete: a token is one program on the device, its
 phases separated by a device-wide barrier, and Q8_0, Q4_K and Q6_K matrices
 are used as stored. On aifoundry3, with 32 shires, generation runs at 82.9
 tokens/s for Qwen2.5 0.5B Q8_0, 45.9 for Qwen2.5 1.5B Q4_K_M and 12.1 for
 Llama 3.1 8B Q4_K_M. The next major goal is Qwen 4 (Qwen4-35B-A3B),
 approached through Qwen3.5 and Qwen3.6. Qwen3.5 0.8B Q8_0, with its
 recurrent and gated-attention layers, runs on the device at 59.5 tokens/s, in
-agreement with the host reference and through it with llama.cpp.
+agreement with the host reference and through it with llama.cpp. So does
+Qwen3.6 35B-A3B Q4_K_M, a mixture of 256 experts whose weights occupy 20.2 GB
+of device memory, at 17.4 tokens/s.
 
 `et-llama info` assesses a GGUF model against the device; `et-llama tokenise`
 runs the tokeniser; `et-llama generate` runs the model on the device, with
@@ -35,9 +37,7 @@ host. Both accept models of the Llama, Qwen2, Qwen3.5 (`qwen35`) and Qwen3.6
 mixture-of-experts (`qwen35moe`) architectures stored as F32, F16, BF16,
 Q8_0, Q4_K or Q6_K. The device path requires every model dimension (width,
 head dimension, feed-forward length, that of an expert included, vocabulary,
-and the value heads of recurrent layers) to be a multiple of 16. The device
-path of the mixture of experts has passed its host-side tests and has yet to
-be run on the device.
+and the value heads of recurrent layers) to be a multiple of 16.
 
 ## Building
 

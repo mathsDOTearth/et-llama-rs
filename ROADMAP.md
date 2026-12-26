@@ -5,12 +5,11 @@ manner of Ollama, running on the Esperanto ET-SoC-1: it should load a GGUF
 model, hold a conversation from the command line, and serve an
 Ollama-compatible HTTP API.
 
-This document records the plan as of 2026-12-24, after et-rs 0.7.0 and
-et-llm 0.10.0. Milestones 0 to 5 are complete. The next major goal is Qwen 4
-(Qwen4-35B-A3B) on the ET-SoC-1, which milestones 6 and 7 approach in steps
-that each add one new mechanism to a model that llama.cpp also runs. The
-plans of the SDK and of the et-llm crates are in the `ROADMAP.md` of the
-et-rs repository.
+This document records the plan as of 2026-12-26, after et-rs 0.7.0 and
+et-llm 0.11.0. Milestones 0 to 6 are complete but for the publication of the
+latter. The next major goal is Qwen 4 (Qwen4-35B-A3B) on the ET-SoC-1, which
+milestone 7 addresses. The plans of the SDK and of the et-llm crates are in
+the `ROADMAP.md` of the et-rs repository.
 
 ## What bounds performance
 
@@ -1058,17 +1057,23 @@ already handles; those of Unsloth would add Q5_K. Operators: et-llm 0.11.0.
       much. The most probable token is the same at all 35 positions in all
       three evaluations, as are two greedy continuations of 60 tokens. The
       reference generates 8.0 tokens/s on the development host.
-- [ ] Upload of 20.2 GB from the mapped file, without a second packed copy
+- [x] Upload of 20.2 GB from the mapped file, without a second packed copy
       in host memory: the experts are packed and written in transfers of at
       most 64 MB. The aifoundry3 host has 31 GB of memory, of which 26 GB
-      are available. Implemented with tests of the layout and the packing
-      (2026-12-26), against the et-llm of the repository
-      (`[patch.crates-io]`); not yet run on the device. The development host
-      packs 5.8 GB/s with the file in memory.
+      are available. On aifoundry3 the upload takes 12.0 s, 1.7 GB/s, after an
+      earlier run had read the file (2026-12-26). The development host packs
+      5.8 GB/s, so packing is not the limit.
 - [x] `et-llama info` for experts.
-- [ ] Agreement of the device with the host reference
-      (`qwen36_device_agrees_with_reference`, with an f32 cache); the rate,
-      against the ceiling of 22 tokens/s. A difference of rounding can change
+- [x] Agreement of the device with the host reference
+      (`qwen36_device_agrees_with_reference`, with an f32 cache), on
+      aifoundry3 (2026-12-26): over 45 positions the logits differ by at most
+      2.4e-5, equally with one launch per token and one per operator, and the
+      smallest routing margin is 1.1e-4.
+- [x] The rate: 17.4 tokens/s in generation and 20.0 over a prompt of 16
+      tokens, which needs the output projection only once, against the
+      ceiling of 22 (2026-12-26, f16 cache, clock at least 759 MHz). The
+      profile follows below.
+- [x] The hazard of comparing mixtures: a difference of rounding can change
       the choice between experts of nearly equal logit. Over the 1800
       selections of the test sequence the smallest margin is 1.1e-4 with an
       f32 cache and 1.4e-5 with an f16 cache. Perturbations of the host
@@ -1076,6 +1081,30 @@ already handles; those of Unsloth would add Q5_K. Operators: et-llm 0.11.0.
       Qwen3.5 0.8B changed no expert in three runs with an f32 cache, and one
       expert in two of three runs with an f16 cache, which moved a logit by
       0.52 and no greedy choice (2026-12-26).
+- [ ] et-llm 0.11.0 published, and et-llama built against it from crates.io.
+
+The phase cycles per token, averaged over the 16 tokens of the prompt and 25
+generated tokens (581 phases, 41.1 M cycles), divide as follows. Bytes per
+cycle are those of the weights alone.
+
+| Phases                                       | Per token | Share | Bytes per cycle |
+|----------------------------------------------|-----------|-------|-----------------|
+| Input projections of Gated DeltaNet (Q8_0)   | 10.03 M   | 24.4% | 80              |
+| Routed products (Q4_K)                       | 9.48 M    | 23.1% | 60              |
+| Output projections of the mixers (Q8_0)      | 4.55 M    | 11.1% | 78              |
+| Output projection of the model (Q8_0)        | 3.85 M    | 9.4%  | 89              |
+| Input projections of attention (Q8_0)        | 2.65 M    | 6.5%  | 76              |
+| Delta rule                                   | 2.62 M    | 6.4%  |                 |
+| Products of the shared expert (Q8_0)         | 2.38 M    | 5.8%  | 56              |
+| Selection of the experts                     | 1.57 M    | 3.8%  |                 |
+| RMS norms                                    | 1.13 M    | 2.8%  |                 |
+| Router and shared gate (f16)                 | 1.01 M    | 2.5%  | 44              |
+| Remainder                                    | 1.78 M    | 4.3%  |                 |
+
+The small products and the routed ones fall furthest below the 100 bytes per
+cycle of streaming, as the latency of short phases predicts. The gate and up
+products of the shared expert could join the routed ones in a phase only if
+one phase could mix formats, since the former are Q8_0 and the latter Q4_K.
 
 ### 7. Qwen 4: Qwen4-35B-A3B
 
