@@ -99,11 +99,15 @@ pub fn run(options: &InfoOptions) -> Result<(), String> {
 
     println!("{}", options.model_path.display());
     println!(
-        "  GGUF version {}, {} metadata keys, {} tensors, file {}",
+        "  GGUF version {}, {} metadata keys, {} tensors, {} {}",
         file.version,
         file.metadata.len(),
         file.tensors.len(),
-        format_bytes(file.file_length)
+        match file.parts.len() {
+            1 => "file".to_owned(),
+            count => format!("{count} files of"),
+        },
+        format_bytes(file.file_length())
     );
     if let Some(name) = file
         .metadata("general.name")
@@ -216,6 +220,26 @@ pub fn run(options: &InfoOptions) -> Result<(), String> {
             "  recurrent layers: {} value heads over {} key heads, head dimension {}, \
              convolution over {} tokens",
             shape.value_heads, shape.key_heads, shape.head_length, shape.convolution_length
+        );
+    }
+    if let Some(shape) = &config.hyper_connections {
+        println!(
+            "  {} residual streams, mixed at rank {}",
+            shape.stream_count, shape.rank
+        );
+    }
+    if let Some(shape) = &config.indexer {
+        println!(
+            "  attention to at most {} blocks of {} tokens, chosen by {} heads of {}",
+            shape.block_count, shape.block_length, shape.head_count, shape.key_length
+        );
+    }
+    if let Some(shape) = &config.ngram {
+        println!(
+            "  n-gram embedding at layer {}: {} rows of {} per token",
+            shape.layer,
+            shape.heads.len(),
+            shape.row_length
         );
     }
     println!(

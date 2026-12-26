@@ -43,12 +43,20 @@
 //!     x = x + sum over E of w[e] f[e] + sigmoid(ws h) f[shared]
 //! ```
 //!
+//! Qwen 4 35B-A3B keeps the layers of Qwen3.6, except that the output gate of
+//! its Gated DeltaNet is a sigmoid, and changes what surrounds them: the
+//! residual is divided into streams, each attention reads a chosen part of the
+//! cache, and an embedding of the preceding n-grams enters at one layer. These
+//! parts are in [`qwen4`].
+//!
 //! Weights are read in place from the memory-mapped file and converted to f32
 //! as they are used; activations are held in f32, and the key/value cache in
 //! f32 or, with [`ReferenceModel::with_cache_format`], in f16 rounded as the
 //! device rounds it. The implementation favours clarity over speed: it is
 //! the oracle against which the device implementation is checked.
 //! Matrix-vector products are distributed over the host's cores by rayon.
+
+pub mod qwen4;
 
 use std::collections::HashSet;
 use std::fmt;
@@ -59,9 +67,11 @@ use rayon::prelude::*;
 use crate::delta_net::{ConvolutionHistory, DeltaNetShape, DeltaNetState, l2_normalise, softplus};
 use crate::gguf::GgufFile;
 use crate::model::{
-    ExpertShape, ModelConfig, ModelConfigError, OUTPUT_TENSOR, TOKEN_EMBEDDING_TENSOR,
+    ExpertShape, ModelConfig, ModelConfigError, NGRAM_TABLE_TENSOR, OUTPUT_TENSOR,
+    QWEN4_ARCHITECTURE, TOKEN_EMBEDDING_TENSOR,
 };
 use crate::weights::{Matrix, ModelWeights, WeightsError, shared_quantised_format};
+use qwen4::{Indexer, IndexerState, NgramEmbedding, StreamMixer};
 
 /// Default base frequency of the rotary position embedding.
 const DEFAULT_ROPE_FREQUENCY_BASE: f32 = 10_000.0;
@@ -71,6 +81,10 @@ const ROPE_FACTORS_TENSOR: &str = "rope_freqs.weight";
 
 /// Name of the weight of the final RMS normalisation.
 const OUTPUT_NORM_TENSOR: &str = "output_norm.weight";
+
+/// Prefix of the names of the tensors that mix the residual streams into the
+/// input of the output projection.
+const OUTPUT_MIXER_PREFIX: &str = "output_hc";
 
 /// Number of unused tensors named in the error that refuses a model.
 const LISTED_UNUSED_TENSORS: usize = 4;
@@ -203,10 +217,17 @@ pub enum WeightRounding {
 
 /// Weights of one layer: a token mixer, then a feed-forward network.
 pub struct Layer {
-    /// Weight of the RMS normalisation before the token mixer.
+    /// Weight of the RMS normalisation of each residual stream before the
+    /// token mixer.
     pub mixer_norm: Vec<f32>,
+    /// Hyper-connection around the token mixer.
+    pub mixer_streams: Option<StreamMixer>,
     pub mixer: TokenMixer,
+    /// Weight of the RMS normalisation of each residual stream before the
+    /// feed-forward network.
     pub feed_forward_norm: Vec<f32>,
+    /// Hyper-connection around the feed-forward network.
+    pub feed_forward_streams: Option<StreamMixer>,
     pub feed_forward: FeedForwardNetwork,
 }
 
@@ -261,6 +282,9 @@ pub struct Attention {
     /// Whether the output is multiplied by the sigmoid of a gate.
     pub output_gated: bool,
     pub output: Matrix,
+    /// The indexer that chooses the positions attended to; `None` when every
+    /// earlier position is.
+    pub indexer: Option<Indexer>,
 }
 
 /// Weights of a Gated DeltaNet layer.
@@ -270,6 +294,9 @@ pub struct DeltaNet {
     pub query_key_value: Matrix,
     /// Projection to the output gate.
     pub output_gate: Matrix,
+    /// Whether the activation of the output gate is the sigmoid; SiLU
+    /// otherwise.
+    pub sigmoid_gate: bool,
     /// Kernel of the depthwise convolution, the weights of each channel
     /// contiguous, that of the oldest token first.
     pub convolution: Vec<f32>,
@@ -332,6 +359,10 @@ impl Attention {
                 config.head_count as usize * value_length,
                 embedding_length,
             )?,
+            indexer: config
+                .indexer
+                .map(|shape| Indexer::load(weights, embedding_length, shape, name))
+                .transpose()?,
         })
     }
 }
@@ -354,30 +385,28 @@ impl DeltaNet {
             shape.convolution_length,
             channels,
         )?;
-        let mut convolution = vec![0.0; channels * shape.convolution_length];
-        for (channel, row) in convolution
-            .chunks_exact_mut(shape.convolution_length)
-            .enumerate()
-        {
-            kernel.dequantise_row(weights, channel, row);
-        }
+        let (query_key_value, output_gate) = weights.joined_matrices(
+            &name("attn_qkv_gate.weight"),
+            [&name("attn_qkv.weight"), &name("attn_gate.weight")],
+            embedding_length,
+            [channels, value_elements],
+        )?;
+        let (beta, alpha) = weights.joined_matrices(
+            &name("ssm_beta_alpha.weight"),
+            [&name("ssm_beta.weight"), &name("ssm_alpha.weight")],
+            embedding_length,
+            [value_heads, value_heads],
+        )?;
         Ok(Self {
             shape,
-            query_key_value: weights.matrix(
-                &name("attn_qkv.weight"),
-                embedding_length,
-                channels,
-            )?,
-            output_gate: weights.matrix(
-                &name("attn_gate.weight"),
-                embedding_length,
-                value_elements,
-            )?,
-            convolution,
-            alpha: weights.matrix(&name("ssm_alpha.weight"), embedding_length, value_heads)?,
+            query_key_value,
+            output_gate,
+            sigmoid_gate: config.architecture == QWEN4_ARCHITECTURE,
+            convolution: kernel.dequantise(weights),
+            alpha,
             alpha_bias: weights.vector(&name("ssm_dt.bias"), value_heads)?,
             decay_rate: weights.vector(&name("ssm_a"), value_heads)?,
-            beta: weights.matrix(&name("ssm_beta.weight"), embedding_length, value_heads)?,
+            beta,
             output_norm: weights.vector(&name("ssm_norm.weight"), shape.head_length)?,
             output: weights.matrix(&name("ssm_out.weight"), value_elements, embedding_length)?,
         })
@@ -524,6 +553,8 @@ pub struct ReferenceModel {
     embedding: Matrix,
     output: Matrix,
     output_norm: Vec<f32>,
+    output_streams: Option<StreamMixer>,
+    ngram: Option<NgramEmbedding>,
     layers: Vec<Layer>,
     rope: Rope,
     rms_norm_epsilon: f32,
@@ -579,21 +610,50 @@ impl ReferenceModel {
         } else {
             embedding
         };
-        let output_norm = weights.vector(OUTPUT_NORM_TENSOR, embedding_length)?;
+        let residual_length = config.stream_count() as usize * embedding_length;
 
-        let mut used_tensors: HashSet<String> = [
-            TOKEN_EMBEDDING_TENSOR,
-            OUTPUT_TENSOR,
-            OUTPUT_NORM_TENSOR,
-            ROPE_FACTORS_TENSOR,
-        ]
-        .map(str::to_owned)
-        .into();
-        let feed_forward_norm_suffix = if config.is_hybrid() {
-            "post_attention_norm.weight"
-        } else {
-            "ffn_norm.weight"
+        let mut used_tensors: HashSet<String> =
+            [TOKEN_EMBEDDING_TENSOR, OUTPUT_TENSOR, ROPE_FACTORS_TENSOR]
+                .map(str::to_owned)
+                .into();
+        if config.ngram.is_some() {
+            used_tensors.insert(NGRAM_TABLE_TENSOR.to_owned());
+        }
+        let mut output_name = |suffix: &str| {
+            used_tensors.insert(suffix.to_owned());
+            suffix.to_owned()
         };
+        let (output_norm_name, mixer_norm_suffix, feed_forward_norm_suffix) =
+            if config.hyper_connections.is_some() {
+                (
+                    "output_hc_norm.weight",
+                    "hc_attn_norm.weight",
+                    "hc_ffn_norm.weight",
+                )
+            } else if config.is_hybrid() {
+                (
+                    OUTPUT_NORM_TENSOR,
+                    "attn_norm.weight",
+                    "post_attention_norm.weight",
+                )
+            } else {
+                (OUTPUT_NORM_TENSOR, "attn_norm.weight", "ffn_norm.weight")
+            };
+        let output_norm = weights.vector(&output_name(output_norm_name), residual_length)?;
+        let output_streams = config
+            .hyper_connections
+            .map(|shape| {
+                StreamMixer::load(
+                    &weights,
+                    embedding_length,
+                    &shape,
+                    OUTPUT_MIXER_PREFIX,
+                    false,
+                    &mut output_name,
+                )
+            })
+            .transpose()?;
+        let mut ngram = None;
         let mut layers = Vec::with_capacity(config.layer_count as usize);
         for index in 0..config.layer_count {
             let mut name = |suffix: &str| {
@@ -626,11 +686,33 @@ impl ReferenceModel {
                     )?)
                 }
             };
+            let mut streams = |prefix: &str| {
+                config
+                    .hyper_connections
+                    .map(|shape| {
+                        StreamMixer::load(
+                            &weights,
+                            embedding_length,
+                            &shape,
+                            prefix,
+                            true,
+                            &mut name,
+                        )
+                    })
+                    .transpose()
+            };
+            let mixer_streams = streams("hc_attn")?;
+            let feed_forward_streams = streams("hc_ffn")?;
+            if let Some(shape) = config.ngram.as_ref().filter(|shape| shape.layer == index) {
+                ngram = Some(NgramEmbedding::load(&weights, &config, shape, &mut name)?);
+            }
             layers.push(Layer {
-                mixer_norm: weights.vector(&name("attn_norm.weight"), embedding_length)?,
+                mixer_norm: weights.vector(&name(mixer_norm_suffix), residual_length)?,
+                mixer_streams,
                 mixer,
                 feed_forward_norm: weights
-                    .vector(&name(feed_forward_norm_suffix), embedding_length)?,
+                    .vector(&name(feed_forward_norm_suffix), residual_length)?,
+                feed_forward_streams,
                 feed_forward,
             });
         }
@@ -644,6 +726,8 @@ impl ReferenceModel {
             embedding,
             output,
             output_norm,
+            output_streams,
+            ngram,
             layers,
             rope,
             rms_norm_epsilon,
@@ -793,9 +877,20 @@ impl ReferenceModel {
         &self.output
     }
 
-    /// Weight of the final RMS normalisation.
+    /// Weight of the final RMS normalisation of each residual stream.
     pub fn output_norm(&self) -> &[f32] {
         &self.output_norm
+    }
+
+    /// Weights that mix the residual streams into the input of the output
+    /// projection.
+    pub fn output_streams(&self) -> Option<&StreamMixer> {
+        self.output_streams.as_ref()
+    }
+
+    /// N-gram embedding.
+    pub fn ngram(&self) -> Option<&NgramEmbedding> {
+        self.ngram.as_ref()
     }
 
     /// Rotary position embedding.
@@ -928,7 +1023,12 @@ fn add_in_place(target: &mut [f32], addend: &[f32]) {
 enum LayerState {
     /// Keys and values of every position, position-major: `kv_head_count`
     /// heads for each position.
-    Cache { keys: Vec<f32>, values: Vec<f32> },
+    Cache {
+        keys: Vec<f32>,
+        values: Vec<f32>,
+        /// State of the indexer, unused by an attention without one.
+        indexer: IndexerState,
+    },
     /// The recurrent state of a Gated DeltaNet, of fixed size.
     Recurrent {
         history: ConvolutionHistory,
@@ -944,6 +1044,7 @@ impl LayerState {
             TokenMixer::Attention(_) => Self::Cache {
                 keys: Vec::with_capacity(capacity * model.kv_head_count * model.key_length),
                 values: Vec::with_capacity(capacity * model.kv_head_count * model.value_length),
+                indexer: IndexerState::default(),
             },
             TokenMixer::DeltaNet(delta_net) => Self::Recurrent {
                 history: ConvolutionHistory::new(&delta_net.shape),
@@ -959,6 +1060,12 @@ pub struct ReferenceSession<'model> {
     capacity: usize,
     position: usize,
     layer_states: Vec<LayerState>,
+    /// The most recent tokens, the latest last, as far as the n-gram embedding
+    /// of the next one depends on them.
+    preceding_tokens: Vec<u32>,
+    /// Inputs of the convolution of the n-gram embedding.
+    ngram_history: Option<ConvolutionHistory>,
+    /// The residual streams in sequence.
     residual: Vec<f32>,
     normalised: Vec<f32>,
     projected: Vec<f32>,
@@ -977,7 +1084,9 @@ impl<'model> ReferenceSession<'model> {
                 .iter()
                 .map(|layer| LayerState::new(model, layer, capacity))
                 .collect(),
-            residual: vec![0.0; model.embedding_length],
+            preceding_tokens: Vec::new(),
+            ngram_history: model.ngram.as_ref().map(NgramEmbedding::history),
+            residual: vec![0.0; model.output_norm.len()],
             normalised: vec![0.0; model.embedding_length],
             projected: vec![0.0; model.embedding_length],
             logits: vec![0.0; model.vocabulary_size()],
@@ -1015,10 +1124,10 @@ impl<'model> ReferenceSession<'model> {
     pub fn evaluate_with_logits(&mut self, token: u32) -> Result<&[f32], ReferenceError> {
         self.advance(token)?;
         let model = self.model;
-        rms_norm(
+        model.read_residual(
             &self.residual,
             &model.output_norm,
-            model.rms_norm_epsilon,
+            model.output_streams.as_ref(),
             &mut self.normalised,
         );
         model.multiply(
@@ -1035,25 +1144,56 @@ impl<'model> ReferenceSession<'model> {
         if self.position >= self.capacity {
             return Err(ReferenceError::ContextFull(self.capacity));
         }
-        model.embed(token, &mut self.residual)?;
+        // Every residual stream begins as the embedding of the token.
+        for stream in self.residual.chunks_exact_mut(model.embedding_length) {
+            model.embed(token, stream)?;
+        }
 
-        for (layer, state) in model.layers.iter().zip(&mut self.layer_states) {
-            rms_norm(
+        for (index, (layer, state)) in model.layers.iter().zip(&mut self.layer_states).enumerate() {
+            if let (Some(ngram), Some(history)) = (&model.ngram, &mut self.ngram_history)
+                && ngram.shape.layer == index as u64
+            {
+                model.inject_ngrams(
+                    ngram,
+                    history,
+                    &self.preceding_tokens,
+                    token,
+                    &mut self.residual,
+                );
+            }
+            let stream_weights = model.read_residual(
                 &self.residual,
                 &layer.mixer_norm,
-                model.rms_norm_epsilon,
+                layer.mixer_streams.as_ref(),
                 &mut self.normalised,
             );
             match (&layer.mixer, state) {
-                (TokenMixer::Attention(attention), LayerState::Cache { keys, values }) => model
-                    .attend(
-                        attention,
-                        self.position,
+                (
+                    TokenMixer::Attention(attention),
+                    LayerState::Cache {
                         keys,
                         values,
+                        indexer,
+                    },
+                ) => {
+                    let positions = match &attention.indexer {
+                        None => (0..self.position + 1).collect(),
+                        Some(weights) => model.choose_positions(
+                            weights,
+                            indexer,
+                            self.position,
+                            &self.normalised,
+                        ),
+                    };
+                    model.attend(
+                        attention,
+                        self.position,
+                        &positions,
+                        (keys, values),
                         &self.normalised,
                         &mut self.projected,
-                    ),
+                    );
+                }
                 (TokenMixer::DeltaNet(delta_net), LayerState::Recurrent { history, state }) => {
                     model.recur(
                         delta_net,
@@ -1065,12 +1205,12 @@ impl<'model> ReferenceSession<'model> {
                 }
                 _ => unreachable!("the state of each layer is created for its token mixer"),
             }
-            add_in_place(&mut self.residual, &self.projected);
+            model.update_residual(&mut self.residual, &self.projected, &stream_weights);
 
-            rms_norm(
+            let stream_weights = model.read_residual(
                 &self.residual,
                 &layer.feed_forward_norm,
-                model.rms_norm_epsilon,
+                layer.feed_forward_streams.as_ref(),
                 &mut self.normalised,
             );
             match &layer.feed_forward {
@@ -1082,7 +1222,15 @@ impl<'model> ReferenceSession<'model> {
                     self.smallest_routing_margin = self.smallest_routing_margin.min(margin);
                 }
             }
-            add_in_place(&mut self.residual, &self.projected);
+            model.update_residual(&mut self.residual, &self.projected, &stream_weights);
+        }
+        if let Some(ngram) = &model.ngram {
+            self.preceding_tokens.push(token);
+            let surplus = self
+                .preceding_tokens
+                .len()
+                .saturating_sub(ngram.shape.preceding_tokens());
+            self.preceding_tokens.drain(..surplus);
         }
         self.position += 1;
         Ok(())
@@ -1141,15 +1289,15 @@ impl ReferenceModel {
         margin
     }
 
-    /// Causal grouped-query attention of the token at `position`, whose
-    /// normalised residual is `input`, over the cached `keys` and `values`,
-    /// to which those of the token are first appended.
+    /// Grouped-query attention of the token at `position`, whose normalised
+    /// residual is `input`, to `attended_positions` of the cached keys and
+    /// values, to which those of the token are first appended.
     fn attend(
         &self,
         attention: &Attention,
         position: usize,
-        keys: &mut Vec<f32>,
-        values: &mut Vec<f32>,
+        attended_positions: &[usize],
+        (keys, values): (&mut Vec<f32>, &mut Vec<f32>),
         input: &[f32],
         output: &mut [f32],
     ) {
@@ -1189,7 +1337,7 @@ impl ReferenceModel {
         keys.extend(key.iter().map(|&key| format.round(key)));
         values.extend(value.iter().map(|&value| format.round(value)));
 
-        let mut attended = self.attention_heads(&query, keys, values, position + 1);
+        let mut attended = self.attention_heads(&query, keys, values, attended_positions);
         for (attended, gate) in attended.iter_mut().zip(&gate) {
             *attended *= sigmoid(*gate);
         }
@@ -1197,14 +1345,13 @@ impl ReferenceModel {
     }
 
     /// The values averaged, for each query head, by the softmax of the scaled
-    /// inner products of the query with the keys of the first `positions`
-    /// positions.
+    /// inner products of the query with the keys of `positions`.
     fn attention_heads(
         &self,
         query: &[f32],
         keys: &[f32],
         values: &[f32],
-        positions: usize,
+        positions: &[usize],
     ) -> Vec<f32> {
         let key_length = self.key_length;
         let value_length = self.value_length;
@@ -1218,7 +1365,8 @@ impl ReferenceModel {
             .for_each(|(head, output)| {
                 let kv_head = head / group_size;
                 let query = &query[head * key_length..(head + 1) * key_length];
-                let mut scores: Vec<f32> = (0..positions)
+                let mut scores: Vec<f32> = positions
+                    .iter()
                     .map(|position| {
                         let start = (position * kv_head_count + kv_head) * key_length;
                         let key = &keys[start..start + key_length];
@@ -1226,7 +1374,7 @@ impl ReferenceModel {
                     })
                     .collect();
                 softmax(&mut scores);
-                for (position, weight) in scores.iter().enumerate() {
+                for (position, weight) in positions.iter().zip(&scores) {
                     let start = (position * kv_head_count + kv_head) * value_length;
                     for (out, value) in output.iter_mut().zip(&values[start..start + value_length])
                     {
@@ -1278,7 +1426,11 @@ impl ReferenceModel {
         rms_norm_heads(&mut retrieved, &delta_net.output_norm, epsilon);
         let gate = self.project(&delta_net.output_gate, input);
         for (retrieved, gate) in retrieved.iter_mut().zip(&gate) {
-            *retrieved *= silu(*gate);
+            *retrieved *= if delta_net.sigmoid_gate {
+                sigmoid(*gate)
+            } else {
+                silu(*gate)
+            };
         }
         self.multiply(&delta_net.output, &[&delta_net.output], &retrieved, output);
     }
@@ -1458,7 +1610,7 @@ pub(crate) mod tests {
     pub(crate) fn randomise_tensor(bytes: &mut [u8], name: &str, seed: u64) -> Vec<f64> {
         let file = crate::gguf::tests::parse(bytes).unwrap();
         let info = file.tensor(name).unwrap();
-        let start = (file.data_offset + info.offset) as usize;
+        let start = (file.parts[0].data_offset + info.offset) as usize;
         let count = info.dimensions.iter().product::<u64>() as usize;
         let mut state = seed;
         bytes[start..start + 4 * count]

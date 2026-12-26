@@ -11,6 +11,9 @@
 //! - `ET_LLAMA_QWEN35_4B`: `Qwen3.5-4B-Q8_0.gguf` (two value heads per key
 //!   head, layer kinds given per layer);
 //! - `ET_LLAMA_QWEN36`: `Qwen3.6-35B-A3B-Q4_K_M.gguf` (mixture of experts);
+//! - `ET_LLAMA_QWEN4`: `Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf`, with the
+//!   other parts beside it (hyper-connections, block-sparse attention, n-gram
+//!   embedding);
 //! - `ET_LLAMA_LLAMA31_8B`: `Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf` (rotary
 //!   frequency factors of `rope_freqs.weight`).
 //!
@@ -20,6 +23,7 @@
 //! ET_LLAMA_QWEN35=~/models/Qwen3.5-0.8B-Q8_0.gguf \
 //! ET_LLAMA_QWEN35_4B=~/models/Qwen3.5-4B-Q8_0.gguf \
 //! ET_LLAMA_QWEN36=~/models/Qwen3.6-35B-A3B-Q4_K_M.gguf \
+//! ET_LLAMA_QWEN4=~/models/Qwen4-35B-A3B-Q4_K_M/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf \
 //! ET_LLAMA_LLAMA31_8B=~/models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf \
 //!     cargo test --release --test models -- --nocapture
 //! ```
@@ -147,6 +151,12 @@ fn qwen35_4b_tokenises_and_generates() {
 #[test]
 fn qwen36_tokenises_and_generates() {
     check_qwen35("ET_LLAMA_QWEN36");
+}
+
+/// The texts of the check have the same tokens in Qwen4 as in Qwen3.5.
+#[test]
+fn qwen4_tokenises_and_generates() {
+    check_qwen35("ET_LLAMA_QWEN4");
 }
 
 /// The expected tokens are those of llama.cpp. The words written with

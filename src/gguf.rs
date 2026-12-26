@@ -9,12 +9,16 @@
 //! All integers are little-endian. Version 3 permits big-endian files; these
 //! are recognised and rejected, since the host and the ET-SoC-1 are both
 //! little-endian.
+//!
+//! A large model may be divided over several files, of which the first holds
+//! the metadata of the model and each has a tensor table of its own.
+//! [`GgufFile::open`] reads every part and presents them as one file.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The four bytes with which every GGUF file begins.
 pub const GGUF_MAGIC: [u8; 4] = *b"GGUF";
@@ -32,6 +36,15 @@ const MAX_ARRAY_DEPTH: u32 = 8;
 /// file, so that a corrupt count cannot force a large allocation before the
 /// data it describes has been read.
 const MAX_RESERVED_ELEMENTS: u64 = 1 << 16;
+
+/// Metadata key of the number of files over which a model is divided.
+const PART_COUNT_KEY: &str = "split.count";
+
+/// Metadata key of the index, from 0, of a part of a divided model.
+const PART_INDEX_KEY: &str = "split.no";
+
+/// Metadata key of the number of tensors in all parts of a divided model.
+const PART_TENSOR_COUNT_KEY: &str = "split.tensors.count";
 
 /// Failure to parse a GGUF file.
 #[derive(Debug)]
@@ -381,6 +394,7 @@ impl GgmlType {
     pub const Q4_K: Self = Self(12);
     pub const Q6_K: Self = Self(14);
     pub const BF16: Self = Self(30);
+    pub const IQ4_NL: Self = Self(20);
 
     fn entry(self) -> Option<&'static (u32, &'static str, u64, u64)> {
         GGML_TYPES.iter().find(|entry| entry.0 == self.0)
@@ -414,7 +428,9 @@ pub struct TensorInfo {
     /// Extent of each dimension, innermost (contiguous) first, as in GGML.
     pub dimensions: Vec<u64>,
     pub tensor_type: GgmlType,
-    /// Offset in bytes from the start of the tensor data section.
+    /// Index of the part ([`GgufFile::parts`]) that holds the tensor.
+    pub part: usize,
+    /// Offset in bytes from the start of the tensor data section of the part.
     pub offset: u64,
 }
 
@@ -447,6 +463,14 @@ pub struct GgufFile {
     pub metadata: BTreeMap<String, MetadataValue>,
     /// Tensor descriptors, in file order.
     pub tensors: Vec<TensorInfo>,
+    /// The files that hold the tensor data, in order; one unless the model is
+    /// divided.
+    pub parts: Vec<GgufPart>,
+}
+
+/// Extent of one file of a model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GgufPart {
     /// Alignment of the tensor data, from `general.alignment` or
     /// [`DEFAULT_ALIGNMENT`].
     pub alignment: u64,
@@ -457,11 +481,118 @@ pub struct GgufFile {
 }
 
 impl GgufFile {
-    /// Opens and parses the file at `path`.
+    /// Opens and parses the file at `path`. If it is the first part of a
+    /// divided model, the other parts are read as well and their tensors
+    /// appended; the metadata are those of the first part.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, GgufError> {
+        let path = path.as_ref();
+        let mut model = Self::open_part(path)?;
+        for (index, part_path) in model.part_paths(path)?.iter().enumerate().skip(1) {
+            let part = Self::open_part(part_path).map_err(|error| match error {
+                GgufError::Io(error) => GgufError::Io(io::Error::new(
+                    error.kind(),
+                    format!("{}: {error}", part_path.display()),
+                )),
+                other => malformed(format!("{}: {other}", part_path.display())),
+            })?;
+            model.append_part(index, part)?;
+        }
+        model.validate_tensor_count()?;
+        Ok(model)
+    }
+
+    /// Parses one file, whether or not it is a part of a divided model.
+    fn open_part(path: &Path) -> Result<Self, GgufError> {
         let file = File::open(path)?;
         let file_length = file.metadata()?.len();
         Self::read(BufReader::new(file), file_length)
+    }
+
+    /// The integer stored under `key`, 0 if the key is absent.
+    fn part_integer(&self, key: &str) -> Result<u64, GgufError> {
+        self.optional_u64(key)
+            .map(Option::unwrap_or_default)
+            .map_err(|error| malformed(error.to_string()))
+    }
+
+    /// Paths of every part of the model whose first part is at `path`, in
+    /// order, that part included.
+    ///
+    /// The parts lie in one directory and bear the names that llama.cpp gives
+    /// them, `NAME-00001-of-00003.gguf` and so on.
+    pub fn part_paths(&self, path: &Path) -> Result<Vec<PathBuf>, GgufError> {
+        let part_count = self.part_integer(PART_COUNT_KEY)?;
+        if part_count <= 1 {
+            return Ok(vec![path.to_owned()]);
+        }
+        let index = self.part_integer(PART_INDEX_KEY)?;
+        if index != 0 {
+            return Err(malformed(format!(
+                "the file is part {} of {part_count}; the first part is to be opened",
+                index + 1
+            )));
+        }
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        let stem = name
+            .strip_suffix(&format!("-00001-of-{part_count:05}.gguf"))
+            .ok_or_else(|| {
+                malformed(format!(
+                    "the file is the first of {part_count} parts, but its name does not end in \
+                     -00001-of-{part_count:05}.gguf"
+                ))
+            })?;
+        Ok((1..=part_count)
+            .map(|number| {
+                path.with_file_name(format!("{stem}-{number:05}-of-{part_count:05}.gguf"))
+            })
+            .collect())
+    }
+
+    /// Appends the tensors of `part`, the part of index `index`.
+    fn append_part(&mut self, index: usize, part: Self) -> Result<(), GgufError> {
+        let expected = (index as u64, self.part_integer(PART_COUNT_KEY)?);
+        let found = (
+            part.part_integer(PART_INDEX_KEY)?,
+            part.part_integer(PART_COUNT_KEY)?,
+        );
+        if found != expected {
+            return Err(malformed(format!(
+                "the file named as part {} of {} describes itself as part {} of {}",
+                expected.0 + 1,
+                expected.1,
+                found.0 + 1,
+                found.1
+            )));
+        }
+        let part_index = self.parts.len();
+        self.parts.extend(part.parts);
+        self.tensors
+            .extend(part.tensors.into_iter().map(|tensor| TensorInfo {
+                part: part_index,
+                ..tensor
+            }));
+        Ok(())
+    }
+
+    /// Checks that the parts together hold the number of tensors that the
+    /// first one states, no two of the same name.
+    fn validate_tensor_count(&self) -> Result<(), GgufError> {
+        let expected = self.part_integer(PART_TENSOR_COUNT_KEY)?;
+        let names: HashSet<&str> = self
+            .tensors
+            .iter()
+            .map(|tensor| tensor.name.as_str())
+            .collect();
+        if self.parts.len() > 1 && names.len() as u64 != expected {
+            return Err(malformed(format!(
+                "the parts hold {} distinct tensors; {expected} are expected",
+                names.len()
+            )));
+        }
+        Ok(())
     }
 
     /// Parses a GGUF file from `source`, positioned at its first byte, whose
@@ -521,6 +652,7 @@ impl GgufFile {
                 name,
                 dimensions,
                 tensor_type,
+                part: 0,
                 offset,
             });
         }
@@ -548,9 +680,11 @@ impl GgufFile {
             version,
             metadata,
             tensors,
-            alignment,
-            data_offset,
-            file_length,
+            parts: vec![GgufPart {
+                alignment,
+                data_offset,
+                file_length,
+            }],
         };
         file.validate_tensor_extents()?;
         Ok(file)
@@ -602,19 +736,31 @@ impl GgufFile {
         })
     }
 
+    /// The array of non-negative integers, of any width, stored under `key`.
+    pub fn optional_u64_array(&self, key: &str) -> Result<Option<Vec<u64>>, MetadataTypeError> {
+        self.optional(key, "an array of non-negative integers", |value| {
+            value
+                .as_array()?
+                .iter()
+                .map(MetadataValue::as_u64)
+                .collect()
+        })
+    }
+
     /// The string stored under `key`.
     pub fn optional_str(&self, key: &str) -> Result<Option<&str>, MetadataTypeError> {
         self.optional(key, "a string", MetadataValue::as_str)
     }
 
     fn validate_tensor_extents(&self) -> Result<(), GgufError> {
-        let data_length = self.file_length - self.data_offset;
         let mut extents = Vec::with_capacity(self.tensors.len());
         for tensor in &self.tensors {
-            if !tensor.offset.is_multiple_of(self.alignment) {
+            let part = &self.parts[tensor.part];
+            let data_length = part.file_length - part.data_offset;
+            if !tensor.offset.is_multiple_of(part.alignment) {
                 return Err(malformed(format!(
                     "tensor {:?} begins at offset {}, which is not a multiple of the alignment {}",
-                    tensor.name, tensor.offset, self.alignment
+                    tensor.name, tensor.offset, part.alignment
                 )));
             }
             let size = match tensor.tensor_type.block_layout() {
@@ -667,25 +813,33 @@ impl GgufFile {
 
     /// Size in bytes of every tensor, in file order. The size of a tensor of
     /// unrecognised type is taken as the distance from its offset to the next
-    /// tensor's offset (or to the end of the file), which includes any
+    /// tensor's offset (or to the end of its file), which includes any
     /// alignment padding and is therefore an upper bound.
     pub fn tensor_sizes(&self) -> Vec<u64> {
-        let data_length = self.file_length - self.data_offset;
-        let mut offsets: Vec<u64> = self.tensors.iter().map(|tensor| tensor.offset).collect();
+        let mut offsets: Vec<(usize, u64)> = self
+            .tensors
+            .iter()
+            .map(|tensor| (tensor.part, tensor.offset))
+            .collect();
         offsets.sort_unstable();
         self.tensors
             .iter()
             .map(|tensor| {
                 tensor.byte_size().unwrap_or_else(|| {
+                    let part = &self.parts[tensor.part];
                     let next = offsets
                         .iter()
-                        .copied()
-                        .find(|&offset| offset > tensor.offset)
-                        .unwrap_or(data_length);
+                        .find(|&&(index, offset)| index == tensor.part && offset > tensor.offset)
+                        .map_or(part.file_length - part.data_offset, |&(_, offset)| offset);
                     next - tensor.offset
                 })
             })
             .collect()
+    }
+
+    /// Total length in bytes of the files of the model.
+    pub fn file_length(&self) -> u64 {
+        self.parts.iter().map(|part| part.file_length).sum()
     }
 
     /// Total size in bytes of all tensor data.
@@ -838,6 +992,19 @@ pub(crate) mod tests {
             self.raw(key, 9, payload)
         }
 
+        pub(crate) fn u64_array(self, key: &str, values: &[u64]) -> Self {
+            let mut payload = 10_u32.to_le_bytes().to_vec();
+            payload.extend((values.len() as u64).to_le_bytes());
+            payload.extend(values.iter().flat_map(|value| value.to_le_bytes()));
+            self.raw(key, 9, payload)
+        }
+
+        /// Removes the metadata key `key`.
+        pub(crate) fn without(mut self, key: &str) -> Self {
+            self.metadata.retain(|(present, ..)| present != key);
+            self
+        }
+
         pub(crate) fn string_array(self, key: &str, values: &[&str]) -> Self {
             let mut payload = 8_u32.to_le_bytes().to_vec();
             payload.extend_from_slice(&(values.len() as u64).to_le_bytes());
@@ -881,6 +1048,7 @@ pub(crate) mod tests {
                         name: name.clone(),
                         dimensions: dimensions.clone(),
                         tensor_type: GgmlType(*type_code),
+                        part: 0,
                         offset: *offset,
                     };
                     (offset + info.byte_size().unwrap_or(0)).next_multiple_of(self.alignment)
@@ -954,7 +1122,7 @@ pub(crate) mod tests {
         assert_eq!(tokens.to_string(), "[3 x string: \"<s>\" \"</s>\" \"a\"]");
 
         assert_eq!(file.tensors.len(), 3);
-        assert_eq!(file.data_offset % DEFAULT_ALIGNMENT, 0);
+        assert_eq!(file.parts[0].data_offset % DEFAULT_ALIGNMENT, 0);
         // F16 64 x 3 = 384 bytes; Q8_0 64 x 64 = 128 blocks of 34 bytes.
         assert_eq!(file.tensor_sizes(), vec![384, 128 * 34, 256]);
         assert_eq!(file.tensor("blk.0.attn_q.weight").unwrap().offset, 384);
@@ -967,6 +1135,7 @@ pub(crate) mod tests {
             name: String::new(),
             dimensions: dimensions.to_vec(),
             tensor_type,
+            part: 0,
             offset: 0,
         };
         assert_eq!(
@@ -1043,5 +1212,67 @@ pub(crate) mod tests {
             .build();
         let file = parse(&bytes).unwrap();
         assert_eq!(file.tensor_sizes(), vec![64, 32]);
+    }
+
+    /// Writes a model of three parts, of which the first holds no tensor, to
+    /// a new directory and returns the path of the first part.
+    fn write_parts(directory: &str, tensor_count: u32, third_index: u32) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!("{directory}-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let part = |index: u32| {
+            GgufBuilder::new()
+                .u32(PART_INDEX_KEY, index)
+                .u32(PART_COUNT_KEY, 3)
+                .u32(PART_TENSOR_COUNT_KEY, tensor_count)
+        };
+        let parts = [
+            part(0).string("general.architecture", "llama"),
+            part(1)
+                .tensor("a", &[8], GgmlType::F32)
+                .tensor("b", &[16], GgmlType(1000)),
+            part(third_index).tensor("c", &[64], GgmlType::F32),
+        ];
+        for (index, part) in parts.iter().enumerate() {
+            let name = format!("model-{:05}-of-00003.gguf", index + 1);
+            std::fs::write(directory.join(name), part.build()).unwrap();
+        }
+        directory.join("model-00001-of-00003.gguf")
+    }
+
+    #[test]
+    fn joins_the_parts_of_a_model() {
+        let path = write_parts("et-llama-parts", 3, 2);
+        let file = GgufFile::open(&path).unwrap();
+        assert_eq!(file.architecture(), Some("llama"));
+        let located: Vec<_> = file
+            .tensors
+            .iter()
+            .map(|tensor| (tensor.name.as_str(), tensor.part, tensor.offset))
+            .collect();
+        assert_eq!(located, [("a", 1, 0), ("b", 1, 32), ("c", 2, 0)]);
+        // The size of the unrecognised type extends to the end of its part.
+        assert_eq!(file.tensor_sizes(), [32, 0, 256]);
+        assert_eq!(file.parts.len(), 3);
+
+        let second = path.with_file_name("model-00002-of-00003.gguf");
+        let error = GgufFile::open(&second).unwrap_err().to_string();
+        assert!(error.contains("part 2 of 3"), "{error}");
+        std::fs::remove_file(&second).unwrap();
+        let error = GgufFile::open(&path).unwrap_err().to_string();
+        assert!(error.contains("model-00002-of-00003"), "{error}");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn rejects_inconsistent_parts() {
+        for (directory, tensor_count, third_index, expected) in [
+            ("et-llama-count", 4, 2, "4 are expected"),
+            ("et-llama-index", 3, 1, "describes itself as part 2 of 3"),
+        ] {
+            let path = write_parts(directory, tensor_count, third_index);
+            let error = GgufFile::open(&path).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
     }
 }

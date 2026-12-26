@@ -27,7 +27,9 @@ approached through Qwen3.5 and Qwen3.6. Qwen3.5 0.8B Q8_0, with its
 recurrent and gated-attention layers, runs on the device at 59.5 tokens/s, in
 agreement with the host reference and through it with llama.cpp. So does
 Qwen3.6 35B-A3B Q4_K_M, a mixture of 256 experts whose weights occupy 20.2 GB
-of device memory, at 17.4 tokens/s.
+of device memory, at 17.4 tokens/s. Qwen4-35B-A3B Q4_K_M runs on the host
+reference, in agreement with llama.cpp; its device operators are the next
+step.
 
 `et-llama info` assesses a GGUF model against the device; `et-llama tokenise`
 runs the tokeniser; `et-llama generate` runs the model on the device, with
@@ -37,7 +39,11 @@ host. Both accept models of the Llama, Qwen2, Qwen3.5 (`qwen35`) and Qwen3.6
 mixture-of-experts (`qwen35moe`) architectures stored as F32, F16, BF16,
 Q8_0, Q4_K or Q6_K. The device path requires every model dimension (width,
 head dimension, feed-forward length, that of an expert included, vocabulary,
-and the value heads of recurrent layers) to be a multiple of 16.
+and the value heads of recurrent layers) to be a multiple of 16. With `--cpu`,
+`et-llama generate` also accepts the Qwen 4 architecture (`qwen4exp`), which
+the device does not yet evaluate. A model stored in several files is named by
+the first, `NAME-00001-of-0000M.gguf`; the others are read from the same
+directory.
 
 ## Building
 
@@ -180,6 +186,7 @@ ET_LLAMA_QWEN2=~/models/qwen2.5-0.5b-instruct-q8_0.gguf \
 ET_LLAMA_QWEN35=~/models/Qwen3.5-0.8B-Q8_0.gguf \
 ET_LLAMA_QWEN35_4B=~/models/Qwen3.5-4B-Q8_0.gguf \
 ET_LLAMA_QWEN36=~/models/Qwen3.6-35B-A3B-Q4_K_M.gguf \
+ET_LLAMA_QWEN4=~/models/Qwen4-35B-A3B-Q4_K_M/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf \
 ET_LLAMA_LLAMA31_8B=~/models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf \
     cargo test --release --test models
 ```

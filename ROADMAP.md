@@ -1120,6 +1120,20 @@ prediction module. In llama.cpp the architecture is `qwen4exp`, whose source
 
 Beyond milestones 5 and 6:
 
+- [x] Host: architecture `qwen4exp` and a reference that evaluates every
+      item below, sparse attention included (2026-12-26). Over 75 positions
+      of the complete model its logits differ by at most 8.7e-5 from those of
+      llama.cpp given the same weights expanded to F32 (relative rms 3.3e-6),
+      and the most probable token is the same at each. The number of attended
+      tokens was lowered from 2048 to 16 in both programs, so that the choice
+      of blocks takes effect from the twentieth token; the text contains an
+      end-of-document token, which cuts the n-grams. On the file as stored
+      llama.cpp also rounds activations to 8 bits, and departs from its own
+      F32 evaluation by 13.7% (median relative rms), and in the most probable
+      token at 4 of the 75 positions; it is therefore no yardstick for the
+      device. The reference generates 6.4 tokens/s on the development host.
+      The device refuses the architecture until the items below are
+      complete.
 - [ ] The residual stream of 4 branches (hyper-connections). Before each
       mixer and each feed-forward network, the branches are normalised
       (RMSNorm of each) and gated by a bottleneck of rank 256 (down product,
@@ -1145,13 +1159,18 @@ Beyond milestones 5 and 6:
       positive parts of the products; the 512 best blocks and the incomplete
       last block; and attention over the selected positions. Required for
       practical use, since the model reasons at length before answering.
-- [ ] Tokeniser: the `qwen35` splitting expression, with a word that is
-      itself a token taken whole before any merge (`qwen4`).
+- [x] Tokeniser: the `qwen35` splitting expression, with a word that is
+      itself a token taken whole before any merge (`qwen4`; 2026-12-26). The
+      tokens equal those of llama.cpp for source code, documentation, chat
+      markup, several scripts and the 102,309 words of the vocabulary. In
+      20,000 random code points three places differ, each after a hieroglyph
+      that Unicode 16 added and that the tables of llama.cpp lack.
 - [ ] Sampler of milestone 9 (temperature 1.0, top-p 0.95 and top-k 20 are
       recommended by the model card), and the chat template with its
       reasoning levels. Neither depends on the device.
-- [ ] GGUF files in several parts (`split.count`), in which form the model is
-      published.
+- [x] GGUF files in several parts (`split.count`), in which form the model is
+      published: the first part is named, and the others are found beside it
+      (2026-12-26).
 - [ ] Agreement with llama.cpp; then the rate against the ceiling of 18
       tokens/s, and the power of the device measured on aifoundry3, for
       tokens per second per watt.
@@ -1161,9 +1180,9 @@ The weights read per token of the ggml-org Q4_K_M file divide as follows.
 | Weights                                  | Per token |
 |------------------------------------------|-----------|
 | Routed experts (8 of 256, Q4_K)          | 0.57 GB   |
-| Everything else in the layers (mostly Q8_0) | 2.12 GB |
+| Everything else in the layers (mostly Q8_0) | 2.17 GB |
 | Output projection (Q8_0)                 | 0.54 GB   |
-| Total                                    | 3.23 GB   |
+| Total                                    | 3.27 GB   |
 
 The experts are thus a sixth of the traffic. Were the remaining Q8_0 and
 BF16 matrices held in Q4_K, and the output projection in Q6_K, the total

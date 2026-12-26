@@ -6,12 +6,15 @@
 //! decoder-only architectures of the Llama family (`llama`, `qwen2` and
 //! others that share the same tensor layout). The hybrid architecture
 //! `qwen35` adds those of its recurrent (Gated DeltaNet) layers, and
-//! `qwen35moe` further adds those of its mixtures of experts.
+//! `qwen35moe` further adds those of its mixtures of experts. `qwen4exp` has
+//! all of these, and those of its hyper-connections, of the indexer of its
+//! sparse attention and of its n-gram embedding.
 
 use std::fmt;
 
 use crate::delta_net::DeltaNetShape;
 use crate::gguf::{GgufFile, MetadataTypeError, MetadataValue};
+use crate::ngram::NgramShape;
 
 /// Architecture whose layers are Gated DeltaNet or gated attention (Qwen3.5).
 pub const QWEN35_ARCHITECTURE: &str = "qwen35";
@@ -20,12 +23,18 @@ pub const QWEN35_ARCHITECTURE: &str = "qwen35";
 /// mixtures of experts (Qwen3.6 35B-A3B).
 pub const QWEN35MOE_ARCHITECTURE: &str = "qwen35moe";
 
+/// Architecture that adds to the layers of [`QWEN35MOE_ARCHITECTURE`] a
+/// residual of several streams, sparse attention and an n-gram embedding
+/// (Qwen 4 35B-A3B).
+pub const QWEN4_ARCHITECTURE: &str = "qwen4exp";
+
 /// Architectures that the host reference evaluates.
 pub const HOST_ARCHITECTURES: &[&str] = &[
     "llama",
     "qwen2",
     QWEN35_ARCHITECTURE,
     QWEN35MOE_ARCHITECTURE,
+    QWEN4_ARCHITECTURE,
 ];
 
 /// Architectures that the device evaluates.
@@ -45,6 +54,9 @@ pub const TOKEN_EMBEDDING_TENSOR: &str = "token_embd.weight";
 /// Name of the output (logit) projection tensor. When absent, the output
 /// projection reuses the token embedding (tied embeddings).
 pub const OUTPUT_TENSOR: &str = "output.weight";
+
+/// Name of the tensor that holds the rows of the n-gram embedding.
+pub const NGRAM_TABLE_TENSOR: &str = "per_layer_token_embd.weight";
 
 /// Suffix of the names of the tensors that hold one matrix for each routed
 /// expert.
@@ -206,11 +218,7 @@ pub struct ExpertShape {
 impl ExpertShape {
     /// Reads the dimensions of the mixtures of experts of `architecture`.
     fn from_gguf(file: &GgufFile, architecture: &str) -> Result<Self, ModelConfigError> {
-        let integer = |suffix: &str| {
-            let key = format!("{architecture}.{suffix}");
-            file.optional_u64(&key)?
-                .ok_or(ModelConfigError::MissingKey(key))
-        };
+        let integer = |suffix: &str| required_integer(file, architecture, suffix);
         let shape = Self {
             expert_count: integer("expert_count")?,
             used_count: integer("expert_used_count")?,
@@ -226,6 +234,104 @@ impl ExpertShape {
         }
         Ok(shape)
     }
+}
+
+/// Dimensions of the hyper-connections, which replace the residual by several
+/// streams mixed before, and unequally updated after, each part of a layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HyperConnectionShape {
+    /// Number of residual streams, each of the embedding length.
+    pub stream_count: u64,
+    /// Rank of the projection that yields the mixing gates.
+    pub rank: u64,
+}
+
+impl HyperConnectionShape {
+    /// Reads the dimensions of the hyper-connections of `architecture`.
+    fn from_gguf(file: &GgufFile, architecture: &str) -> Result<Self, ModelConfigError> {
+        let shape = Self {
+            stream_count: required_integer(file, architecture, "hyper_connection.count")?,
+            rank: required_integer(file, architecture, "hyper_connection.low_rank")?,
+        };
+        if shape.stream_count < 2 || shape.rank == 0 {
+            return Err(ModelConfigError::Inconsistent(format!("{shape:?}")));
+        }
+        Ok(shape)
+    }
+}
+
+/// Dimensions of the indexer of sparse attention, which chooses the blocks of
+/// consecutive tokens that the attention of each token reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexerShape {
+    /// Number of query heads of the indexer; its keys have one head.
+    pub head_count: u64,
+    /// Length of each head.
+    pub key_length: u64,
+    /// Number of consecutive tokens in a block, which share one key.
+    pub block_length: u64,
+    /// Greatest number of complete blocks chosen for a token.
+    pub block_count: u64,
+}
+
+impl IndexerShape {
+    /// Reads the dimensions of the indexer of `architecture`, whose attention
+    /// layers are those that `recurrent` leaves out of `layer_count`.
+    fn from_gguf(
+        file: &GgufFile,
+        architecture: &str,
+        layer_count: u64,
+        recurrent: &RecurrentLayers,
+    ) -> Result<Self, ModelConfigError> {
+        let ratio_key = format!("{architecture}.attention.compress_ratios");
+        let ratios = file
+            .optional_u64_array(&ratio_key)?
+            .ok_or_else(|| ModelConfigError::MissingKey(ratio_key.clone()))?;
+        let block_length = ratios.iter().copied().max().unwrap_or(0);
+        let uniform = ratios.len() as u64 == layer_count
+            && (0..layer_count)
+                .zip(&ratios)
+                .all(|(layer, &ratio)| recurrent.contains(layer) || ratio == block_length);
+        if block_length < 2 || !uniform {
+            return Err(ModelConfigError::Unsupported(format!(
+                "{ratio_key} = {ratios:?}; one ratio above 1 is required for all attention layers"
+            )));
+        }
+        let token_count = required_integer(file, architecture, "attention.indexer.top_k")?;
+        let shape = Self {
+            head_count: required_integer(file, architecture, "attention.indexer.head_count")?,
+            key_length: required_integer(file, architecture, "attention.indexer.key_length")?,
+            block_length,
+            block_count: token_count / block_length,
+        };
+        if shape.head_count == 0
+            || shape.key_length == 0
+            || token_count == 0
+            || !token_count.is_multiple_of(block_length)
+        {
+            return Err(ModelConfigError::Inconsistent(format!(
+                "{shape:?} for {token_count} tokens"
+            )));
+        }
+        Ok(shape)
+    }
+
+    /// Greatest number of positions that the attention of a token reads: the
+    /// chosen blocks and an incomplete one.
+    pub fn attended_positions(&self) -> u64 {
+        self.block_count * self.block_length + self.block_length - 1
+    }
+}
+
+/// The non-negative integer stored under `suffix` of `architecture`.
+fn required_integer(
+    file: &GgufFile,
+    architecture: &str,
+    suffix: &str,
+) -> Result<u64, ModelConfigError> {
+    let key = format!("{architecture}.{suffix}");
+    file.optional_u64(&key)?
+        .ok_or(ModelConfigError::MissingKey(key))
 }
 
 /// Hyperparameters of a decoder-only transformer.
@@ -264,6 +370,14 @@ pub struct ModelConfig {
     /// Mixture of experts of every layer; `None` when the feed-forward
     /// networks are dense.
     pub experts: Option<ExpertShape>,
+    /// Hyper-connections; `None` when the residual is one stream to which the
+    /// output of each part of a layer is added.
+    pub hyper_connections: Option<HyperConnectionShape>,
+    /// Indexer of sparse attention; `None` when each token attends to every
+    /// earlier one.
+    pub indexer: Option<IndexerShape>,
+    /// N-gram embedding, if the model has one.
+    pub ngram: Option<NgramShape>,
 }
 
 impl ModelConfig {
@@ -315,8 +429,20 @@ impl ModelConfig {
         let recurrent = is_hybrid(&architecture)
             .then(|| RecurrentLayers::from_gguf(file, &architecture, layer_count))
             .transpose()?;
-        let experts = (architecture == QWEN35MOE_ARCHITECTURE)
+        let is_qwen4 = architecture == QWEN4_ARCHITECTURE;
+        let experts = (is_qwen4 || architecture == QWEN35MOE_ARCHITECTURE)
             .then(|| ExpertShape::from_gguf(file, &architecture))
+            .transpose()?;
+        let hyper_connections = is_qwen4
+            .then(|| HyperConnectionShape::from_gguf(file, &architecture))
+            .transpose()?;
+        let indexer = recurrent
+            .as_ref()
+            .filter(|_| is_qwen4)
+            .map(|recurrent| IndexerShape::from_gguf(file, &architecture, layer_count, recurrent))
+            .transpose()?;
+        let ngram = is_qwen4
+            .then(|| NgramShape::from_gguf(file, &architecture, layer_count))
             .transpose()?;
 
         Ok(Self {
@@ -335,7 +461,16 @@ impl ModelConfig {
             vocabulary_size,
             recurrent,
             experts,
+            hyper_connections,
+            indexer,
+            ngram,
         })
+    }
+
+    /// Number of residual streams.
+    pub fn stream_count(&self) -> u64 {
+        self.hyper_connections
+            .map_or(1, |hyper_connections| hyper_connections.stream_count)
     }
 
     /// Whether the layers are those of Qwen3.5: Gated DeltaNet or gated
@@ -380,26 +515,34 @@ impl ModelConfig {
     }
 
     /// Bytes of recurrent state over all layers: the state matrices and the
-    /// convolution history. Their size does not depend on the context.
+    /// convolution histories, that of the n-gram embedding included. Their
+    /// size does not depend on the context.
     pub fn recurrent_state_bytes(&self) -> u64 {
-        self.recurrent.as_ref().map_or(0, |recurrent| {
+        let layers = self.recurrent.as_ref().map_or(0, |recurrent| {
             let shape = recurrent.shape;
             self.recurrent_layer_count()
                 * (shape.state_elements() + shape.history_elements()) as u64
-                * RECURRENT_STATE_ELEMENT_BYTES
-        })
+        });
+        let ngram = self.ngram.as_ref().map_or(0, |ngram| {
+            let past_tokens = (ngram.convolution_length - 1) * ngram.ngram_length();
+            past_tokens as u64 * self.stream_count() * self.embedding_length
+        });
+        (layers + ngram) * RECURRENT_STATE_ELEMENT_BYTES
     }
 
     /// Bytes of recurrent state read and written to generate one token: each
     /// state matrix is read and written once, and of the convolution window
     /// the past tokens are read and the current one is written.
     pub fn recurrent_state_traffic_per_token(&self) -> u64 {
-        self.recurrent.as_ref().map_or(0, |recurrent| {
+        let layers = self.recurrent.as_ref().map_or(0, |recurrent| {
             let shape = recurrent.shape;
             self.recurrent_layer_count()
                 * (2 * shape.state_elements() + shape.convolution_length * shape.channels()) as u64
-                * RECURRENT_STATE_ELEMENT_BYTES
-        })
+        });
+        let ngram = self.ngram.as_ref().map_or(0, |ngram| {
+            ngram.convolution_length as u64 * self.stream_count() * self.embedding_length
+        });
+        (layers + ngram) * RECURRENT_STATE_ELEMENT_BYTES
     }
 
     /// Number of query heads that share each key/value head.
@@ -419,7 +562,10 @@ impl ModelConfig {
 
 /// Whether the layers of `architecture` are Gated DeltaNet or gated attention.
 fn is_hybrid(architecture: &str) -> bool {
-    matches!(architecture, QWEN35_ARCHITECTURE | QWEN35MOE_ARCHITECTURE)
+    matches!(
+        architecture,
+        QWEN35_ARCHITECTURE | QWEN35MOE_ARCHITECTURE | QWEN4_ARCHITECTURE
+    )
 }
 
 /// Memory traffic and residency of a model, independent of the device.
@@ -427,13 +573,20 @@ fn is_hybrid(architecture: &str) -> bool {
 pub struct ModelFootprint {
     /// Total size of the tensor data.
     pub weight_bytes: u64,
+    /// Size of the table of the n-gram embedding, which remains in the mapped
+    /// file on the host.
+    pub ngram_table_bytes: u64,
     /// Bytes of weights read to generate one token. Every weight is read once,
     /// except the token embedding, of which only one row is read, unless it
-    /// also serves as the output projection, and the routed experts, of which
-    /// only those chosen for the token are read.
+    /// also serves as the output projection, the table of the n-gram
+    /// embedding, of which only a few rows are read, and the routed experts,
+    /// of which only those chosen for the token are read.
     pub weight_bytes_per_token: u64,
     /// Bytes of key/value cache per token position, in f16.
     pub kv_cache_bytes_per_position: u64,
+    /// Greatest number of positions whose keys and values the attention of a
+    /// token reads; `None` when it reads all.
+    pub attended_positions: Option<u64>,
     /// Bytes of recurrent state, whatever the context.
     pub recurrent_state_bytes: u64,
     /// Bytes of recurrent state read and written to generate one token.
@@ -454,7 +607,10 @@ impl ModelFootprint {
             .tensors
             .iter()
             .zip(&sizes)
-            .filter(|(tensor, _)| embedding_is_streamed || tensor.name != TOKEN_EMBEDDING_TENSOR)
+            .filter(|(tensor, _)| {
+                tensor.name != NGRAM_TABLE_TENSOR
+                    && (embedding_is_streamed || tensor.name != TOKEN_EMBEDDING_TENSOR)
+            })
             .map(|(tensor, &size)| match &config.experts {
                 Some(experts) if tensor.name.ends_with(EXPERT_TENSOR_SUFFIX) => {
                     size / experts.expert_count * experts.used_count
@@ -462,10 +618,18 @@ impl ModelFootprint {
                 _ => size,
             })
             .sum();
+        let ngram_table_bytes = file
+            .tensors
+            .iter()
+            .zip(&sizes)
+            .find(|(tensor, _)| tensor.name == NGRAM_TABLE_TENSOR)
+            .map_or(0, |(_, &size)| size);
         Self {
             weight_bytes,
+            ngram_table_bytes,
             weight_bytes_per_token,
             kv_cache_bytes_per_position: config.kv_cache_bytes_per_position(KV_CACHE_ELEMENT_BYTES),
+            attended_positions: config.indexer.map(|indexer| indexer.attended_positions()),
             recurrent_state_bytes: config.recurrent_state_bytes(),
             recurrent_state_traffic_per_token: config.recurrent_state_traffic_per_token(),
         }
@@ -477,21 +641,28 @@ impl ModelFootprint {
     }
 
     /// Device memory required for the weights, the recurrent state and a
-    /// key/value cache of `context_length` tokens; activations and scratch space are excluded.
+    /// key/value cache of `context_length` tokens; the table of the n-gram
+    /// embedding, the keys of the indexer of sparse attention, activations and
+    /// scratch space are excluded.
     pub fn resident_bytes(&self, context_length: u64) -> u64 {
-        self.weight_bytes + self.recurrent_state_bytes + self.kv_cache_bytes(context_length)
+        self.weight_bytes - self.ngram_table_bytes
+            + self.recurrent_state_bytes
+            + self.kv_cache_bytes(context_length)
     }
 
     /// Upper bound on the generation rate, in tokens per second, at
     /// `bandwidth` bytes per second, when `context_length` tokens precede the
     /// token being generated. Each generated token reads the streamed weights
-    /// and the whole key/value cache once, and reads and writes the recurrent
-    /// state; compute, launch overhead and
-    /// imperfect bandwidth utilisation all lower the attainable rate.
+    /// and the attended part of the key/value cache once, and reads and writes
+    /// the recurrent state; compute, launch overhead and imperfect bandwidth
+    /// utilisation all lower the attainable rate.
     pub fn generation_ceiling(&self, bandwidth: f64, context_length: u64) -> f64 {
+        let attended_positions = self
+            .attended_positions
+            .map_or(context_length, |limit| context_length.min(limit));
         let bytes_per_token = self.weight_bytes_per_token
             + self.recurrent_state_traffic_per_token
-            + self.kv_cache_bytes(context_length);
+            + self.kv_cache_bytes(attended_positions);
         bandwidth / bytes_per_token as f64
     }
 }
@@ -501,6 +672,7 @@ mod tests {
     use super::*;
     use crate::gguf::GgmlType;
     use crate::gguf::tests::{GgufBuilder, parse};
+    use crate::reference::qwen4::tests::qwen4_model;
 
     fn small_llama(tied: bool) -> GgufBuilder {
         let builder = GgufBuilder::new()
@@ -738,6 +910,104 @@ mod tests {
                     Err(ModelConfigError::Inconsistent(_))
                 ),
                 "{suffix} = {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn reads_the_dimensions_of_qwen4() {
+        let file = parse(&qwen4_model(true).build()).unwrap();
+        let config = ModelConfig::from_gguf(&file).unwrap();
+        assert!(config.is_host_architecture() && !config.is_device_architecture());
+        assert_eq!(config.stream_count(), 3);
+        assert_eq!(
+            config.hyper_connections,
+            Some(HyperConnectionShape {
+                stream_count: 3,
+                rank: 5
+            })
+        );
+        assert_eq!(
+            config.indexer,
+            Some(IndexerShape {
+                head_count: 3,
+                key_length: 8,
+                block_length: 2,
+                block_count: 2
+            })
+        );
+        let ngram = config.ngram.as_ref().unwrap();
+        assert_eq!(
+            (ngram.layer, ngram.heads.len(), ngram.row_length),
+            (0, 4, 4)
+        );
+        // One recurrent layer: 16 matrices of 16 x 16 and 3 tokens of 512
+        // channels; and, for the n-gram embedding, whose convolution of 2
+        // tokens is dilated by 3, 3 tokens of 3 streams of 16.
+        assert_eq!(
+            config.recurrent_state_bytes(),
+            4 * (16 * 16 * 16 + 3 * 512 + 3 * 48)
+        );
+
+        // The table of 48 rows of 4 elements stays on the host, and attention
+        // reads at most 2 blocks of 2 tokens and an incomplete one.
+        let footprint = ModelFootprint::new(&file, &config);
+        assert_eq!(footprint.ngram_table_bytes, 768);
+        assert_eq!(footprint.attended_positions, Some(5));
+        assert_eq!(
+            footprint.resident_bytes(0),
+            footprint.weight_bytes - 768 + footprint.recurrent_state_bytes
+        );
+        let ceiling = |context| footprint.generation_ceiling(1.0e9, context);
+        assert!(ceiling(4) > ceiling(5));
+        assert_eq!(ceiling(5), ceiling(16));
+    }
+
+    #[test]
+    fn rejects_inconsistent_dimensions_of_qwen4() {
+        for (suffix, value) in [
+            ("hyper_connection.count", 1),
+            ("hyper_connection.low_rank", 0),
+            ("attention.indexer.top_k", 5),
+            ("attention.indexer.head_count", 0),
+            ("ple.ngram_size", 2),
+            ("ple.heads_per_ngram", 3),
+            ("ple.conv_kernel", 0),
+        ] {
+            let key = format!("{QWEN4_ARCHITECTURE}.{suffix}");
+            let builder = qwen4_model(true).without(&key);
+            let file = parse(&builder.build()).unwrap();
+            assert!(
+                matches!(
+                    ModelConfig::from_gguf(&file),
+                    Err(ModelConfigError::MissingKey(missing)) if missing == key
+                ),
+                "{suffix} absent"
+            );
+            let builder = qwen4_model(true).without(&key).u32(&key, value);
+            let file = parse(&builder.build()).unwrap();
+            assert!(
+                matches!(
+                    ModelConfig::from_gguf(&file),
+                    Err(ModelConfigError::Inconsistent(_))
+                ),
+                "{suffix} = {value}"
+            );
+        }
+        for (suffix, values) in [
+            ("attention.compress_ratios", &[0, 1][..]),
+            ("attention.compress_ratios", &[2]),
+            ("ple.layers", &[0, 1]),
+        ] {
+            let key = format!("{QWEN4_ARCHITECTURE}.{suffix}");
+            let builder = qwen4_model(true).without(&key).u64_array(&key, values);
+            let file = parse(&builder.build()).unwrap();
+            assert!(
+                matches!(
+                    ModelConfig::from_gguf(&file),
+                    Err(ModelConfigError::Unsupported(_))
+                ),
+                "{suffix} = {values:?}"
             );
         }
     }

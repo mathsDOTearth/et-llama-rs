@@ -15,7 +15,11 @@
 //!   dmin m`;
 //! - Q6_K, super-blocks of 256 elements in 210 bytes: 6-bit values `q` (low
 //!   nibbles, then high bit pairs), sixteen signed 8-bit scales `sc` for
-//!   groups of 16 and an f16 factor `d`, each element being `d sc (q - 32)`.
+//!   groups of 16 and an f16 factor `d`, each element being `d sc (q - 32)`;
+//! - IQ4_NL, blocks of 32 elements stored as an f16 scale `d` followed by 16
+//!   bytes, of which the low nibbles index the first 16 elements and the high
+//!   nibbles the others, each element being `d * table[q]` for a fixed table
+//!   of 16 signed bytes ([`IQ4_NL_VALUES`]).
 //!
 //! The k-quantised elements are evaluated in f32 in the order of llama.cpp
 //! (`dequantize_row_q4_K`, `dequantize_row_q6_K`).
@@ -38,6 +42,18 @@ pub const Q4_K_BLOCK_BYTES: usize = 144;
 /// Bytes of a Q6_K super-block.
 pub const Q6_K_BLOCK_BYTES: usize = 210;
 
+/// Number of elements in an IQ4_NL block.
+pub const IQ4_NL_BLOCK_ELEMENTS: usize = 32;
+
+/// Bytes of an IQ4_NL block: an f16 scale and 32 indices of 4 bits.
+pub const IQ4_NL_BLOCK_BYTES: usize = 2 + IQ4_NL_BLOCK_ELEMENTS / 2;
+
+/// Values, before scaling, that the indices of IQ4_NL denote (llama.cpp
+/// `kvalues_iq4nl`).
+pub const IQ4_NL_VALUES: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
 /// A weight format that the host can convert to f32.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostFormat {
@@ -49,6 +65,7 @@ pub enum HostFormat {
     Q4_K,
     #[allow(non_camel_case_types)]
     Q6_K,
+    Iq4Nl,
 }
 
 impl HostFormat {
@@ -61,6 +78,7 @@ impl HostFormat {
             GgmlType::Q8_0 => Some(Self::Q8_0),
             GgmlType::Q4_K => Some(Self::Q4_K),
             GgmlType::Q6_K => Some(Self::Q6_K),
+            GgmlType::IQ4_NL => Some(Self::Iq4Nl),
             _ => None,
         }
     }
@@ -71,6 +89,7 @@ impl HostFormat {
             Self::F32 | Self::F16 | Self::Bf16 => 1,
             Self::Q8_0 => Q8_0_BLOCK_ELEMENTS,
             Self::Q4_K | Self::Q6_K => K_QUANT_BLOCK_ELEMENTS,
+            Self::Iq4Nl => IQ4_NL_BLOCK_ELEMENTS,
         }
     }
 
@@ -82,6 +101,7 @@ impl HostFormat {
             Self::Q8_0 => Q8_0_BLOCK_BYTES,
             Self::Q4_K => Q4_K_BLOCK_BYTES,
             Self::Q6_K => Q6_K_BLOCK_BYTES,
+            Self::Iq4Nl => IQ4_NL_BLOCK_BYTES,
         }
     }
 
@@ -174,6 +194,20 @@ fn dequantise_q6_k_block(
     }
 }
 
+/// Converts the IQ4_NL block `block` to `output` (llama.cpp
+/// `dequantize_row_iq4_nl`).
+fn dequantise_iq4_nl_block(
+    block: &[u8; IQ4_NL_BLOCK_BYTES],
+    output: &mut [f32; IQ4_NL_BLOCK_ELEMENTS],
+) {
+    let scale = f16_to_f32(read_u16(block, 0));
+    let (low, high) = output.split_at_mut(IQ4_NL_BLOCK_ELEMENTS / 2);
+    for ((low, high), &indices) in low.iter_mut().zip(high).zip(&block[2..]) {
+        *low = scale * f32::from(IQ4_NL_VALUES[usize::from(indices & 0xf)]);
+        *high = scale * f32::from(IQ4_NL_VALUES[usize::from(indices >> 4)]);
+    }
+}
+
 /// Converts super-block `block` of the k-quantised `row` to `output`.
 fn dequantise_k_quant_block(
     format: HostFormat,
@@ -237,6 +271,16 @@ pub fn dequantise_row(format: HostFormat, row: &[u8], output: &mut [f32]) {
                 }
             }
         }
+        HostFormat::Iq4Nl => {
+            for (elements, block) in output
+                .as_chunks_mut::<IQ4_NL_BLOCK_ELEMENTS>()
+                .0
+                .iter_mut()
+                .zip(row.as_chunks::<IQ4_NL_BLOCK_BYTES>().0)
+            {
+                dequantise_iq4_nl_block(block, elements);
+            }
+        }
         HostFormat::Q4_K | HostFormat::Q6_K => {
             let blocks = output.as_chunks_mut::<K_QUANT_BLOCK_ELEMENTS>().0;
             for (block, elements) in blocks.iter_mut().enumerate() {
@@ -295,6 +339,19 @@ pub fn dot_row(format: HostFormat, row: &[u8], input: &[f32]) -> f32 {
                 scale * partial.iter().sum::<f32>()
             })
             .sum(),
+        HostFormat::Iq4Nl => {
+            let mut weights = [0.0_f32; IQ4_NL_BLOCK_ELEMENTS];
+            input
+                .as_chunks::<IQ4_NL_BLOCK_ELEMENTS>()
+                .0
+                .iter()
+                .zip(row.as_chunks::<IQ4_NL_BLOCK_BYTES>().0)
+                .map(|(inputs, block)| {
+                    dequantise_iq4_nl_block(block, &mut weights);
+                    weights.iter().zip(inputs).map(|(w, x)| w * x).sum::<f32>()
+                })
+                .sum()
+        }
         HostFormat::Q4_K | HostFormat::Q6_K => {
             let mut weights = [0.0_f32; K_QUANT_BLOCK_ELEMENTS];
             let mut partial = [0.0_f32; 8];
@@ -433,6 +490,25 @@ mod tests {
             }
             assert_eq!(dot_row(format, &row, &input), partial.iter().sum::<f32>());
         }
+    }
+
+    #[test]
+    fn dequantises_and_multiplies_iq4_nl() {
+        // Scale 0.5; element i has index i % 16 in the first half and
+        // 15 - i % 16 in the second.
+        let mut row = 0x3800_u16.to_le_bytes().to_vec();
+        row.extend((0..16_u8).map(|index| index | (15 - index) << 4));
+        assert_eq!(HostFormat::Iq4Nl.row_bytes(32), Some(row.len()));
+        let mut elements = [0.0; 32];
+        dequantise_row(HostFormat::Iq4Nl, &row, &mut elements);
+        for index in 0..16 {
+            let expected = 0.5 * f32::from(IQ4_NL_VALUES[index]);
+            assert_eq!(elements[index], expected);
+            assert_eq!(elements[31 - index], expected);
+        }
+        let input: [f32; 32] = std::array::from_fn(|index| index as f32 - 7.0);
+        let expected: f32 = elements.iter().zip(&input).map(|(w, x)| w * x).sum();
+        assert_eq!(dot_row(HostFormat::Iq4Nl, &row, &input), expected);
     }
 
     #[test]

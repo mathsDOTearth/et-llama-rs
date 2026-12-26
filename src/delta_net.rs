@@ -65,16 +65,27 @@ impl DeltaNetShape {
 #[derive(Clone, Debug)]
 pub struct ConvolutionHistory {
     channels: usize,
-    /// `convolution_length - 1` tokens of `channels` elements, oldest first;
-    /// zero before the first token.
+    /// Distance, in tokens, between consecutive weights of the kernel.
+    dilation: usize,
+    /// `(convolution_length - 1) * dilation` tokens of `channels` elements,
+    /// oldest first; zero before the first token.
     inputs: Vec<f32>,
 }
 
 impl ConvolutionHistory {
+    /// The history of the convolution of a Gated DeltaNet layer.
     pub fn new(shape: &DeltaNetShape) -> Self {
+        Self::dilated(shape.channels(), shape.convolution_length, 1)
+    }
+
+    /// The history of a convolution of `channels` channels whose
+    /// `convolution_length` weights apply to the current token and to those
+    /// `dilation`, `2 * dilation`, ... tokens before it.
+    pub fn dilated(channels: usize, convolution_length: usize, dilation: usize) -> Self {
         Self {
-            channels: shape.channels(),
-            inputs: vec![0.0; shape.history_elements()],
+            channels,
+            dilation,
+            inputs: vec![0.0; (convolution_length - 1) * dilation * channels],
         }
     }
 
@@ -88,18 +99,19 @@ impl ConvolutionHistory {
         let channels = self.channels;
         let past_tokens = self.inputs.len() / channels;
         assert_eq!(values.len(), channels);
-        assert_eq!(kernel.len(), channels * (past_tokens + 1));
+        let convolution_length = past_tokens / self.dilation + 1;
+        assert_eq!(kernel.len(), channels * convolution_length);
         // The window of past tokens followed by the current one.
         self.inputs.extend_from_slice(values);
         for (channel, (value, weights)) in values
             .iter_mut()
-            .zip(kernel.chunks_exact(past_tokens + 1))
+            .zip(kernel.chunks_exact(convolution_length))
             .enumerate()
         {
             *value = weights
                 .iter()
                 .enumerate()
-                .map(|(token, weight)| self.inputs[token * channels + channel] * weight)
+                .map(|(tap, weight)| self.inputs[tap * self.dilation * channels + channel] * weight)
                 .sum();
         }
         self.inputs.drain(..channels);
@@ -248,6 +260,21 @@ mod tests {
                 [234.0, 4.0, 2.0]
             ]
         );
+    }
+
+    #[test]
+    fn dilates_the_convolution() {
+        // Weights for the tokens four before, two before and the current.
+        let kernel = [100.0, 10.0, 1.0];
+        let mut history = ConvolutionHistory::dilated(1, 3, 2);
+        let results: Vec<f32> = (1..=6)
+            .map(|token| {
+                let mut value = [token as f32];
+                history.convolve(&kernel, &mut value);
+                value[0]
+            })
+            .collect();
+        assert_eq!(results, [1.0, 2.0, 13.0, 24.0, 135.0, 246.0]);
     }
 
     #[test]

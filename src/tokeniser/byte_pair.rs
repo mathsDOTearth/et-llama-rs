@@ -152,11 +152,12 @@ impl BytePairEncoder {
         let (pattern, ignore_merges) = match pre_tokeniser {
             "qwen2" => (QWEN2_PATTERN, false),
             "qwen35" => (QWEN35_PATTERN, false),
+            "qwen4" => (QWEN35_PATTERN, true),
             "llama-bpe" | "llama3" => (LLAMA3_PATTERN, true),
             "gpt2" => (GPT2_PATTERN, false),
             other => {
                 return Err(TokeniserError::Unsupported(format!(
-                    "pre-tokeniser {other:?} (supported: qwen2, qwen35, llama-bpe, gpt2)"
+                    "pre-tokeniser {other:?} (supported: qwen2, qwen35, qwen4, llama-bpe, gpt2)"
                 )));
             }
         };

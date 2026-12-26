@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use et_llama::device::{DeviceModel, MatrixStorage};
+use et_llama::model::ModelConfig;
 use et_llama::reference::{ReferenceModel, ReferenceSession, WeightRounding, greedy};
 use et_llama::tokeniser::{Tokeniser, Utf8Stream};
 use et_llama::weights::ModelWeights;
@@ -763,6 +764,16 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
     let load_start = Instant::now();
     let weights = ModelWeights::open(&options.model_path)
         .map_err(|error| format!("{}: {error}", options.model_path.display()))?;
+    if !options.on_host {
+        let config = ModelConfig::from_gguf(weights.gguf()).map_err(|error| error.to_string())?;
+        if config.is_host_architecture() && !config.is_device_architecture() {
+            return Err(format!(
+                "the device does not evaluate the architecture {}; the host reference does, \
+                 with --cpu",
+                config.architecture
+            ));
+        }
+    }
     let tokeniser = Tokeniser::from_gguf(weights.gguf()).map_err(|error| error.to_string())?;
     // The host reference rounds the weights as the device holds them when
     // it is compared with the device.

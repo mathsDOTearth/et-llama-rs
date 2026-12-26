@@ -14,6 +14,7 @@
 //! - [`quantisation`] converts the stored weight formats to f32.
 //! - [`tokeniser`] encodes and decodes text with the model's vocabulary.
 //! - [`delta_net`] holds the recurrence of the Gated DeltaNet layers.
+//! - [`ngram`] selects the rows of the hashed n-gram embedding of Qwen 4.
 //! - [`reference`](mod@reference) evaluates the model on the host in f32.
 //! - [`device`] evaluates the model on the device, with quantised or f16
 //!   weights.
@@ -23,6 +24,7 @@ pub mod device;
 pub mod device_budget;
 pub mod gguf;
 pub mod model;
+pub mod ngram;
 pub mod quantisation;
 pub mod reference;
 pub mod tokeniser;

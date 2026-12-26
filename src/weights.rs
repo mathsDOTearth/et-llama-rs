@@ -1,6 +1,6 @@
 //! Memory-mapped access to the tensor data of a GGUF file.
 //!
-//! The file is mapped read-only; tensor data is read in place, so opening a
+//! The file, or each part of a divided model, is mapped read-only; tensor data is read in place, so opening a
 //! model costs the parse of its header and no copy of its weights. Pages are
 //! brought in by the operating system as the forward pass touches them.
 
@@ -65,28 +65,33 @@ impl From<std::io::Error> for WeightsError {
     }
 }
 
-/// A parsed GGUF file together with a read-only mapping of its contents.
+/// A parsed GGUF file together with a read-only mapping of each of its parts.
 pub struct ModelWeights {
     gguf: GgufFile,
-    mapping: Mmap,
+    mappings: Vec<Mmap>,
 }
 
 impl ModelWeights {
-    /// Opens, parses and maps the file at `path`.
+    /// Opens, parses and maps the file at `path`, and the other parts of a
+    /// divided model of which it is the first.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, WeightsError> {
         let gguf = GgufFile::open(&path)?;
-        let file = File::open(&path)?;
-        // SAFETY: the mapping is read-only. Its contents are undefined if
-        // another process truncates or rewrites the file while it is mapped,
-        // as for any memory-mapped model loader; model files are not modified
-        // in place.
-        let mapping = unsafe { Mmap::map(&file)? };
-        if (mapping.len() as u64) < gguf.file_length {
-            return Err(WeightsError::Gguf(GgufError::Malformed(
-                "the file was truncated after its header was read".to_owned(),
-            )));
+        let mut mappings = Vec::with_capacity(gguf.parts.len());
+        for (part, part_path) in gguf.parts.iter().zip(gguf.part_paths(path.as_ref())?) {
+            let file = File::open(part_path)?;
+            // SAFETY: the mapping is read-only. Its contents are undefined if
+            // another process truncates or rewrites the file while it is
+            // mapped, as for any memory-mapped model loader; model files are
+            // not modified in place.
+            let mapping = unsafe { Mmap::map(&file)? };
+            if (mapping.len() as u64) < part.file_length {
+                return Err(WeightsError::Gguf(GgufError::Malformed(
+                    "the file was truncated after its header was read".to_owned(),
+                )));
+            }
+            mappings.push(mapping);
         }
-        Ok(Self { gguf, mapping })
+        Ok(Self { gguf, mappings })
     }
 
     /// A model held in memory, parsed from the bytes of a GGUF file.
@@ -96,7 +101,10 @@ impl ModelWeights {
         let mut mapping = memmap2::MmapMut::map_anon(bytes.len()).expect("mapping succeeds");
         mapping.copy_from_slice(bytes);
         let mapping = mapping.make_read_only().expect("mapping becomes read-only");
-        Self { gguf, mapping }
+        Self {
+            gguf,
+            mappings: vec![mapping],
+        }
     }
 
     /// The parsed header.
@@ -165,6 +173,27 @@ impl ModelWeights {
             .collect())
     }
 
+    /// Locates two matrices of `input_length` columns that are projections of
+    /// one input, with the numbers of rows `output_lengths`: the tensor
+    /// `joined`, which holds the rows of the first and then those of the
+    /// second, or, if it is absent, the tensors `separate`.
+    pub fn joined_matrices(
+        &self,
+        joined: &str,
+        separate: [&str; 2],
+        input_length: usize,
+        output_lengths: [usize; 2],
+    ) -> Result<(Matrix, Matrix), WeightsError> {
+        if self.gguf.tensor(joined).is_none() {
+            return Ok((
+                self.matrix(separate[0], input_length, output_lengths[0])?,
+                self.matrix(separate[1], input_length, output_lengths[1])?,
+            ));
+        }
+        let matrix = self.matrix(joined, input_length, output_lengths.iter().sum())?;
+        Ok(matrix.split_rows(output_lengths[0]))
+    }
+
     /// Locates the one-dimensional tensor `name` as a matrix of one row of
     /// `input_length` elements.
     pub fn row_matrix(&self, name: &str, input_length: usize) -> Result<Matrix, WeightsError> {
@@ -215,15 +244,16 @@ impl ModelWeights {
             })?;
         Ok(Matrix {
             format,
-            data_offset: (self.gguf.data_offset + info.offset) as usize,
+            part: info.part,
+            data_offset: (self.gguf.parts[info.part].data_offset + info.offset) as usize,
             row_bytes,
             input_length,
             output_length,
         })
     }
 
-    fn bytes(&self, offset: usize, length: usize) -> &[u8] {
-        &self.mapping[offset..offset + length]
+    fn bytes(&self, part: usize, offset: usize, length: usize) -> &[u8] {
+        &self.mappings[part][offset..offset + length]
     }
 }
 
@@ -234,6 +264,8 @@ impl ModelWeights {
 #[derive(Clone, Copy, Debug)]
 pub struct Matrix {
     pub format: HostFormat,
+    /// Index of the part of the model that holds the matrix.
+    part: usize,
     data_offset: usize,
     row_bytes: usize,
     /// Elements per row (the innermost GGUF dimension).
@@ -260,12 +292,44 @@ impl Matrix {
     /// Encoded bytes of row `row`.
     pub fn row<'a>(&self, weights: &'a ModelWeights, row: usize) -> &'a [u8] {
         assert!(row < self.output_length, "row {row} out of range");
-        weights.bytes(self.data_offset + row * self.row_bytes, self.row_bytes)
+        weights.bytes(
+            self.part,
+            self.data_offset + row * self.row_bytes,
+            self.row_bytes,
+        )
+    }
+
+    /// The matrix formed by the first `row_count` rows and that formed by the
+    /// others, for a tensor that joins two projections of one input.
+    pub fn split_rows(&self, row_count: usize) -> (Self, Self) {
+        assert!(
+            row_count <= self.output_length,
+            "{row_count} rows of {self:?}"
+        );
+        let first = Self {
+            output_length: row_count,
+            ..*self
+        };
+        let second = Self {
+            data_offset: self.data_offset + first.byte_size(),
+            output_length: self.output_length - row_count,
+            ..*self
+        };
+        (first, second)
     }
 
     /// Converts row `row` to f32.
     pub fn dequantise_row(&self, weights: &ModelWeights, row: usize, output: &mut [f32]) {
         quantisation::dequantise_row(self.format, self.row(weights, row), output);
+    }
+
+    /// Converts every row to f32, row-major.
+    pub fn dequantise(&self, weights: &ModelWeights) -> Vec<f32> {
+        let mut values = vec![0.0; self.output_length * self.input_length];
+        for (row, output) in values.chunks_exact_mut(self.input_length).enumerate() {
+            self.dequantise_row(weights, row, output);
+        }
+        values
     }
 
     /// Inner product of row `row` with `input`.

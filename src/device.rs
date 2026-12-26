@@ -603,6 +603,12 @@ fn feed_forward_shape(
 /// positions, rounded up to a multiple of [`DECODE_BLOCK`].
 fn decoder_shape(reference: &ReferenceModel, capacity: usize) -> Result<DecoderShape, DeviceError> {
     let config = reference.config();
+    if !config.is_device_architecture() {
+        return Err(DeviceError::Unsupported(format!(
+            "the architecture {}, which only the host reference evaluates",
+            config.architecture
+        )));
+    }
     if config.key_length != config.value_length {
         return Err(DeviceError::Unsupported(format!(
             "key length {} differs from value length {}",
@@ -1533,6 +1539,17 @@ mod tests {
         let placed = layout.reserve_runs(&[(MatrixFormat::F16, 32), (MatrixFormat::F16, 16)], 16);
         assert_eq!(placed, [DeviceMatrix::f16(0), DeviceMatrix::f16(1024)]);
         assert_eq!(layout.bytes, 1536);
+    }
+
+    #[test]
+    fn refuses_an_architecture_of_the_host_only() {
+        let model = load(crate::reference::qwen4::tests::qwen4_model(true)).unwrap();
+        match decoder_shape(&model, 8) {
+            Err(DeviceError::Unsupported(reason)) => {
+                assert!(reason.contains("qwen4exp"), "{reason}");
+            }
+            _ => panic!("the architecture is refused"),
+        }
     }
 
     #[test]
