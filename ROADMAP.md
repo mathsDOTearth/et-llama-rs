@@ -1309,7 +1309,8 @@ argument from the outset, with one the only value supported at first.
       User-defined tokens, such as `<think>`, are recognised in any text, as in
       llama.cpp.
 - [x] Interactive chat: `et-llama run <model.gguf>` (2026-12-28), tried on the
-      host with Qwen3.5 0.8B; not yet run on the device.
+      host with Qwen3.5 0.8B and on the device with Qwen 4 (664bfb4: 13.0
+      tokens/s in generation, 14.1 over the prompt).
 - [x] A copy of the recurrent state at the last position expected to be
       common to successive prompts of a conversation (2026-12-28). It is found
       by rendering the conversation with a placeholder for the answer and the
@@ -1318,11 +1319,14 @@ argument from the outset, with one the only value supported at first.
       at about 15 tokens/s for Qwen 4. On the host each later answer of Qwen 4
       in a conversation of three evaluates 19 tokens, those of the previous
       answer and the new message. The device test repeats an evaluation from a
-      saved state; it has not yet been run on hardware.
+      saved state. Verified on aifoundry3 (2026-12-28, 664bfb4): after a
+      restoration, 11 evaluations are repeated exactly with Qwen3.5 0.8B and
+      Qwen 4, whose state is saved in 33 ms and restored in 15 ms.
 - [x] Ollama-compatible HTTP API: `et-llama serve <model.gguf>` (2026-12-28),
       with `/api/generate`, `/api/chat`, `/api/tags`, `/api/show` and
-      `/api/version`, tried on the host with Qwen3.5 0.8B and Qwen 4; not yet
-      run on the device, nor with a client written for Ollama. The trial with
+      `/api/version`, tried with `curl` on the host and, with Qwen 4, on the
+      device, where a second question evaluated 19 of 53 prompt tokens; not
+      yet tried with a client written for Ollama. The trial with
       Qwen 4 showed that its file holds `<think>` and `</think>` as control
       tokens, which were lost from the text, so that the reasoning was not
       separated from the answer; these two tags are now kept.
