@@ -5,11 +5,12 @@ manner of Ollama, running on the Esperanto ET-SoC-1: it should load a GGUF
 model, hold a conversation from the command line, and serve an
 Ollama-compatible HTTP API.
 
-This document records the plan as of 2026-12-26, after et-rs 0.7.0 and
-et-llm 0.11.0. Milestones 0 to 6 are complete. The next major goal is Qwen 4
-(Qwen4-35B-A3B) on the ET-SoC-1, which milestone 7 addresses: it runs at 13.2
-tokens/s within 2048 tokens of context. The plans of the
-SDK and of the et-llm crates are in the `ROADMAP.md` of the et-rs repository.
+This document records the plan as of 2026-12-28, after et-rs 0.7.0 and with
+et-llm 0.12.0 ready for publication. Milestones 0 to 6 are complete. The next
+major goal is Qwen 4 (Qwen4-35B-A3B) on the ET-SoC-1, which milestone 7
+addresses: it runs at 13.2 tokens/s after a short prompt and 12.5 after one of
+2328 tokens, which uses its sparse attention. The plans of the SDK and of the
+et-llm crates are in the `ROADMAP.md` of the et-rs repository.
 
 ## What bounds performance
 
@@ -126,8 +127,8 @@ and dependencies run one way only.
 |-----------|-------|
 | Generic transformer operators: matrix-vector products with quantised weights, RMSNorm, RoPE, SwiGLU, residual addition, key/value-cache append, decode and prefill attention; the decoding step, and programs that run it in one launch | et-llm-rs (host launchers and ABI), et-llm-k-rs (kernels) |
 | Operators of the hybrid models (delta-rule recurrence, gated attention, expert routing, hyper-connections) | et-llm-rs and et-llm-k-rs, since several model families share them |
-| GGUF loading, tokeniser, host reference, model runtime, sampler, generation loop | et-llama-rs, library `et_llama` |
-| Command line, chat templates, HTTP server | et-llama-rs, binary `et-llama` |
+| GGUF loading, tokeniser, host reference, model runtime, sampler, chat templates, generation loop | et-llama-rs, library `et_llama` |
+| Command line, HTTP server | et-llama-rs, binary `et-llama` |
 
 A separate inference crate between et-llm-rs and et-llama-rs (considered as
 `et-inference-rs`, 2026-12-23) is not planned at present. Its contents would
@@ -1140,8 +1141,8 @@ Beyond milestones 5 and 6:
       sequence of 45 positions, of which the last 24 were compared, the logits
       differ from those of the host reference by at most 2.2e-5, under both
       schedules, with the same greedy choice at each. The
-      smallest margin by which an expert was chosen was 5.2e-6. No sequence
-      near the limit of the context has been compared yet. The device holds
+      smallest margin by which an expert was chosen was 5.2e-6. A
+      longer sequence is compared under the indexer below. The device holds
       20.77 GB of weights, 20.36 GB of them as stored, and 69 MB of recurrent
       state. A token takes 940 operators.
 - [x] The residual stream of 4 branches (hyper-connections). Before each
@@ -1178,28 +1179,48 @@ Beyond milestones 5 and 6:
 - [x] Sparse attention, first as dense attention, which is exact while no
       more than 512 complete blocks of 4 positions exist (2048 tokens);
       longer contexts require the next item.
-- [ ] The indexer: keys averaged over blocks of 4 positions, normalised and
+- [x] The indexer: keys averaged over blocks of 4 positions, normalised and
       rotated; the score of a block, the sum over 4 query heads of the
       positive parts of the products; the 512 best blocks and the incomplete
       last block; and attention over the selected positions. Required for
       practical use, since the model reasons at length before answering.
-      Implemented in et-llm-rs (0.12.0, not yet published) and connected here
-      (2026-12-28), to be verified on hardware. The indexer is placed on the
+      Implemented in et-llm-rs (0.12.0, not yet published), connected here and
+      run on aifoundry3 (018c6ce, 2026-12-28). The indexer is placed on the
       device only when the context exceeds the 2051 tokens of which attention
       reads every one, so that shorter contexts keep their 940 operators.
       The device test lowers the number of blocks from 512 to 4, so that the
       choice takes effect from the twentieth token; the smallest difference
       between the score of a block chosen and that of one left out is then
-      2.4e-3 on the host.
+      2.4e-3 on the host, and the logits of the device differ from those of the
+      host by at most 1.4e-5.
+      With the 512 blocks of the model and an f32 cache, a prompt of 2328 tokens
+      and 16 more gave the same greedy choice at each of the 16 positions
+      compared, but logits that differ by up to 1.25 (largest magnitude 26.2).
+      The smallest margin between a chosen and an unchosen expert was 4.8e-7,
+      and between blocks 2.9e-5. The host reference was therefore compared with
+      itself over the same prompt, the normalised input of each layer perturbed
+      by relative noise. The largest difference stays below 6e-5 until an
+      expert is exchanged for another of nearly equal router logit. With
+      noise of 1e-7 this first happens at position 1537, and differences then
+      reach 2.4, with 572 exchanges of experts and 168 of blocks by the end;
+      with noise of 1e-6 it happens at position 1844 only, and they reach 0.48.
+      The most probable token is the same at all 2328 positions in both. The
+      difference of the device is thus of the size that rounding alone
+      produces. That it arises in this way on the device is inferred, since
+      the choices of the device were not recorded.
+      With an f16 cache the same prompt runs at 14.7 tokens/s and generation
+      after it at 12.5 (53.3 M cycles per token at a mean clock of at least
+      780 MHz); the indexer takes 0.34 M of these cycles and the attentions
+      1.24 M.
 - [x] Tokeniser: the `qwen35` splitting expression, with a word that is
       itself a token taken whole before any merge (`qwen4`; 2026-12-26). The
       tokens equal those of llama.cpp for source code, documentation, chat
       markup, several scripts and the 102,309 words of the vocabulary. In
       20,000 random code points three places differ, each after a hieroglyph
       that Unicode 16 added and that the tables of llama.cpp lack.
-- [ ] Sampler of milestone 9 (temperature 1.0, top-p 0.95 and top-k 20 are
+- [x] Sampler of milestone 9 (temperature 1.0, top-p 0.95 and top-k 20 are
       recommended by the model card), and the chat template with its
-      reasoning levels. Neither depends on the device.
+      reasoning levels (2026-12-28). Neither depends on the device.
 - [x] GGUF files in several parts (`split.count`), in which form the model is
       published: the first part is named, and the others are found beside it
       (2026-12-26).
@@ -1272,17 +1293,44 @@ argument from the outset, with one the only value supported at first.
 
 ### 9. Application
 
-- [ ] Sampler: temperature, top-k, top-p, repetition and presence penalties,
-      seed (needed by milestone 7).
-- [ ] The generation loop moved from the binary to the library, so that the
-      command line and the server share it.
-- [ ] Chat templates from `tokenizer.chat_template`, rendered with
-      `minijinja`.
-- [ ] Interactive chat: `et-llama run <model.gguf>`.
-- [ ] Ollama-compatible HTTP API: `/api/generate`, `/api/chat` and
-      `/api/tags`, with streamed NDJSON responses; one key/value cache per
-      session, and for hybrid models a saved recurrent state (63 MB for
-      Qwen 4).
+- [x] Sampler: temperature, top-k, top-p, repetition and presence penalties,
+      seed (2026-12-28). The penalties are applied first, then the
+      temperature, top-k and top-p, the order of the Transformers library.
+- [x] The generation loop moved from the binary to the library, so that the
+      command line and the server share it (`generation`, 2026-12-28).
+- [x] Chat templates from `tokenizer.chat_template`, rendered with
+      `minijinja` (2026-12-28). For the templates of Llama 3.1, Qwen3.5,
+      Qwen3.6 and Qwen 4, in 336 combinations of conversation and reasoning
+      request, the text equals that of the Python renderer configured as in
+      the Transformers library, and the same conversations are rejected.
+      Tools are not supported.
+- [x] Control tokens written within a message encoded as text (2026-12-28),
+      which the server requires before it admits messages from others.
+      User-defined tokens, such as `<think>`, are recognised in any text, as in
+      llama.cpp.
+- [x] Interactive chat: `et-llama run <model.gguf>` (2026-12-28), tried on the
+      host with Qwen3.5 0.8B; not yet run on the device.
+- [x] A copy of the recurrent state at the last position expected to be
+      common to successive prompts of a conversation (2026-12-28). It is found
+      by rendering the conversation with a placeholder for the answer and the
+      next message, and is held on the host; the caches need no copy. Without
+      it a hybrid model evaluates the whole conversation again for each answer,
+      at about 15 tokens/s for Qwen 4. On the host each later answer of Qwen 4
+      in a conversation of three evaluates 19 tokens, those of the previous
+      answer and the new message. The device test repeats an evaluation from a
+      saved state; it has not yet been run on hardware.
+- [x] Ollama-compatible HTTP API: `et-llama serve <model.gguf>` (2026-12-28),
+      with `/api/generate`, `/api/chat`, `/api/tags`, `/api/show` and
+      `/api/version`, tried on the host with Qwen3.5 0.8B and Qwen 4; not yet
+      run on the device, nor with a client written for Ollama. The trial with
+      Qwen 4 showed that its file holds `<think>` and `</think>` as control
+      tokens, which were lost from the text, so that the reasoning was not
+      separated from the answer; these two tags are now kept.
+- [ ] A key/value cache and a recurrent state (63 MB for Qwen 4) for each of
+      several conversations. The server has one sequence, so that clients that
+      alternate evaluate each prompt from its beginning.
+- [ ] Tools: their description in the chat template and the calls in the
+      answer, which agents require of a model.
 
 ### Not scheduled
 
@@ -1301,8 +1349,12 @@ argument from the outset, with one the only value supported at first.
 - Whether logits are best downloaded whole (248,320 x 4 bytes for Qwen 4; a
   1 MiB download takes about 250 us, under 1% of a token) or reduced to the
   top candidates on the device.
-- Whether the f32 recurrent state of Gated DeltaNet drifts from that of the
-  host over long contexts, and what tolerance `--compare` then needs.
+- What tolerance `--compare` needs over long contexts with a mixture of
+  experts. After an exchange of nearly tied experts the logits differ by about
+  1 (milestone 7), so a fixed bound does not distinguish a fault from
+  rounding; a comparison under the choices of the device would. Whether the
+  recurrent state of Gated DeltaNet drifts is masked by the same effect, and
+  is better measured on the dense Qwen3.5 models.
 - Whether Q4_K for the matrices outside the experts of Qwen 4 preserves its
   quality.
 - Whether BF16 checkpoints converted to f16 lose range in practice, or

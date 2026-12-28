@@ -1,0 +1,912 @@
+//! Generation of text from a sequence evaluated on the device or on the host.
+//!
+//! [`generate`] continues a prompt; [`PromptCache`] does so without evaluating
+//! again what successive prompts have in common; [`Conversation`] holds the
+//! messages of a chat and answers them one after another. Each reports its
+//! progress and the text through a callback as it becomes available, by which
+//! the caller can also end the generation.
+
+use std::error::Error;
+use std::fmt;
+use std::ops::ControlFlow;
+use std::time::{Duration, Instant};
+
+use et_soc1::transport::Transport;
+
+use crate::chat::{
+    AnswerSplitter, ChatTemplate, ChatTemplateError, Message, Reasoning, Role, is_reasoning_tag,
+};
+use crate::device::DeviceModel;
+use crate::reference::ReferenceSession;
+use crate::sampler::Sampler;
+use crate::tokeniser::{TokenId, Tokeniser, Utf8Stream};
+
+/// A failure of a sequence, of a template or of a conversation.
+pub type GenerationError = Box<dyn Error>;
+
+/// A sequence evaluated one token at a time.
+pub trait Sequence {
+    /// Evaluates `token` at the next position.
+    fn evaluate(&mut self, token: TokenId) -> Result<(), GenerationError>;
+
+    /// Evaluates `token` at the next position and returns the logits that
+    /// predict the following token.
+    fn evaluate_with_logits(&mut self, token: TokenId) -> Result<&[f32], GenerationError>;
+
+    /// Number of positions evaluated since the sequence began.
+    fn position(&self) -> usize;
+
+    /// Largest number of positions.
+    fn capacity(&self) -> usize;
+
+    /// Begins a new sequence at position zero, and discards a saved state.
+    fn reset(&mut self);
+
+    /// Saves the state at the present position, in place of any saved before.
+    fn save(&mut self) -> Result<(), GenerationError>;
+
+    /// The position of the saved state, if any.
+    fn saved_position(&self) -> Option<usize>;
+
+    /// Returns to the saved state, which remains saved. Panics if there is
+    /// none.
+    fn restore(&mut self) -> Result<(), GenerationError>;
+}
+
+impl Sequence for ReferenceSession<'_> {
+    fn evaluate(&mut self, token: TokenId) -> Result<(), GenerationError> {
+        Ok(ReferenceSession::evaluate(self, token)?)
+    }
+
+    fn evaluate_with_logits(&mut self, token: TokenId) -> Result<&[f32], GenerationError> {
+        Ok(ReferenceSession::evaluate_with_logits(self, token)?)
+    }
+
+    fn position(&self) -> usize {
+        ReferenceSession::position(self)
+    }
+
+    fn capacity(&self) -> usize {
+        ReferenceSession::capacity(self)
+    }
+
+    fn reset(&mut self) {
+        ReferenceSession::reset(self);
+    }
+
+    fn save(&mut self) -> Result<(), GenerationError> {
+        ReferenceSession::save(self);
+        Ok(())
+    }
+
+    fn saved_position(&self) -> Option<usize> {
+        ReferenceSession::saved_position(self)
+    }
+
+    fn restore(&mut self) -> Result<(), GenerationError> {
+        ReferenceSession::restore(self);
+        Ok(())
+    }
+}
+
+impl<Tr: Transport> Sequence for DeviceModel<'_, Tr> {
+    fn evaluate(&mut self, token: TokenId) -> Result<(), GenerationError> {
+        Ok(DeviceModel::evaluate(self, token)?)
+    }
+
+    fn evaluate_with_logits(&mut self, token: TokenId) -> Result<&[f32], GenerationError> {
+        Ok(DeviceModel::evaluate_with_logits(self, token)?)
+    }
+
+    fn position(&self) -> usize {
+        DeviceModel::position(self)
+    }
+
+    fn capacity(&self) -> usize {
+        DeviceModel::capacity(self)
+    }
+
+    fn reset(&mut self) {
+        DeviceModel::reset(self);
+    }
+
+    fn save(&mut self) -> Result<(), GenerationError> {
+        Ok(DeviceModel::save(self)?)
+    }
+
+    fn saved_position(&self) -> Option<usize> {
+        DeviceModel::saved_position(self)
+    }
+
+    fn restore(&mut self) -> Result<(), GenerationError> {
+        Ok(DeviceModel::restore(self)?)
+    }
+}
+
+/// What a generation reports while it runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress<'a> {
+    /// `evaluated` of the `total` prompt tokens have been evaluated, in the
+    /// time `elapsed`. Not reported for the last token.
+    Prompt {
+        evaluated: usize,
+        total: usize,
+        elapsed: Duration,
+    },
+    /// The prompt has been evaluated; text follows.
+    PromptEvaluated,
+    /// Text generated since the last report, never empty.
+    Text(&'a str),
+}
+
+/// Why a generation ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopReason {
+    /// The number of tokens requested was generated.
+    TokenLimit,
+    /// The model chose an end-of-generation token.
+    EndOfGeneration,
+    /// The sequence is at its capacity.
+    ContextFull,
+    /// The callback ended the generation.
+    Interrupted,
+}
+
+impl fmt::Display for StopReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::TokenLimit => "token limit",
+            Self::EndOfGeneration => "end of generation token",
+            Self::ContextFull => "context full",
+            Self::Interrupted => "interruption",
+        })
+    }
+}
+
+/// The callback of a generation, which ends it by returning
+/// [`ControlFlow::Break`].
+pub type Report<'a> = dyn FnMut(Progress<'_>) -> ControlFlow<()> + 'a;
+
+/// The outcome of a generation.
+#[derive(Clone, Debug)]
+pub struct Generation {
+    /// Number of prompt tokens evaluated, less than the prompt if it was
+    /// interrupted.
+    pub prompt_tokens: usize,
+    /// Number of prompt tokens that preceded these and had been evaluated for
+    /// an earlier prompt.
+    pub cached_tokens: usize,
+    /// Time taken by the prompt, and the choice of the first token.
+    pub prompt_time: Duration,
+    /// The tokens generated, without the end-of-generation token.
+    pub tokens: Vec<TokenId>,
+    /// How many of [`tokens`](Self::tokens), from the first, were evaluated.
+    /// The last one is not when nothing was to follow it.
+    pub evaluated: usize,
+    /// Time taken after the prompt.
+    pub generation_time: Duration,
+    /// Why the generation ended.
+    pub stop_reason: StopReason,
+}
+
+/// Evaluates `prompt_tokens` at the next positions of `sequence` and
+/// generates at most `token_limit` tokens, each chosen by `sampler`.
+///
+/// `begins_text` states that the generated text has nothing before it, so
+/// that the space which some tokenisers place before the first word is
+/// removed. Control tokens are not part of the text, but for the tags that
+/// enclose the reasoning of a model.
+///
+/// # Errors
+///
+/// An empty prompt, or a failure of the sequence.
+pub fn generate(
+    sequence: &mut dyn Sequence,
+    tokeniser: &Tokeniser,
+    prompt_tokens: &[TokenId],
+    token_limit: usize,
+    begins_text: bool,
+    sampler: &mut Sampler,
+    report: &mut Report<'_>,
+) -> Result<Generation, GenerationError> {
+    generate_and_save(
+        sequence,
+        tokeniser,
+        prompt_tokens,
+        None,
+        token_limit,
+        begins_text,
+        sampler,
+        report,
+    )
+}
+
+/// [`generate`], which also saves the state of the sequence before the token
+/// of index `save_before` of the prompt.
+#[allow(clippy::too_many_arguments)]
+fn generate_and_save(
+    sequence: &mut dyn Sequence,
+    tokeniser: &Tokeniser,
+    prompt_tokens: &[TokenId],
+    save_before: Option<usize>,
+    token_limit: usize,
+    begins_text: bool,
+    sampler: &mut Sampler,
+    report: &mut Report<'_>,
+) -> Result<Generation, GenerationError> {
+    let prompt_start = Instant::now();
+    let (last_prompt_token, earlier_prompt_tokens) = prompt_tokens
+        .split_last()
+        .ok_or("the prompt contains no tokens")?;
+    let interrupted_after = |prompt_tokens| Generation {
+        prompt_tokens,
+        cached_tokens: 0,
+        prompt_time: prompt_start.elapsed(),
+        tokens: Vec::new(),
+        evaluated: 0,
+        generation_time: Duration::ZERO,
+        stop_reason: StopReason::Interrupted,
+    };
+    for (index, &token) in earlier_prompt_tokens.iter().enumerate() {
+        if save_before == Some(index) {
+            sequence.save()?;
+        }
+        sequence.evaluate(token)?;
+        let progress = Progress::Prompt {
+            evaluated: index + 1,
+            total: prompt_tokens.len(),
+            elapsed: prompt_start.elapsed(),
+        };
+        if report(progress).is_break() {
+            return Ok(interrupted_after(index + 1));
+        }
+    }
+    if save_before == Some(earlier_prompt_tokens.len()) {
+        sequence.save()?;
+    }
+    for &token in prompt_tokens {
+        sampler.accept(token);
+    }
+    let mut next_token = sampler.sample(sequence.evaluate_with_logits(*last_prompt_token)?);
+    let prompt_time = prompt_start.elapsed();
+    if report(Progress::PromptEvaluated).is_break() {
+        return Ok(interrupted_after(prompt_tokens.len()));
+    }
+
+    let generation_start = Instant::now();
+    let mut stream = Utf8Stream::default();
+    let mut tokens = Vec::new();
+    let mut evaluated = 0;
+    let mut strip_leading_space = begins_text && tokeniser.adds_space_prefix();
+    let mut report_text = |text: String| {
+        if text.is_empty() {
+            ControlFlow::Continue(())
+        } else {
+            report(Progress::Text(&text))
+        }
+    };
+    let stop_reason = loop {
+        if token_limit == 0 {
+            break StopReason::TokenLimit;
+        }
+        if tokeniser.vocabulary().is_end_of_generation(next_token) {
+            break StopReason::EndOfGeneration;
+        }
+        let is_tag = is_reasoning_tag(tokeniser.vocabulary().text(next_token));
+        let mut piece = tokeniser.token_bytes(next_token, is_tag);
+        if strip_leading_space && !piece.is_empty() {
+            if piece[0] == b' ' {
+                piece.remove(0);
+            }
+            strip_leading_space = false;
+        }
+        tokens.push(next_token);
+        if report_text(stream.push(&piece)).is_break() {
+            break StopReason::Interrupted;
+        }
+        if tokens.len() == token_limit {
+            break StopReason::TokenLimit;
+        }
+        if sequence.position() == sequence.capacity() {
+            break StopReason::ContextFull;
+        }
+        sampler.accept(next_token);
+        next_token = sampler.sample(sequence.evaluate_with_logits(next_token)?);
+        evaluated += 1;
+    };
+    if stop_reason != StopReason::Interrupted {
+        // The generation has ended, whatever the callback returns.
+        let _ = report_text(stream.finish());
+    }
+    Ok(Generation {
+        prompt_tokens: prompt_tokens.len(),
+        cached_tokens: 0,
+        prompt_time,
+        tokens,
+        evaluated,
+        generation_time: generation_start.elapsed(),
+        stop_reason,
+    })
+}
+
+/// The tokens evaluated in a sequence, by which a prompt that begins as they
+/// do continues it.
+///
+/// A prompt that departs from them resumes from the saved state of the
+/// sequence if that is no later than the departure, and otherwise begins the
+/// sequence again, since the state of a recurrent layer cannot return to an
+/// earlier position.
+#[derive(Clone, Debug, Default)]
+pub struct PromptCache {
+    evaluated: Vec<TokenId>,
+}
+
+impl PromptCache {
+    /// Continues `prompt_tokens`, a whole prompt, as [`generate`] does.
+    /// `sequence` must be the one of the earlier prompts, not used otherwise
+    /// since.
+    ///
+    /// The state is saved before the token of index `expected_departure`,
+    /// where the next prompt is expected to depart from this one, unless that
+    /// position is already past.
+    ///
+    /// # Errors
+    ///
+    /// A prompt that is empty or leaves no room in the context, or a failure
+    /// of the sequence.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate(
+        &mut self,
+        sequence: &mut dyn Sequence,
+        tokeniser: &Tokeniser,
+        prompt_tokens: &[TokenId],
+        expected_departure: Option<usize>,
+        token_limit: usize,
+        sampler: &mut Sampler,
+        report: &mut Report<'_>,
+    ) -> Result<Generation, GenerationError> {
+        if prompt_tokens.is_empty() {
+            return Err("the prompt contains no tokens".into());
+        }
+        if prompt_tokens.len() >= sequence.capacity() {
+            return Err(format!(
+                "the prompt of {} tokens leaves no room for an answer in the context of {}",
+                prompt_tokens.len(),
+                sequence.capacity()
+            )
+            .into());
+        }
+        // Left empty if the evaluation fails, so that the next one begins
+        // again.
+        let mut evaluated = std::mem::take(&mut self.evaluated);
+        let common = common_length(&evaluated, prompt_tokens).min(prompt_tokens.len() - 1);
+        if evaluated.len() != sequence.position() || common < evaluated.len() {
+            match sequence.saved_position() {
+                Some(saved) if saved <= common => {
+                    sequence.restore()?;
+                    evaluated.truncate(saved);
+                }
+                _ => {
+                    sequence.reset();
+                    evaluated.clear();
+                }
+            }
+        }
+        let cached_tokens = evaluated.len();
+        // The penalties regard the whole prompt, and no abandoned answer.
+        sampler.forget();
+        for &token in &evaluated {
+            sampler.accept(token);
+        }
+        let mut generation = generate_and_save(
+            sequence,
+            tokeniser,
+            &prompt_tokens[cached_tokens..],
+            expected_departure.and_then(|position| position.checked_sub(cached_tokens)),
+            token_limit,
+            false,
+            sampler,
+            report,
+        )?;
+        generation.cached_tokens = cached_tokens;
+        evaluated.extend(&prompt_tokens[cached_tokens..][..generation.prompt_tokens]);
+        evaluated.extend(&generation.tokens[..generation.evaluated]);
+        self.evaluated = evaluated;
+        Ok(generation)
+    }
+}
+
+/// The prompt by which a model answers a conversation.
+#[derive(Clone, Debug)]
+pub struct ChatPrompt {
+    rendered: String,
+    tokens: Vec<TokenId>,
+    expected_departure: Option<usize>,
+}
+
+impl ChatPrompt {
+    /// Renders and encodes `messages`.
+    ///
+    /// # Errors
+    ///
+    /// A template that rejects the conversation.
+    pub fn new(
+        messages: &[Message],
+        template: &ChatTemplate,
+        tokeniser: &Tokeniser,
+        reasoning: &Reasoning,
+    ) -> Result<Self, ChatTemplateError> {
+        let rendered = template.render(messages, reasoning)?;
+        let tokens = template.encode(&rendered, tokeniser);
+        let expected_departure = expected_common_length(messages, &rendered, &tokens, |messages| {
+            let rendered = template.render(messages, reasoning).ok()?;
+            Some(template.encode(&rendered, tokeniser))
+        });
+        Ok(Self {
+            rendered,
+            tokens,
+            expected_departure,
+        })
+    }
+
+    /// The tokens of the prompt.
+    pub fn tokens(&self) -> &[TokenId] {
+        &self.tokens
+    }
+
+    /// Index of the first token in which the prompt after the next message of
+    /// the user is expected to differ, for [`PromptCache::generate`].
+    pub fn expected_departure(&self) -> Option<usize> {
+        self.expected_departure
+    }
+
+    /// Separates the text generated from this prompt into reasoning and
+    /// answer.
+    pub fn splitter(&self) -> AnswerSplitter {
+        AnswerSplitter::new(&self.rendered)
+    }
+}
+
+/// A chat with a model.
+///
+/// The whole conversation is rendered for each answer, and evaluated from
+/// where it departs from the tokens already evaluated, as far as
+/// [`PromptCache`] permits. The templates of Qwen omit the reasoning of
+/// earlier answers, so that the last answer is evaluated again.
+#[derive(Clone, Debug, Default)]
+pub struct Conversation {
+    messages: Vec<Message>,
+    cache: PromptCache,
+}
+
+impl Conversation {
+    /// A conversation that begins with the instructions `system`, if any.
+    pub fn new(system: Option<&str>) -> Self {
+        Self {
+            messages: system
+                .map(|text| Message::new(Role::System, text))
+                .into_iter()
+                .collect(),
+            cache: PromptCache::default(),
+        }
+    }
+
+    /// The messages so far.
+    pub fn messages(&self) -> &[Message] {
+        &self.messages
+    }
+
+    /// Discards every message but the system message.
+    pub fn clear(&mut self) {
+        self.messages.retain(|message| message.role == Role::System);
+    }
+
+    /// Answers `text` as the next message of the user with at most
+    /// `token_limit` tokens, and adds both to the conversation. `sequence`
+    /// must be the one of the earlier answers, not used otherwise since.
+    ///
+    /// # Errors
+    ///
+    /// A template that rejects the conversation, a conversation that leaves
+    /// no room for an answer, or a failure of the sequence. The messages are
+    /// then those before the call.
+    #[allow(clippy::too_many_arguments)]
+    pub fn answer(
+        &mut self,
+        text: &str,
+        sequence: &mut dyn Sequence,
+        tokeniser: &Tokeniser,
+        template: &ChatTemplate,
+        reasoning: &Reasoning,
+        token_limit: usize,
+        sampler: &mut Sampler,
+        report: &mut Report<'_>,
+    ) -> Result<Generation, GenerationError> {
+        let mut messages = self.messages.clone();
+        messages.push(Message::new(Role::User, text));
+        let prompt = ChatPrompt::new(&messages, template, tokeniser, reasoning)?;
+        let mut answer = String::new();
+        let generation = self.cache.generate(
+            sequence,
+            tokeniser,
+            prompt.tokens(),
+            prompt.expected_departure(),
+            token_limit,
+            sampler,
+            &mut |progress| {
+                if let Progress::Text(text) = progress {
+                    answer.push_str(text);
+                }
+                report(progress)
+            },
+        )?;
+        messages.push(prompt.splitter().message(&answer));
+        self.messages = messages;
+        Ok(generation)
+    }
+}
+
+/// Number of leading tokens that `first` and `second` have in common.
+fn common_length(first: &[TokenId], second: &[TokenId]) -> usize {
+    first
+        .iter()
+        .zip(second)
+        .take_while(|(first, second)| first == second)
+        .count()
+}
+
+/// Number of leading tokens of `prompt`, the encoding of `rendered`, that the
+/// prompt after the next message of the user is expected to repeat, less than
+/// all of them. It is found by means of a short answer and message in place of
+/// those to come, which `encode` renders after `messages`; `None` if it fails
+/// or if there are none.
+///
+/// Many templates omit the reasoning of earlier answers, or its tags, which
+/// the present prompt ends with. The next prompt then departs from the tokens
+/// evaluated at the beginning of the present answer.
+fn expected_common_length(
+    messages: &[Message],
+    rendered: &str,
+    prompt: &[TokenId],
+    encode: impl Fn(&[Message]) -> Option<Vec<TokenId>>,
+) -> Option<usize> {
+    let mut messages = messages.to_vec();
+    messages.push(AnswerSplitter::new(rendered).message("x</think>x"));
+    messages.push(Message::new(Role::User, "x"));
+    let length = common_length(prompt, &encode(&messages)?).min(prompt.len() - 1);
+    (length > 0).then_some(length)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::gguf::tests::{GgufBuilder, parse};
+    use crate::sampler::SamplerSettings;
+
+    pub(crate) const END: TokenId = 5;
+
+    /// A template under which an answer remains as it was evaluated.
+    const TEMPLATE: &str = "{% for m in messages %}{% if m.role == 'user' %}a{{ m.content }}b\
+        {% else %}{{ m.content }}{% endif %}{% endfor %}";
+
+    /// The letters a to e, then an end-of-generation token.
+    pub(crate) fn tokeniser() -> Tokeniser {
+        let file = GgufBuilder::new()
+            .string("tokenizer.ggml.model", "gpt2")
+            .string("tokenizer.ggml.pre", "qwen2")
+            .string_array("tokenizer.ggml.tokens", &["a", "b", "c", "d", "e", "<end>"])
+            .string_array("tokenizer.ggml.merges", &[])
+            .u32("tokenizer.ggml.eos_token_id", END);
+        Tokeniser::from_gguf(&parse(&file.build()).unwrap()).unwrap()
+    }
+
+    /// A sequence that predicts the tokens of `script` in turn, whatever is
+    /// evaluated, and records the evaluations.
+    pub(crate) struct Scripted {
+        script: Vec<TokenId>,
+        predicted: usize,
+        evaluated: Vec<TokenId>,
+        capacity: usize,
+        resets: usize,
+        saved: Option<usize>,
+        fails: bool,
+        /// Time taken by each evaluation.
+        pub(crate) delay: Duration,
+        logits: Vec<f32>,
+    }
+
+    impl Scripted {
+        pub(crate) fn new(script: &[TokenId], capacity: usize) -> Self {
+            Self {
+                script: script.to_vec(),
+                predicted: 0,
+                evaluated: Vec::new(),
+                capacity,
+                resets: 0,
+                saved: None,
+                fails: false,
+                delay: Duration::ZERO,
+                logits: Vec::new(),
+            }
+        }
+    }
+
+    impl Sequence for Scripted {
+        fn evaluate(&mut self, token: TokenId) -> Result<(), GenerationError> {
+            if self.fails {
+                return Err("failure".into());
+            }
+            std::thread::sleep(self.delay);
+            assert!(self.evaluated.len() < self.capacity);
+            self.evaluated.push(token);
+            Ok(())
+        }
+
+        fn evaluate_with_logits(&mut self, token: TokenId) -> Result<&[f32], GenerationError> {
+            self.evaluate(token)?;
+            self.logits = vec![0.0; 6];
+            self.logits[self.script[self.predicted] as usize] = 1.0;
+            self.predicted += 1;
+            Ok(&self.logits)
+        }
+
+        fn position(&self) -> usize {
+            self.evaluated.len()
+        }
+
+        fn capacity(&self) -> usize {
+            self.capacity
+        }
+
+        fn reset(&mut self) {
+            self.evaluated.clear();
+            self.resets += 1;
+            self.saved = None;
+        }
+
+        fn save(&mut self) -> Result<(), GenerationError> {
+            self.saved = Some(self.evaluated.len());
+            Ok(())
+        }
+
+        fn saved_position(&self) -> Option<usize> {
+            self.saved
+        }
+
+        fn restore(&mut self) -> Result<(), GenerationError> {
+            self.evaluated.truncate(self.saved.unwrap());
+            Ok(())
+        }
+    }
+
+    fn greedy() -> Sampler {
+        Sampler::new(SamplerSettings::default(), 0).unwrap()
+    }
+
+    /// Generates from the prompt "ab"; returns the outcome and the text.
+    fn run(sequence: &mut Scripted, token_limit: usize) -> (Generation, String) {
+        let mut text = String::new();
+        let generation = generate(
+            sequence,
+            &tokeniser(),
+            &[0, 1],
+            token_limit,
+            true,
+            &mut greedy(),
+            &mut |progress| {
+                if let Progress::Text(piece) = progress {
+                    text.push_str(piece);
+                }
+                ControlFlow::Continue(())
+            },
+        )
+        .unwrap();
+        (generation, text)
+    }
+
+    #[test]
+    fn generation_stops_for_each_reason() {
+        for (token_limit, capacity, stop_reason, text, evaluated) in [
+            (9, 9, StopReason::EndOfGeneration, "cde", 3),
+            (2, 9, StopReason::TokenLimit, "cd", 1),
+            (0, 9, StopReason::TokenLimit, "", 0),
+            (9, 3, StopReason::ContextFull, "cd", 1),
+        ] {
+            let mut sequence = Scripted::new(&[2, 3, 4, END], capacity);
+            let (generation, generated) = run(&mut sequence, token_limit);
+            assert_eq!(generation.stop_reason, stop_reason);
+            assert_eq!(generated, text);
+            assert_eq!(generation.tokens.len(), text.len());
+            assert_eq!(generation.evaluated, evaluated);
+            assert_eq!(sequence.position(), 2 + evaluated);
+        }
+    }
+
+    #[test]
+    fn reasoning_tags_are_generated_as_text() {
+        // Every token but the letter is a control token.
+        let file = GgufBuilder::new()
+            .string("tokenizer.ggml.model", "gpt2")
+            .string("tokenizer.ggml.pre", "qwen2")
+            .string_array(
+                "tokenizer.ggml.tokens",
+                &["a", "<think>", "</think>", "<other>", "e", "<end>"],
+            )
+            .i32_array("tokenizer.ggml.token_type", &[1, 3, 3, 3, 1, 3])
+            .string_array("tokenizer.ggml.merges", &[])
+            .u32("tokenizer.ggml.eos_token_id", END);
+        let tokeniser = Tokeniser::from_gguf(&parse(&file.build()).unwrap()).unwrap();
+        let mut text = String::new();
+        generate(
+            &mut Scripted::new(&[1, 0, 3, 2, 4, END], 9),
+            &tokeniser,
+            &[0],
+            9,
+            true,
+            &mut greedy(),
+            &mut |progress| {
+                if let Progress::Text(piece) = progress {
+                    text.push_str(piece);
+                }
+                ControlFlow::Continue(())
+            },
+        )
+        .unwrap();
+        assert_eq!(text, "<think>a</think>e");
+    }
+
+    #[test]
+    fn empty_prompt_is_rejected() {
+        let mut sequence = Scripted::new(&[END], 4);
+        let result = generate(
+            &mut sequence,
+            &tokeniser(),
+            &[],
+            1,
+            true,
+            &mut greedy(),
+            &mut |_| ControlFlow::Continue(()),
+        );
+        assert!(result.is_err());
+    }
+
+    fn answer(
+        conversation: &mut Conversation,
+        sequence: &mut Scripted,
+        template: &str,
+        text: &str,
+    ) -> Result<Generation, GenerationError> {
+        conversation.answer(
+            text,
+            sequence,
+            &tokeniser(),
+            &ChatTemplate::new(template, "", "").unwrap(),
+            &Reasoning::TemplateDefault,
+            9,
+            &mut greedy(),
+            &mut |_| ControlFlow::Continue(()),
+        )
+    }
+
+    #[test]
+    fn conversation_continues_the_evaluated_sequence() {
+        let mut sequence = Scripted::new(&[2, END, 3, END], 20);
+        let mut conversation = Conversation::new(None);
+        answer(&mut conversation, &mut sequence, TEMPLATE, "e").unwrap();
+        assert_eq!(sequence.evaluated, [0, 4, 1, 2]);
+        let resets = sequence.resets;
+        let second = answer(&mut conversation, &mut sequence, TEMPLATE, "d").unwrap();
+        assert_eq!(second.prompt_tokens, 3);
+        assert_eq!(sequence.resets, resets);
+        assert_eq!(sequence.evaluated, [0, 4, 1, 2, 0, 3, 1, 3]);
+        assert_eq!(conversation.messages().len(), 4);
+        assert_eq!(conversation.messages()[3].content, "d");
+    }
+
+    #[test]
+    fn conversation_returns_to_the_state_before_an_altered_answer() {
+        // The prompt opens the reasoning with "d", which is omitted from an
+        // earlier answer.
+        let template = "{% for m in messages %}{% if m.role == 'user' %}a{{ m.content }}b\
+            {% else %}{{ m.content }}{% endif %}{% endfor %}d";
+        let mut sequence = Scripted::new(&[2, END, 3, END, 4, END], 20);
+        let mut conversation = Conversation::new(None);
+        answer(&mut conversation, &mut sequence, template, "e").unwrap();
+        assert_eq!(sequence.evaluated, [0, 4, 1, 3, 2]);
+        assert_eq!(sequence.saved, Some(3));
+        let resets = sequence.resets;
+        let second = answer(&mut conversation, &mut sequence, template, "a").unwrap();
+        assert_eq!(second.prompt_tokens, 5);
+        assert_eq!(sequence.evaluated, [0, 4, 1, 2, 0, 0, 1, 3, 3]);
+        assert_eq!(sequence.saved, Some(7));
+        answer(&mut conversation, &mut sequence, template, "c").unwrap();
+        assert_eq!(sequence.evaluated, [0, 4, 1, 2, 0, 0, 1, 3, 0, 2, 1, 3, 4]);
+        assert_eq!(sequence.resets, resets);
+
+        // Without its messages the conversation departs before that state.
+        conversation.clear();
+        sequence.script.extend([2, END]);
+        answer(&mut conversation, &mut sequence, template, "b").unwrap();
+        assert_eq!(sequence.evaluated, [0, 1, 1, 3, 2]);
+        assert_eq!(sequence.resets, resets + 1);
+    }
+
+    #[test]
+    fn conversation_begins_again_when_the_template_alters_the_past() {
+        // The number of messages precedes them, so that no two prompts have a
+        // beginning in common.
+        let template = "{{ 'abcde'[messages | length] }}{% for m in messages if m.role == 'user' %}\
+            a{{ m.content }}{% endfor %}";
+        let mut sequence = Scripted::new(&[2, END, 3, END], 20);
+        let mut conversation = Conversation::new(None);
+        answer(&mut conversation, &mut sequence, template, "e").unwrap();
+        let resets = sequence.resets;
+        let second = answer(&mut conversation, &mut sequence, template, "d").unwrap();
+        assert_eq!(second.prompt_tokens, 5);
+        assert_eq!(sequence.resets, resets + 1);
+        assert_eq!(sequence.evaluated, [3, 0, 4, 0, 3, 3]);
+    }
+
+    #[test]
+    fn failed_answer_leaves_the_messages_and_begins_again() {
+        let mut sequence = Scripted::new(&[2, END, 3, END], 8);
+        let mut conversation = Conversation::new(Some("c"));
+        answer(&mut conversation, &mut sequence, TEMPLATE, "e").unwrap();
+        let messages = conversation.messages().to_vec();
+        // Too long for the context: the sequence is not disturbed.
+        assert!(answer(&mut conversation, &mut sequence, TEMPLATE, "eeeeee").is_err());
+        assert_eq!(sequence.position(), 5);
+        sequence.fails = true;
+        assert!(answer(&mut conversation, &mut sequence, TEMPLATE, "").is_err());
+        assert_eq!(conversation.messages(), messages);
+        sequence.fails = false;
+        let retried = answer(&mut conversation, &mut sequence, TEMPLATE, "").unwrap();
+        assert_eq!(retried.prompt_tokens, 7);
+        conversation.clear();
+        assert_eq!(conversation.messages(), &messages[..1]);
+    }
+
+    #[test]
+    fn interrupted_generation_is_continued() {
+        let prompt = [0, 1, 2, 3];
+        let mut sequence = Scripted::new(&[4, 4, END], 9);
+        let mut cache = PromptCache::default();
+        let mut generate = |sequence: &mut Scripted, report: &mut Report<'_>| {
+            cache
+                .generate(
+                    sequence,
+                    &tokeniser(),
+                    &prompt,
+                    None,
+                    9,
+                    &mut greedy(),
+                    report,
+                )
+                .unwrap()
+        };
+        // Within the prompt, then in the text, then not at all.
+        let first = generate(&mut sequence, &mut |progress| match progress {
+            Progress::Prompt { evaluated: 2, .. } => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        });
+        assert_eq!(first.stop_reason, StopReason::Interrupted);
+        assert_eq!((first.prompt_tokens, first.cached_tokens), (2, 0));
+        assert_eq!(sequence.evaluated, prompt[..2]);
+        let resets = sequence.resets;
+        let second = generate(&mut sequence, &mut |progress| match progress {
+            Progress::Text(_) => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        });
+        assert_eq!(second.stop_reason, StopReason::Interrupted);
+        assert_eq!((second.prompt_tokens, second.cached_tokens), (2, 2));
+        assert_eq!((second.tokens, second.evaluated), (vec![4], 0));
+        assert_eq!(sequence.evaluated, prompt);
+        assert_eq!(sequence.resets, resets);
+        // The logits of the last token are not retained, so that the same
+        // prompt begins again without a saved state.
+        let third = generate(&mut sequence, &mut |_| ControlFlow::Continue(()));
+        assert_eq!(third.stop_reason, StopReason::EndOfGeneration);
+        assert_eq!((third.prompt_tokens, third.cached_tokens), (4, 0));
+        assert_eq!(sequence.resets, resets + 1);
+    }
+}

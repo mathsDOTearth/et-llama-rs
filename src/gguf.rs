@@ -999,6 +999,13 @@ pub(crate) mod tests {
             self.raw(key, 9, payload)
         }
 
+        pub(crate) fn i32_array(self, key: &str, values: &[i32]) -> Self {
+            let mut payload = 5_u32.to_le_bytes().to_vec();
+            payload.extend((values.len() as u64).to_le_bytes());
+            payload.extend(values.iter().flat_map(|value| value.to_le_bytes()));
+            self.raw(key, 9, payload)
+        }
+
         /// Removes the metadata key `key`.
         pub(crate) fn without(mut self, key: &str) -> Self {
             self.metadata.retain(|(present, ..)| present != key);

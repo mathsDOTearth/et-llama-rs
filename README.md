@@ -31,24 +31,28 @@ agreement with the host reference and through it with llama.cpp. So does
 Qwen3.6 35B-A3B Q4_K_M, a mixture of 256 experts whose weights occupy 20.2 GB
 of device memory, at 17.4 tokens/s. Qwen4-35B-A3B Q4_K_M, with
 four residual streams and an n-gram embedding read from the host, runs at
-13.2 tokens/s in agreement with the host reference within 2048 tokens of
-context. The indexer of its sparse attention, which longer contexts require,
-is implemented but not yet verified on the device.
+13.2 tokens/s in agreement with the host reference, and at 12.5 tokens/s after
+a prompt of 2328 tokens, where its sparse attention selects the blocks that it
+reads. Over such a prompt the greedy choices still agree, while the logits
+differ by up to 1.25, as much as rounding causes by exchanging nearly tied
+experts (see milestone 7 of the roadmap).
 
 `et-llama info` assesses a GGUF model against the device; `et-llama tokenise`
-runs the tokeniser; `et-llama generate` runs the model on the device, with its
-Q8_0, Q4_K and Q6_K matrices used as stored and its other weights converted to
-f16 at load time, or with `--cpu` an f32 forward pass on the host. Both accept
-models of the Llama, Qwen2, Qwen3.5 (`qwen35`), Qwen3.6 mixture-of-experts
-(`qwen35moe`) and Qwen 4 (`qwen4exp`) architectures stored as F32, F16, BF16,
-Q8_0, Q4_K or Q6_K. The device path requires every model dimension (width,
-head dimension, feed-forward length, that of an expert included, vocabulary,
-the value heads of recurrent layers, and the rank of the stream mixers) to be
-a multiple of 16, as must the key length of the indexer of sparse attention.
-That indexer is evaluated only for a `--context` in which attention does not
-read every earlier token, more than 2051 tokens for Qwen 4. A model stored in several
-files is named by the first, `NAME-00001-of-0000M.gguf`; the others are read
-from the same directory.
+runs the tokeniser; `et-llama run` holds a conversation with a model,
+`et-llama serve` answers requests over HTTP by the API of Ollama, and
+`et-llama generate` continues a prompt; all three run the model on the device,
+with its Q8_0, Q4_K and Q6_K matrices used as stored and its other weights
+converted to f16 at load time, or with `--cpu` an f32 forward pass on the host.
+They accept models of the Llama, Qwen2, Qwen3.5 (`qwen35`), Qwen3.6
+mixture-of-experts (`qwen35moe`) and Qwen 4 (`qwen4exp`) architectures stored
+as F32, F16, BF16, Q8_0, Q4_K or Q6_K. The device path requires every model
+dimension (width, head dimension, feed-forward length, that of an expert
+included, vocabulary, the value heads of recurrent layers, and the rank of the
+stream mixers) to be a multiple of 16, as must the key length of the indexer of
+sparse attention. That indexer is evaluated only for a `--context` in which
+attention does not read every earlier token, more than 2051 tokens for Qwen 4.
+A model stored in several files is named by the first,
+`NAME-00001-of-0000M.gguf`; the others are read from the same directory.
 
 ## Building
 
@@ -100,6 +104,14 @@ Model
 ```text
 et-llama generate <model.gguf> [--prompt <text>] [--tokens <count>]
                                [--context <tokens>] [--parse-special]
+                               [--chat [--system <text>]
+                                       [--reasoning <off|on|level>]]
+                               [--temperature <t> [--top-k <count>]
+                                                  [--top-p <p>]
+                                                  [--seed <number>]]
+                               [--repetition-penalty <factor>]
+                               [--presence-penalty <amount>]
+                               [--penalty-window <tokens>]
                                [--show-tokens]
                                [--kernel <path>] [--device <index>]
                                [--shires <count>] [--compare]
@@ -109,8 +121,8 @@ et-llama generate <model.gguf> [--prompt <text>] [--tokens <count>]
                                [--cpu [--f16-weights]]
 ```
 
-Continues the prompt by greedy decoding, streaming the text to standard output
-and the timings to standard error. The prompt appears once it has been
+Continues the prompt, streaming the text to standard output and the timings to
+standard error. The prompt appears once it has been
 evaluated; an evaluation longer than 10 s reports its progress on standard
 error every 10 s (tokens evaluated, rate and estimated time remaining).
 Generation stops at an end-of-generation
@@ -119,6 +131,22 @@ when the context is full.
 `--parse-special` recognises control tokens in the prompt, so that a chat
 prompt can be written by hand.
 
+`--chat` instead sets out the prompt as the message of a user, by the chat
+template in the metadata of the model, and prints only the answer. `--system`
+gives a system message, and `--reasoning` requests or suppresses reasoning
+before the answer, or names a level of it (`low`, `high` or `xhigh` for Qwen
+4); by default the template decides. Control tokens written in the messages
+are encoded as ordinary text, so that a message cannot end its own turn or
+begin another.
+
+The most probable token is chosen at each position unless `--temperature` is
+above 0. The logits are then divided by the temperature, and a token is drawn
+from the `--top-k` most probable, of these from the most probable that reach
+the probability `--top-p` in total. The model card of Qwen 4 recommends
+temperature 1.0, top-k 20 and top-p 0.95. The seed is printed, and with
+`--seed` the same draws are made again. The penalties apply to the tokens of
+the latest `--penalty-window` positions, and to greedy decoding also.
+
 On the device the command needs the `decode-rs` image of et-llm-k-rs, given by
 `--kernel` or by the environment variable `ET_LLAMA_DECODE_KERNEL`. It is
 built from an et-rs checkout:
@@ -126,8 +154,8 @@ built from an et-rs checkout:
 ```bash
 (cd ../et-rs/et-llm-k-rs && cargo build --release)
 export ET_LLAMA_DECODE_KERNEL=../et-rs/et-llm-k-rs/target/riscv64imac-unknown-none-elf/release/decode-rs
-et-llama generate qwen2.5-0.5b-instruct-q8_0.gguf --parse-special --prompt \
-  $'<|im_start|>user\nWrite a haiku about memory bandwidth.<|im_end|>\n<|im_start|>assistant\n'
+et-llama generate qwen2.5-0.5b-instruct-q8_0.gguf --chat \
+  --prompt "Write a haiku about memory bandwidth."
 ```
 
 The weights are uploaded once: the matrices of a product whose matrices
@@ -170,6 +198,76 @@ default (as in llama.cpp) or f32; the host reference of `--compare` and
 against 9.55M), with the same output. `--cpu` runs the host reference
 alone, with exact weights or, with `--f16-weights`, with f16-rounded
 weights.
+
+## `et-llama run`
+
+```text
+et-llama run <model.gguf> [--system <text>] [--reasoning <off|on|level>]
+                          [options of generate]
+```
+
+Holds a conversation, on the device or, with `--cpu`, on the host: each line of
+standard input is a message, and the answer is streamed to standard output.
+`/clear` begins a new conversation and `/bye`, or the end of the input, ends the
+programme. The context is 4096 tokens unless `--context` is given, and an answer
+is limited only by it unless `--tokens` is given. A message that no longer fits
+is refused and leaves the conversation as it was.
+
+The whole conversation is rendered for each answer, and only the tokens that
+follow those already evaluated are evaluated. The templates of Qwen3.5, Qwen3.6
+and Qwen 4 omit the reasoning of earlier answers, so that the text departs from
+the tokens evaluated. Since recurrent state cannot return to an earlier
+position, a copy of it is kept from where the next text is expected to depart,
+the beginning of the answer, and evaluation resumes there. Only if the text
+departs earlier, as after `/clear`, is it evaluated from its beginning.
+
+## `et-llama serve`
+
+```text
+et-llama serve <model.gguf> [--listen <address>] [options of run]
+```
+
+Answers requests over HTTP by the API of Ollama, so that programmes written for
+it can use the model. The address is 127.0.0.1:11434 unless `--listen` is given:
+
+```bash
+et-llama serve Qwen3.5-0.8B-Q8_0.gguf
+curl http://127.0.0.1:11434/api/chat -d '{
+  "model": "Qwen3.5-0.8B-Q8_0",
+  "messages": [{"role": "user", "content": "What is the capital of France?"}]
+}'
+```
+
+| Path | Content |
+|---|---|
+| `POST /api/chat` | answer to a conversation, streamed unless `"stream": false` |
+| `POST /api/generate` | answer to a prompt, or its continuation with `"raw": true` |
+| `GET /api/tags` | the model served, whose name is that of its file |
+| `POST /api/show` | its metadata and chat template |
+| `GET /api/version` | the version of et-llama-rs |
+
+`think` requests or suppresses reasoning, or names a level of it, and the
+reasoning is returned apart from the answer, as `thinking`. Of the `options`,
+`temperature`, `top_k`, `top_p`, `repeat_penalty`, `presence_penalty`,
+`repeat_last_n`, `seed`, `num_predict` and `stop` apply; others are reported on
+standard error and disregarded, `num_ctx` among them, since the context is fixed
+when the server starts (`--context`, by default 4096 tokens). The sampling
+options, `--tokens`, `--system` and `--reasoning` give the defaults, so that
+without `--temperature` the most probable token is chosen, unlike in Ollama.
+Tools, images, output formats, templates and the deprecated `context` are
+refused.
+
+Requests are served one after another by one sequence, and a prompt is evaluated
+only from where it departs from the one before it, as with `run`.
+`prompt_eval_cached_count` gives the number of tokens thus omitted, and
+`prompt_eval_duration` the time of the others. Clients that alternate between
+conversations evaluate each prompt from its beginning. A client that closes the
+connection ends its generation. The `digest` of the model is not computed and is
+given as zeros.
+
+There is no authentication: an address other than the default lets every computer
+that can reach it use the model. Requests that a browser makes for a web page of
+another site are refused.
 
 ## `et-llama tokenise`
 

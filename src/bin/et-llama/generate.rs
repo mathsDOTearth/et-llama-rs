@@ -1,4 +1,5 @@
-//! `et-llama generate`: greedy text generation.
+//! `et-llama generate`: text generation, `et-llama run`: an interactive chat,
+//! and `et-llama serve`: an HTTP server.
 //!
 //! Generation runs on the device by default, through the `decode-rs` operators
 //! of et-llm with f16 weights, or on the host through the f32 reference
@@ -10,13 +11,21 @@
 //! progress and timings are written to standard error.
 
 use std::io::Write;
+use std::net::TcpListener;
+use std::ops::ControlFlow;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use et_llama::chat::{ChatTemplate, ChatTemplateError, Message, Reasoning, Role};
 use et_llama::device::{DeviceModel, MatrixStorage};
+use et_llama::generation::{
+    Conversation, Generation, GenerationError, Progress, Sequence, generate,
+};
 use et_llama::model::ModelConfig;
 use et_llama::reference::{ReferenceModel, ReferenceSession, WeightRounding, greedy};
-use et_llama::tokeniser::{Tokeniser, Utf8Stream};
+use et_llama::sampler::{Sampler, SamplerSettings};
+use et_llama::server::{Defaults, ModelDescription, Server};
+use et_llama::tokeniser::Tokeniser;
 use et_llama::weights::ModelWeights;
 use et_llm::decode::{
     DecodeOperator, KvCacheFormat, LaunchProfile, MatrixShape, MatvecSplitPolicy, PhaseTotal,
@@ -27,8 +36,23 @@ use et_soc1::transport::Transport;
 
 pub const USAGE: &str = "\
 usage: et-llama generate <model.gguf> [options]
+       et-llama run <model.gguf> [options]
+       et-llama serve <model.gguf> [--listen <address>] [options]
 
-Continues a prompt by greedy decoding, on the device unless --cpu is given.
+Continues a prompt, on the device unless --cpu is given, by the most probable
+tokens unless --temperature is given.
+
+With et-llama run <model.gguf> [options], holds a conversation instead: each
+line of standard input is a message, set out by the chat template of the model
+as with --chat. The answers are then limited only by the context, by default
+4096 tokens or that of the model. --prompt, --parse-special, --show-tokens,
+--compare and --phase-profile do not apply.
+
+With et-llama serve <model.gguf> [options], answers requests over HTTP by the
+API of Ollama (/api/chat, /api/generate, /api/tags, /api/show and
+/api/version). The options for run apply, as defaults for what a request does
+not state; the context is fixed when the server starts. There is no
+authentication.
 
 options:
   --prompt <text>     text to continue (default: empty, starting from the
@@ -38,6 +62,13 @@ options:
   --context <tokens>  key/value cache capacity (default: prompt and tokens,
                       within the model's context length)
   --parse-special     recognise control tokens, such as <|im_start|>, in the prompt
+  --chat              answer --prompt as the message of a user, set out by the
+                      chat template of the model; only the answer is printed
+  --system <text>     with --chat or run, the system message that precedes the prompt
+  --reasoning <off|on|level>
+                      with --chat or run, whether the model is to reason before it
+                      answers, or a level that its template names, for Qwen 4
+                      low, high or xhigh (default: that of the template)
   --show-tokens       print the prompt tokens to standard error
   --ignore-rope-factors
                       diagnostic: derive the rotary embedding without the
@@ -48,6 +79,25 @@ options:
                       as in llama.cpp), on the device and in the host
                       reference, which rounds as the device does; f32
                       doubles the cache and the bytes that attention reads
+
+sampling options:
+  --temperature <t>   draw each token at random, its logits divided by <t>
+                      (default: 0, the most probable token)
+  --top-k <count>     draw from the <count> most probable tokens (default: 0,
+                      every token)
+  --top-p <p>         draw from the most probable tokens whose probabilities
+                      reach <p> in total (default: 1, every token)
+  --seed <number>     seed of the draws, with which a text can be reproduced
+                      (default: taken from the clock and printed)
+  --repetition-penalty <factor>
+                      divide the positive logits of recent tokens by
+                      <factor>, and multiply the negative (default: 1, none)
+  --presence-penalty <amount>
+                      subtract <amount> from the logits of recent tokens
+                      (default: 0, none)
+  --penalty-window <tokens>
+                      number of latest tokens, the prompt included, that the
+                      penalties regard as recent (default: 64)
 
 device options:
   --kernel <path>     the decode-rs image of et-llm-k-rs (default: the
@@ -87,6 +137,10 @@ device options:
   --f16-weights       convert every matrix to f16 on the device, rather than
                       keeping Q8_0, Q4_K and Q6_K matrices as stored
 
+server options:
+  --listen <address>  address and port of serve (default: 127.0.0.1:11434,
+                      which only programmes on this computer can reach)
+
 host options:
   --cpu               run the host reference implementation instead
   --f16-weights       round the reference's weights to f16, as the device
@@ -94,6 +148,14 @@ host options:
 
 /// Number of tokens generated by default.
 const DEFAULT_TOKEN_COUNT: usize = 128;
+
+/// Context of an interactive chat unless `--context` is given, in tokens,
+/// within that of the model.
+const DEFAULT_CHAT_CONTEXT: usize = 4096;
+
+/// Address of the server when `--listen` is absent: the port of Ollama, on
+/// the loopback interface.
+const DEFAULT_ADDRESS: &str = "127.0.0.1:11434";
 
 /// Lead, in bytes, of the rolling L2 prefetch of the matrix-vector weights
 /// when `--prefetch-lead` is absent. On aifoundry3, with Qwen2.5 1.5B
@@ -118,7 +180,20 @@ const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 /// Number of disagreements between device and host listed by `--compare`.
 const LISTED_DISAGREEMENTS: usize = 8;
 
+/// The command to which the options belong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Continues the prompt given as an option.
+    Generate,
+    /// Answers the messages read from standard input.
+    Run,
+    /// Answers requests over HTTP.
+    Serve,
+}
+
 pub struct GenerateOptions {
+    mode: Mode,
+    listen_address: Option<String>,
     model_path: PathBuf,
     on_host: bool,
     f16_weights: bool,
@@ -132,12 +207,18 @@ pub struct GenerateOptions {
     phase_profile: bool,
     matvec_splits: Vec<(u32, u32, MatvecSplitPolicy)>,
     prompt: String,
-    token_count: usize,
+    /// `None` for the default of the command.
+    token_count: Option<usize>,
     context_length: Option<usize>,
     parse_special: bool,
+    chat: bool,
+    system: Option<String>,
+    reasoning: Reasoning,
     show_tokens: bool,
     ignore_rope_factors: bool,
     cache_format: KvCacheFormat,
+    sampler_settings: SamplerSettings,
+    seed: Option<u64>,
 }
 
 fn parse_number<T: std::str::FromStr>(
@@ -181,10 +262,12 @@ fn parse_matvec_split(value: &str) -> Result<(u32, u32, MatvecSplitPolicy), Stri
     Ok((rows, cols, policy))
 }
 
-/// Parses the arguments that follow the command name.
-pub fn parse_arguments(arguments: &[String]) -> Result<GenerateOptions, String> {
+/// Parses the arguments that follow the command name, that of `mode`.
+pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptions, String> {
     let mut remaining = arguments.iter();
     let mut options = GenerateOptions {
+        mode,
+        listen_address: None,
         model_path: PathBuf::new(),
         on_host: false,
         f16_weights: false,
@@ -198,12 +281,17 @@ pub fn parse_arguments(arguments: &[String]) -> Result<GenerateOptions, String> 
         phase_profile: false,
         matvec_splits: Vec::new(),
         prompt: String::new(),
-        token_count: DEFAULT_TOKEN_COUNT,
+        token_count: None,
         context_length: None,
         parse_special: false,
+        chat: mode != Mode::Generate,
+        system: None,
+        reasoning: Reasoning::TemplateDefault,
         show_tokens: false,
         ignore_rope_factors: false,
         cache_format: KvCacheFormat::F16,
+        sampler_settings: SamplerSettings::default(),
+        seed: None,
     };
     let mut model_path = None;
     while let Some(argument) = remaining.next() {
@@ -255,8 +343,11 @@ pub fn parse_arguments(arguments: &[String]) -> Result<GenerateOptions, String> 
                 options.prompt = remaining.next().ok_or("--prompt requires a value")?.clone();
             }
             "--tokens" => {
-                options.token_count =
-                    parse_number("--tokens", remaining.next(), "a number of tokens")?;
+                options.token_count = Some(parse_number(
+                    "--tokens",
+                    remaining.next(),
+                    "a number of tokens",
+                )?);
             }
             "--context" => {
                 options.context_length = Some(parse_number(
@@ -265,7 +356,23 @@ pub fn parse_arguments(arguments: &[String]) -> Result<GenerateOptions, String> 
                     "a number of tokens",
                 )?);
             }
+            "--listen" => {
+                options.listen_address =
+                    Some(remaining.next().ok_or("--listen requires a value")?.clone());
+            }
             "--parse-special" => options.parse_special = true,
+            "--chat" => options.chat = true,
+            "--system" => {
+                options.system = Some(remaining.next().ok_or("--system requires a value")?.clone());
+            }
+            "--reasoning" => {
+                options.reasoning = match remaining.next().map(String::as_str) {
+                    Some("off") => Reasoning::Off,
+                    Some("on") => Reasoning::On,
+                    Some(level) => Reasoning::Level(level.to_owned()),
+                    None => return Err("--reasoning requires a value".into()),
+                };
+            }
             "--show-tokens" => options.show_tokens = true,
             "--ignore-rope-factors" => options.ignore_rope_factors = true,
             "--kv-cache" => {
@@ -276,12 +383,72 @@ pub fn parse_arguments(arguments: &[String]) -> Result<GenerateOptions, String> 
                     None => return Err("--kv-cache requires a value".into()),
                 };
             }
+            "--temperature" => {
+                options.sampler_settings.temperature =
+                    parse_number("--temperature", remaining.next(), "a number")?;
+            }
+            "--top-k" => {
+                options.sampler_settings.top_k =
+                    parse_number("--top-k", remaining.next(), "a number of tokens")?;
+            }
+            "--top-p" => {
+                options.sampler_settings.top_p =
+                    parse_number("--top-p", remaining.next(), "a number")?;
+            }
+            "--repetition-penalty" => {
+                options.sampler_settings.repetition_penalty =
+                    parse_number("--repetition-penalty", remaining.next(), "a number")?;
+            }
+            "--presence-penalty" => {
+                options.sampler_settings.presence_penalty =
+                    parse_number("--presence-penalty", remaining.next(), "a number")?;
+            }
+            "--penalty-window" => {
+                options.sampler_settings.penalty_window =
+                    parse_number("--penalty-window", remaining.next(), "a number of tokens")?;
+            }
+            "--seed" => {
+                options.seed = Some(parse_number("--seed", remaining.next(), "a whole number")?);
+            }
             option if option.starts_with("--") => return Err(format!("unknown option {option}")),
             path if model_path.is_none() => model_path = Some(PathBuf::from(path)),
             extra => return Err(format!("unexpected argument {extra:?}")),
         }
     }
     options.model_path = model_path.ok_or("no model file given")?;
+    // Reports settings outside their domain before the model is loaded.
+    Sampler::new(options.sampler_settings, 0).map_err(|error| error.to_string())?;
+    let settings = &options.sampler_settings;
+    // A request to the server may give the temperature.
+    if mode != Mode::Serve
+        && settings.temperature == 0.0
+        && (settings.top_k != 0 || settings.top_p != 1.0 || options.seed.is_some())
+    {
+        return Err("--top-k, --top-p and --seed require a --temperature above 0".into());
+    }
+    if options.mode != Mode::Generate {
+        if !options.prompt.is_empty()
+            || options.parse_special
+            || options.show_tokens
+            || options.compare
+            || options.phase_profile
+        {
+            return Err(
+                "--prompt, --parse-special, --show-tokens, --compare and --phase-profile apply \
+                 to generate, not to run or serve"
+                    .into(),
+            );
+        }
+    } else if options.chat {
+        if options.prompt.is_empty() {
+            return Err("--chat requires a --prompt".into());
+        }
+    } else if options.system.is_some() || options.reasoning != Reasoning::TemplateDefault {
+        return Err("--system and --reasoning require --chat".into());
+    }
+    if options.listen_address.is_some() && mode != Mode::Serve {
+        return Err("--listen applies to serve".into());
+    }
     if options.on_host {
         if options.compare
             || options.launches
@@ -316,55 +483,18 @@ pub fn parse_arguments(arguments: &[String]) -> Result<GenerateOptions, String> 
     Ok(options)
 }
 
+/// A seed that differs between runs: the nanoseconds of the system clock.
+fn clock_seed() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos() as u64)
+}
+
 fn rate(tokens: usize, seconds: f64) -> f64 {
     if seconds > 0.0 {
         tokens as f64 / seconds
     } else {
         0.0
-    }
-}
-
-/// A sequence evaluated one token at a time, on the host or on the device.
-trait Sequence {
-    fn evaluate(&mut self, token: u32) -> Result<(), String>;
-    fn evaluate_with_logits(&mut self, token: u32) -> Result<&[f32], String>;
-    fn position(&self) -> usize;
-    fn capacity(&self) -> usize;
-}
-
-impl Sequence for ReferenceSession<'_> {
-    fn evaluate(&mut self, token: u32) -> Result<(), String> {
-        ReferenceSession::evaluate(self, token).map_err(|error| error.to_string())
-    }
-
-    fn evaluate_with_logits(&mut self, token: u32) -> Result<&[f32], String> {
-        ReferenceSession::evaluate_with_logits(self, token).map_err(|error| error.to_string())
-    }
-
-    fn position(&self) -> usize {
-        ReferenceSession::position(self)
-    }
-
-    fn capacity(&self) -> usize {
-        ReferenceSession::capacity(self)
-    }
-}
-
-impl<Tr: Transport> Sequence for DeviceModel<'_, Tr> {
-    fn evaluate(&mut self, token: u32) -> Result<(), String> {
-        DeviceModel::evaluate(self, token).map_err(|error| error.to_string())
-    }
-
-    fn evaluate_with_logits(&mut self, token: u32) -> Result<&[f32], String> {
-        DeviceModel::evaluate_with_logits(self, token).map_err(|error| error.to_string())
-    }
-
-    fn position(&self) -> usize {
-        DeviceModel::position(self)
-    }
-
-    fn capacity(&self) -> usize {
-        DeviceModel::capacity(self)
     }
 }
 
@@ -450,12 +580,12 @@ struct Lockstep<'a, Tr: Transport> {
 }
 
 impl<Tr: Transport> Sequence for Lockstep<'_, Tr> {
-    fn evaluate(&mut self, token: u32) -> Result<(), String> {
+    fn evaluate(&mut self, token: u32) -> Result<(), GenerationError> {
         Sequence::evaluate(&mut self.device, token)?;
         Sequence::evaluate(&mut self.host, token)
     }
 
-    fn evaluate_with_logits(&mut self, token: u32) -> Result<&[f32], String> {
+    fn evaluate_with_logits(&mut self, token: u32) -> Result<&[f32], GenerationError> {
         let position = self.device.position();
         let device = Sequence::evaluate_with_logits(&mut self.device, token)?;
         let host = Sequence::evaluate_with_logits(&mut self.host, token)?;
@@ -470,16 +600,25 @@ impl<Tr: Transport> Sequence for Lockstep<'_, Tr> {
     fn capacity(&self) -> usize {
         self.device.capacity()
     }
-}
 
-/// Timings of the prompt and generation phases.
-struct Timings {
-    prompt_tokens: usize,
-    prompt_seconds: f64,
-    generated: usize,
-    evaluated: usize,
-    generation_seconds: f64,
-    stop_reason: &'static str,
+    fn reset(&mut self) {
+        self.device.reset();
+        self.host.reset();
+    }
+
+    fn save(&mut self) -> Result<(), GenerationError> {
+        self.host.save();
+        Ok(self.device.save()?)
+    }
+
+    fn saved_position(&self) -> Option<usize> {
+        self.device.saved_position()
+    }
+
+    fn restore(&mut self) -> Result<(), GenerationError> {
+        self.host.restore();
+        Ok(self.device.restore()?)
+    }
 }
 
 /// Progress of the prompt evaluation, due for report once per
@@ -515,90 +654,184 @@ impl PromptProgress {
     }
 }
 
-/// Evaluates the prompt and generates greedily, streaming the text. The
-/// prompt is written to standard output once it has been evaluated, so that
-/// the progress reports do not interrupt the text on a terminal.
-fn generate(
+/// Writes generated text to standard output and the progress of the prompt to
+/// standard error.
+struct Terminal<'a> {
+    prompt_progress: Option<PromptProgress>,
+    /// Text written once the prompt has been evaluated, so that the progress
+    /// reports do not interrupt the text on a terminal.
+    prompt: &'a str,
+}
+
+impl<'a> Terminal<'a> {
+    fn new(prompt: &'a str) -> Self {
+        Self {
+            prompt_progress: None,
+            prompt,
+        }
+    }
+
+    fn report(&mut self, progress: Progress<'_>) -> ControlFlow<()> {
+        match progress {
+            Progress::Prompt {
+                evaluated,
+                total,
+                elapsed,
+            } => {
+                let prompt_progress = self
+                    .prompt_progress
+                    .get_or_insert_with(|| PromptProgress::new(total));
+                if let Some(report) = prompt_progress.report(evaluated, elapsed) {
+                    eprintln!("{report}");
+                }
+            }
+            Progress::PromptEvaluated => write_text(self.prompt),
+            Progress::Text(text) => write_text(text),
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn write_text(text: &str) {
+    let mut stdout = std::io::stdout().lock();
+    let _ = write!(stdout, "{text}");
+    let _ = stdout.flush();
+}
+
+/// Continues the prompt of `options`, whose tokens are `prompt_tokens`.
+fn continue_prompt(
     sequence: &mut dyn Sequence,
     tokeniser: &Tokeniser,
     options: &GenerateOptions,
     prompt_tokens: &[u32],
-) -> Result<Timings, String> {
-    let prompt_start = Instant::now();
-    let (last_prompt_token, earlier_prompt_tokens) =
-        prompt_tokens.split_last().expect("prompt is not empty");
-    let mut progress = PromptProgress::new(prompt_tokens.len());
-    for (index, &token) in earlier_prompt_tokens.iter().enumerate() {
-        sequence.evaluate(token)?;
-        if let Some(report) = progress.report(index + 1, prompt_start.elapsed()) {
-            eprintln!("{report}");
-        }
-    }
-    let mut next_token = greedy(sequence.evaluate_with_logits(*last_prompt_token)?);
-    let prompt_seconds = prompt_start.elapsed().as_secs_f64();
-
-    let mut stdout = std::io::stdout().lock();
-    let _ = write!(stdout, "{}", options.prompt);
-    let _ = stdout.flush();
-
-    let generation_start = Instant::now();
-    let mut stream = Utf8Stream::default();
-    let mut generated = 0;
-    let mut evaluated = 0;
-    let mut strip_leading_space = options.prompt.is_empty() && tokeniser.adds_space_prefix();
-    let stop_reason = loop {
-        if options.token_count == 0 {
-            break "token limit";
-        }
-        if tokeniser.vocabulary().is_end_of_generation(next_token) {
-            break "end of generation token";
-        }
-        let mut piece = tokeniser.token_bytes(next_token, false);
-        if strip_leading_space && !piece.is_empty() {
-            if piece[0] == b' ' {
-                piece.remove(0);
-            }
-            strip_leading_space = false;
-        }
-        let _ = write!(stdout, "{}", stream.push(&piece));
-        let _ = stdout.flush();
-        generated += 1;
-        if generated == options.token_count {
-            break "token limit";
-        }
-        if sequence.position() == sequence.capacity() {
-            break "context full";
-        }
-        next_token = greedy(sequence.evaluate_with_logits(next_token)?);
-        evaluated += 1;
-    };
-    let _ = writeln!(stdout, "{}", stream.finish());
-    Ok(Timings {
-        prompt_tokens: prompt_tokens.len(),
-        prompt_seconds,
-        generated,
-        evaluated,
-        generation_seconds: generation_start.elapsed().as_secs_f64(),
-        stop_reason,
-    })
+    sampler: &mut Sampler,
+) -> Result<Generation, String> {
+    let mut terminal = Terminal::new(if options.chat { "" } else { &options.prompt });
+    let generation = generate(
+        sequence,
+        tokeniser,
+        prompt_tokens,
+        options.token_count.unwrap_or(DEFAULT_TOKEN_COUNT),
+        options.prompt.is_empty(),
+        sampler,
+        &mut |progress| terminal.report(progress),
+    )
+    .map_err(|error| error.to_string())?;
+    println!();
+    report_timings(&generation);
+    Ok(generation)
 }
 
-fn report_timings(timings: &Timings) {
+/// Answers each line of standard input as a message of the user, until its
+/// end or `/bye`.
+fn converse(
+    sequence: &mut dyn Sequence,
+    tokeniser: &Tokeniser,
+    template: &ChatTemplate,
+    options: &GenerateOptions,
+    sampler: &mut Sampler,
+) -> Result<(), String> {
+    let mut conversation = Conversation::new(options.system.as_deref());
+    eprintln!("/clear begins a new conversation, /bye ends the programme");
+    let mut line = String::new();
+    loop {
+        eprint!(">>> ");
+        line.clear();
+        let length = std::io::stdin()
+            .read_line(&mut line)
+            .map_err(|error| format!("standard input: {error}"))?;
+        if length == 0 {
+            eprintln!();
+            return Ok(());
+        }
+        match line.trim() {
+            "" => continue,
+            "/bye" => return Ok(()),
+            "/clear" => conversation.clear(),
+            command if command.starts_with('/') => {
+                eprintln!("unknown command {command:?}: /clear and /bye are the commands");
+            }
+            message => {
+                let mut terminal = Terminal::new("");
+                let answer = conversation.answer(
+                    message,
+                    sequence,
+                    tokeniser,
+                    template,
+                    &options.reasoning,
+                    options.token_count.unwrap_or(usize::MAX),
+                    sampler,
+                    &mut |progress| terminal.report(progress),
+                );
+                match answer {
+                    Ok(generation) => {
+                        println!();
+                        report_timings(&generation);
+                    }
+                    // The conversation is as before the message.
+                    Err(error) => eprintln!("et-llama: {error}"),
+                }
+            }
+        }
+    }
+}
+
+/// Answers the requests that arrive at `listener`, until the programme is
+/// ended.
+fn serve(
+    listener: &TcpListener,
+    sequence: &mut dyn Sequence,
+    model: &ReferenceModel,
+    tokeniser: &Tokeniser,
+    template: Option<&ChatTemplate>,
+    options: &GenerateOptions,
+) -> Result<(), String> {
+    let description = ModelDescription::new(&options.model_path, model.weights().gguf())
+        .map_err(|error| format!("{}: {error}", options.model_path.display()))?;
+    let address = listener.local_addr().map_err(|error| error.to_string())?;
+    eprintln!(
+        "serving {} at http://{address}, with a context of {} tokens",
+        description.name,
+        sequence.capacity()
+    );
+    if !address.ip().is_loopback() {
+        eprintln!("the server has no authentication, and {address} can be reached by others");
+    }
+    let server = Server {
+        description,
+        tokeniser,
+        template,
+        defaults: Defaults {
+            sampler_settings: options.sampler_settings,
+            seed: options.seed,
+            token_limit: options.token_count,
+            system: options.system.clone(),
+            reasoning: options.reasoning.clone(),
+        },
+    };
+    server
+        .serve(listener, sequence, &mut |line| eprintln!("{line}"))
+        .map_err(|error| error.to_string())
+}
+
+fn report_timings(generation: &Generation) {
+    let prompt_seconds = generation.prompt_time.as_secs_f64();
+    let generation_seconds = generation.generation_time.as_secs_f64();
     eprintln!(
         "prompt: {} tokens in {:.2} s ({:.1} tokens/s)",
-        timings.prompt_tokens,
-        timings.prompt_seconds,
-        rate(timings.prompt_tokens, timings.prompt_seconds)
+        generation.prompt_tokens,
+        prompt_seconds,
+        rate(generation.prompt_tokens, prompt_seconds)
     );
     // The first generated token comes from the evaluation of the prompt's
     // last token, so the rate counts the evaluations of this phase.
     eprintln!(
         "generation: {} tokens, {} evaluated in {:.2} s ({:.1} tokens/s); stopped at {}",
-        timings.generated,
-        timings.evaluated,
-        timings.generation_seconds,
-        rate(timings.evaluated, timings.generation_seconds),
-        timings.stop_reason
+        generation.tokens.len(),
+        generation.evaluated,
+        generation_seconds,
+        rate(generation.evaluated, generation_seconds),
+        generation.stop_reason
     );
 }
 
@@ -761,6 +994,13 @@ fn report_phase_profile(phases: &[StepPhaseTotal], tokens: usize) {
 }
 
 pub fn run(options: &GenerateOptions) -> Result<(), String> {
+    // An address in use is reported before the model is loaded.
+    let listener = (options.mode == Mode::Serve)
+        .then(|| {
+            let address = options.listen_address.as_deref().unwrap_or(DEFAULT_ADDRESS);
+            TcpListener::bind(address).map_err(|error| format!("{address}: {error}"))
+        })
+        .transpose()?;
     let load_start = Instant::now();
     let weights = ModelWeights::open(&options.model_path)
         .map_err(|error| format!("{}: {error}", options.model_path.display()))?;
@@ -775,6 +1015,12 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         }
     }
     let tokeniser = Tokeniser::from_gguf(weights.gguf()).map_err(|error| error.to_string())?;
+    let chat_template = match ChatTemplate::from_gguf(weights.gguf(), &tokeniser) {
+        _ if !options.chat => None,
+        // The server then continues prompts only.
+        Err(ChatTemplateError::Missing) if options.mode == Mode::Serve => None,
+        template => Some(template.map_err(|error| error.to_string())?),
+    };
     // The host reference rounds the weights as the device holds them when
     // it is compared with the device.
     let rounding = if options.f16_weights {
@@ -798,6 +1044,14 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
     if options.ignore_rope_factors {
         eprintln!("rotary embedding without the frequency factors of rope_freqs.weight");
     }
+    // A row without a token might be chosen, and could not be decoded.
+    let token_count = tokeniser.vocabulary().len();
+    if model.vocabulary_size() != token_count {
+        return Err(format!(
+            "the model predicts {} tokens and its tokeniser has {token_count}",
+            model.vocabulary_size()
+        ));
+    }
     eprintln!(
         "loaded {} ({} layers, vocabulary {}) in {:.2} s",
         options.model_path.display(),
@@ -806,8 +1060,23 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         load_start.elapsed().as_secs_f64()
     );
 
-    let prompt_tokens = tokeniser.encode(&options.prompt, true, options.parse_special);
-    if prompt_tokens.is_empty() {
+    let prompt_tokens = match &chat_template {
+        // Each message is encoded when it is read.
+        Some(_) if options.mode != Mode::Generate => Vec::new(),
+        Some(template) => {
+            let system = options.system.iter();
+            let messages: Vec<Message> = system
+                .map(|text| Message::new(Role::System, text))
+                .chain([Message::new(Role::User, &options.prompt)])
+                .collect();
+            let rendered = template
+                .render(&messages, &options.reasoning)
+                .map_err(|error| error.to_string())?;
+            template.encode(&rendered, &tokeniser)
+        }
+        None => tokeniser.encode(&options.prompt, true, options.parse_special),
+    };
+    if prompt_tokens.is_empty() && options.mode == Mode::Generate {
         return Err(
             "the prompt encodes to no tokens (the model adds no beginning-of-sequence token); \
              give --prompt"
@@ -819,7 +1088,11 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
     }
     let model_context = model.config().context_length as usize;
     let capacity = options.context_length.unwrap_or_else(|| {
-        let requested = prompt_tokens.len() + options.token_count;
+        if options.mode != Mode::Generate {
+            return model_context.min(DEFAULT_CHAT_CONTEXT);
+        }
+        let token_count = options.token_count.unwrap_or(DEFAULT_TOKEN_COUNT);
+        let requested = prompt_tokens.len().saturating_add(token_count);
         if requested > model_context {
             eprintln!(
                 "context limited to {model_context} tokens, of the {requested} of the prompt \
@@ -835,10 +1108,35 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         ));
     }
 
+    let seed = options.seed.unwrap_or_else(clock_seed);
+    let mut sampler =
+        Sampler::new(options.sampler_settings, seed).map_err(|error| error.to_string())?;
+    if options.sampler_settings.temperature > 0.0 && options.mode != Mode::Serve {
+        eprintln!("sampling with --seed {seed}");
+    }
+
     if options.on_host {
         let mut session = model.session(capacity);
-        let timings = generate(&mut session, &tokeniser, options, &prompt_tokens)?;
-        report_timings(&timings);
+        if let Some(listener) = &listener {
+            return serve(
+                listener,
+                &mut session,
+                &model,
+                &tokeniser,
+                chat_template.as_ref(),
+                options,
+            );
+        }
+        if let (true, Some(template)) = (options.mode != Mode::Generate, &chat_template) {
+            return converse(&mut session, &tokeniser, template, options, &mut sampler);
+        }
+        continue_prompt(
+            &mut session,
+            &tokeniser,
+            options,
+            &prompt_tokens,
+            &mut sampler,
+        )?;
         return Ok(());
     }
 
@@ -913,14 +1211,38 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         .clear_profile()
         .map_err(|error| error.to_string())?;
 
+    if let Some(listener) = &listener {
+        return serve(
+            listener,
+            &mut device_model,
+            &model,
+            &tokeniser,
+            chat_template.as_ref(),
+            options,
+        );
+    }
+    if let (true, Some(template)) = (options.mode != Mode::Generate, &chat_template) {
+        return converse(
+            &mut device_model,
+            &tokeniser,
+            template,
+            options,
+            &mut sampler,
+        );
+    }
     if options.compare {
         let mut lockstep = Lockstep {
             device: device_model,
             host: model.session(capacity),
             comparison: Comparison::default(),
         };
-        let timings = generate(&mut lockstep, &tokeniser, options, &prompt_tokens)?;
-        report_timings(&timings);
+        continue_prompt(
+            &mut lockstep,
+            &tokeniser,
+            options,
+            &prompt_tokens,
+            &mut sampler,
+        )?;
         lockstep.comparison.report();
         let margin = lockstep.host.smallest_routing_margin();
         if margin.is_finite() {
@@ -937,12 +1259,17 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
             );
         }
     } else {
-        let timings = generate(&mut device_model, &tokeniser, options, &prompt_tokens)?;
-        report_timings(&timings);
+        let generation = continue_prompt(
+            &mut device_model,
+            &tokeniser,
+            options,
+            &prompt_tokens,
+            &mut sampler,
+        )?;
         report_profile(
             &device_model.profile().map_err(|error| error.to_string())?,
             device_model.position(),
-            timings.prompt_seconds + timings.generation_seconds,
+            (generation.prompt_time + generation.generation_time).as_secs_f64(),
             boot_frequency_mhz,
         );
         if options.phase_profile {
@@ -977,6 +1304,114 @@ mod tests {
         assert_eq!(progress.report(210, Duration::from_secs(34)), None);
         assert!(progress.report(220, Duration::from_secs(35)).is_some());
         assert_eq!(progress.report(400, Duration::from_secs(60)), None);
+    }
+
+    fn parse(arguments: &[&str]) -> Result<GenerateOptions, String> {
+        let arguments: Vec<String> = ["model.gguf", "--cpu"]
+            .iter()
+            .chain(arguments)
+            .map(|&argument| argument.to_owned())
+            .collect();
+        parse_arguments(&arguments, Mode::Generate)
+    }
+
+    #[test]
+    fn interactive_options_parse() {
+        let parse = |arguments: &[&str]| {
+            let arguments: Vec<String> = ["model.gguf", "--cpu"]
+                .iter()
+                .chain(arguments)
+                .map(|&argument| argument.to_owned())
+                .collect();
+            parse_arguments(&arguments, Mode::Run)
+        };
+        let options = parse(&["--system", "Be brief.", "--reasoning", "off"]).unwrap();
+        assert!(options.chat && options.mode == Mode::Run);
+        assert_eq!(options.reasoning, Reasoning::Off);
+        for rejected in [&["--prompt", "Hello"][..], &["--parse-special"]] {
+            assert!(parse(rejected).is_err(), "{rejected:?}");
+        }
+    }
+
+    #[test]
+    fn server_options_parse() {
+        let parse = |arguments: &[&str], mode| {
+            let arguments: Vec<String> = ["model.gguf", "--cpu"]
+                .iter()
+                .chain(arguments)
+                .map(|&argument| argument.to_owned())
+                .collect();
+            parse_arguments(&arguments, mode)
+        };
+        let arguments = ["--listen", "127.0.0.1:0", "--top-k", "20"];
+        let options = parse(&arguments, Mode::Serve).unwrap();
+        assert_eq!(options.listen_address.as_deref(), Some("127.0.0.1:0"));
+        assert_eq!(options.sampler_settings.top_k, 20);
+        assert!(parse(&["--listen", "127.0.0.1:0"], Mode::Run).is_err());
+        assert!(parse(&["--prompt", "Hello"], Mode::Serve).is_err());
+    }
+
+    #[test]
+    fn chat_options_parse() {
+        let options = parse(&["--chat", "--prompt", "Hello"]).unwrap();
+        assert!(options.chat);
+        assert_eq!(options.reasoning, Reasoning::TemplateDefault);
+        for (value, reasoning) in [
+            ("off", Reasoning::Off),
+            ("on", Reasoning::On),
+            ("low", Reasoning::Level("low".to_owned())),
+        ] {
+            let options = parse(&["--chat", "--prompt", "Hello", "--reasoning", value]).unwrap();
+            assert_eq!(options.reasoning, reasoning);
+        }
+        let options = parse(&["--chat", "--prompt", "Hello", "--system", "Be brief."]).unwrap();
+        assert_eq!(options.system.as_deref(), Some("Be brief."));
+        for rejected in [
+            &["--chat"][..],
+            &["--prompt", "Hello", "--system", "Be brief."],
+            &["--prompt", "Hello", "--reasoning", "off"],
+        ] {
+            assert!(parse(rejected).is_err(), "{rejected:?}");
+        }
+    }
+
+    #[test]
+    fn sampling_options_parse() {
+        assert_eq!(
+            parse(&[]).unwrap().sampler_settings,
+            SamplerSettings::default()
+        );
+        let options = parse(&[
+            "--temperature",
+            "1.0",
+            "--top-p",
+            "0.95",
+            "--top-k",
+            "20",
+            "--seed",
+            "5",
+        ])
+        .unwrap();
+        assert_eq!(options.seed, Some(5));
+        assert_eq!(
+            options.sampler_settings,
+            SamplerSettings {
+                temperature: 1.0,
+                top_k: 20,
+                top_p: 0.95,
+                ..SamplerSettings::default()
+            }
+        );
+        assert!(parse(&["--presence-penalty", "1"]).is_ok());
+        for rejected in [
+            &["--temperature", "-1"][..],
+            &["--temperature", "x"],
+            &["--temperature", "1", "--top-p", "0"],
+            &["--top-k", "20"],
+            &["--seed", "5"],
+        ] {
+            assert!(parse(rejected).is_err(), "{rejected:?}");
+        }
     }
 
     #[test]

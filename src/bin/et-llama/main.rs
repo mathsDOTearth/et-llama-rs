@@ -4,17 +4,15 @@
 //! et-llama info <model.gguf> [--context <tokens>] [--device <index>]
 //!                            [--metadata] [--tensors]
 //! et-llama tokenise <model.gguf> <text> [--no-special] [--parse-special]
-//! et-llama generate <model.gguf> [--prompt <text>] [--tokens <count>]
-//!                                [--context <tokens>] [--parse-special]
-//!                                [--show-tokens]
-//!                                [--kernel <path>] [--device <index>]
-//!                                [--shires <count>] [--compare]
-//!                                [--cpu [--f16-weights]]
+//! et-llama generate <model.gguf> [options]
+//! et-llama run <model.gguf> [options]
+//! et-llama serve <model.gguf> [options]
 //! ```
 //!
 //! `info` assesses a model against the device; `tokenise` prints the tokens
-//! of a text; `generate` continues a prompt by greedy decoding, on the device
-//! or, with `--cpu`, on the host.
+//! of a text; `generate` continues a prompt, on the device or, with `--cpu`,
+//! on the host; `run` holds a conversation in the same way, and `serve`
+//! answers requests over HTTP. `--help` after a command lists its options.
 
 mod generate;
 mod info;
@@ -28,7 +26,9 @@ usage: et-llama <command> <model.gguf> [arguments]
 commands:
   info      summarise a model and assess it against the ET-SoC-1
   tokenise  print the tokens of a text
-  generate  continue a prompt by greedy decoding
+  generate  continue a prompt
+  run       hold a conversation with a model
+  serve     answer requests over HTTP, by the API of Ollama
 
 Run et-llama <command> --help for the options of a command.";
 
@@ -72,9 +72,14 @@ fn main() -> ExitCode {
                 Err(message) => usage_error(&message, tokenise::USAGE),
             };
         }
-        "generate" if wants_help => println!("{}", generate::USAGE),
-        "generate" => {
-            return match generate::parse_arguments(command_arguments) {
+        "generate" | "run" | "serve" if wants_help => println!("{}", generate::USAGE),
+        "generate" | "run" | "serve" => {
+            let mode = match command.as_str() {
+                "generate" => generate::Mode::Generate,
+                "run" => generate::Mode::Run,
+                _ => generate::Mode::Serve,
+            };
+            return match generate::parse_arguments(command_arguments, mode) {
                 Ok(options) => finish(generate::run(&options)),
                 Err(message) => usage_error(&message, generate::USAGE),
             };

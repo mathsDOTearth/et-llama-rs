@@ -1079,6 +1079,84 @@ impl LayerState {
     }
 }
 
+/// A copy of what later tokens alter in a [`LayerState`].
+enum SavedLayerState {
+    /// Numbers of elements of the cache, to which later tokens only append.
+    Cache {
+        key_elements: usize,
+        value_elements: usize,
+        indexer: qwen4::SavedIndexerState,
+    },
+    Recurrent {
+        history: ConvolutionHistory,
+        state: DeltaNetState,
+    },
+}
+
+impl LayerState {
+    fn save(&self) -> SavedLayerState {
+        match self {
+            Self::Cache {
+                keys,
+                values,
+                indexer,
+            } => SavedLayerState::Cache {
+                key_elements: keys.len(),
+                value_elements: values.len(),
+                indexer: indexer.save(),
+            },
+            Self::Recurrent { history, state } => SavedLayerState::Recurrent {
+                history: history.clone(),
+                state: state.clone(),
+            },
+        }
+    }
+
+    /// Returns to the state from which `saved` was made, of the same layer
+    /// and sequence.
+    fn restore(&mut self, saved: &SavedLayerState) {
+        match (self, saved) {
+            (
+                Self::Cache {
+                    keys,
+                    values,
+                    indexer,
+                },
+                SavedLayerState::Cache {
+                    key_elements,
+                    value_elements,
+                    indexer: saved_indexer,
+                },
+            ) => {
+                keys.truncate(*key_elements);
+                values.truncate(*value_elements);
+                indexer.restore(saved_indexer);
+            }
+            (
+                Self::Recurrent { history, state },
+                SavedLayerState::Recurrent {
+                    history: saved_history,
+                    state: saved_state,
+                },
+            ) => {
+                history.clone_from(saved_history);
+                state.clone_from(saved_state);
+            }
+            _ => unreachable!("a saved state belongs to the same layer"),
+        }
+    }
+}
+
+/// A copy of the state of a session, made by [`ReferenceSession::save`].
+struct SavedSession {
+    position: usize,
+    layer_states: Vec<SavedLayerState>,
+    preceding_tokens: Vec<u32>,
+    ngram_history: Option<ConvolutionHistory>,
+    smallest_routing_margin: f32,
+    smallest_selection_margin: f32,
+}
+
 /// State and working buffers of one sequence.
 pub struct ReferenceSession<'model> {
     model: &'model ReferenceModel,
@@ -1097,6 +1175,7 @@ pub struct ReferenceSession<'model> {
     logits: Vec<f32>,
     smallest_routing_margin: f32,
     smallest_selection_margin: f32,
+    saved: Option<SavedSession>,
 }
 
 impl<'model> ReferenceSession<'model> {
@@ -1118,7 +1197,49 @@ impl<'model> ReferenceSession<'model> {
             logits: vec![0.0; model.vocabulary_size()],
             smallest_routing_margin: f32::INFINITY,
             smallest_selection_margin: f32::INFINITY,
+            saved: None,
         }
+    }
+
+    /// Starts a new sequence, as a new session of the same capacity. A saved
+    /// state is discarded.
+    pub fn reset(&mut self) {
+        *self = Self::new(self.model, self.capacity);
+    }
+
+    /// Saves the state at the present position, in place of any saved
+    /// before, for [`restore`](Self::restore).
+    pub fn save(&mut self) {
+        self.saved = Some(SavedSession {
+            position: self.position,
+            layer_states: self.layer_states.iter().map(LayerState::save).collect(),
+            preceding_tokens: self.preceding_tokens.clone(),
+            ngram_history: self.ngram_history.clone(),
+            smallest_routing_margin: self.smallest_routing_margin,
+            smallest_selection_margin: self.smallest_selection_margin,
+        });
+    }
+
+    /// The position of the saved state, if any.
+    pub fn saved_position(&self) -> Option<usize> {
+        self.saved.as_ref().map(|saved| saved.position)
+    }
+
+    /// Returns to the saved state, which remains saved, and to its position.
+    ///
+    /// # Panics
+    ///
+    /// If no state is saved.
+    pub fn restore(&mut self) {
+        let saved = self.saved.as_ref().expect("a state is saved");
+        for (state, saved) in self.layer_states.iter_mut().zip(&saved.layer_states) {
+            state.restore(saved);
+        }
+        self.position = saved.position;
+        self.preceding_tokens.clone_from(&saved.preceding_tokens);
+        self.ngram_history.clone_from(&saved.ngram_history);
+        self.smallest_routing_margin = saved.smallest_routing_margin;
+        self.smallest_selection_margin = saved.smallest_selection_margin;
     }
 
     /// Number of positions evaluated so far.

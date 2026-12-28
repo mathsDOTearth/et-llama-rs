@@ -296,7 +296,44 @@ fn device_agrees_with_reference(
             generate_count,
             schedules,
         );
+        check_saved_state(&mut on_device, &prompt);
     }
+}
+
+/// Evaluates `prompt` on `on_device`, and its latter part again from a state
+/// saved within it; the logits must be the same.
+fn check_saved_state<Tr: et_soc1::transport::Transport>(
+    on_device: &mut DeviceModel<'_, Tr>,
+    prompt: &[TokenId],
+) {
+    // An odd position lies within a block of the indexer.
+    let saved_position = (prompt.len() / 2) | 1;
+    let (beginning, remainder) = prompt.split_at(saved_position);
+    on_device.reset();
+    for &token in beginning {
+        on_device.evaluate(token).unwrap();
+    }
+    let start = std::time::Instant::now();
+    on_device.save().unwrap();
+    let save_time = start.elapsed();
+    let evaluate_remainder = |on_device: &mut DeviceModel<'_, Tr>| -> Vec<Vec<f32>> {
+        remainder
+            .iter()
+            .map(|&token| on_device.evaluate_with_logits(token).unwrap().to_vec())
+            .collect()
+    };
+    let first = evaluate_remainder(on_device);
+    let start = std::time::Instant::now();
+    on_device.restore().unwrap();
+    let restore_time = start.elapsed();
+    assert_eq!(on_device.position(), saved_position);
+    let second = evaluate_remainder(on_device);
+    assert!(first == second, "the logits differ after the restoration");
+    eprintln!(
+        "state saved in {save_time:?} and restored in {restore_time:?} at position \
+         {saved_position}; {} evaluations repeated exactly",
+        remainder.len()
+    );
 }
 
 /// Runs [`check_agreement`] under each of `schedules`, and checks the launch

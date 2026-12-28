@@ -18,14 +18,22 @@
 //! - [`reference`](mod@reference) evaluates the model on the host in f32.
 //! - [`device`] evaluates the model on the device, with quantised or f16
 //!   weights.
+//! - [`chat`] renders a conversation with the chat template of a model.
+//! - [`sampler`] chooses the next token from the logits.
+//! - [`generation`] continues a prompt and answers a conversation.
+//! - [`server`] answers requests over HTTP, by the API of Ollama.
 
+pub mod chat;
 pub mod delta_net;
 pub mod device;
 pub mod device_budget;
+pub mod generation;
 pub mod gguf;
 pub mod model;
 pub mod ngram;
 pub mod quantisation;
 pub mod reference;
+pub mod sampler;
+pub mod server;
 pub mod tokeniser;
 pub mod weights;

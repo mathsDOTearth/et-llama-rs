@@ -359,6 +359,41 @@ impl Tokeniser {
     /// the text; control tokens (such as `<|im_start|>`) only with
     /// `parse_special`, as needed for a rendered chat template.
     pub fn encode(&self, text: &str, add_special: bool, parse_special: bool) -> Vec<TokenId> {
+        self.encode_without(None, text, add_special, parse_special)
+    }
+
+    /// As [`encode`](Self::encode) with the special tokens in `text`
+    /// recognised, except those interrupted by `marker`. The markers are then
+    /// removed, so that the text of such a token is encoded as ordinary text.
+    pub(crate) fn encode_marked(
+        &self,
+        marker: char,
+        text: &str,
+        add_special: bool,
+    ) -> Vec<TokenId> {
+        self.encode_without(Some(marker), text, add_special, true)
+    }
+
+    /// The texts of the tokens that [`encode`](Self::encode) recognises only
+    /// with `parse_special`.
+    pub(crate) fn control_token_texts(&self) -> impl Iterator<Item = &str> {
+        let vocabulary = &self.vocabulary;
+        vocabulary
+            .special_tokens
+            .iter()
+            .filter(|&&token| vocabulary.kind(token) != TokenKind::UserDefined)
+            .map(|&token| vocabulary.text(token))
+    }
+
+    /// Encodes `text`, from which `marker`, if any, is removed once the
+    /// special tokens have been found.
+    fn encode_without(
+        &self,
+        marker: Option<char>,
+        text: &str,
+        add_special: bool,
+        parse_special: bool,
+    ) -> Vec<TokenId> {
         let vocabulary = &self.vocabulary;
         let mut output = Vec::new();
         let begin = vocabulary
@@ -376,6 +411,10 @@ impl Tokeniser {
                     follows_special = true;
                 }
                 Fragment::Text(text) => {
+                    let unmarked = marker
+                        .filter(|&marker| text.contains(marker))
+                        .map(|marker| text.replace(marker, ""));
+                    let text = unmarked.as_deref().unwrap_or(text);
                     match &self.algorithm {
                         Algorithm::SentencePiece { add_space_prefix } => {
                             let prefix = if *add_space_prefix && follows_special {

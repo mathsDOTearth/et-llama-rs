@@ -653,6 +653,18 @@ pub struct DeviceModel<'a, Tr: Transport> {
     /// one.
     ngram_embedding: Vec<f32>,
     logits: Vec<f32>,
+    /// The regions `(address, bytes)` of the state that a later token
+    /// overwrites: the recurrent state and the open keys of the indexers.
+    overwritten_regions: Vec<(u64, usize)>,
+    saved: Option<SavedState>,
+}
+
+/// A copy of the state of a sequence, made by [`DeviceModel::save`].
+struct SavedState {
+    position: usize,
+    preceding_tokens: Vec<u32>,
+    /// The contents of each of the regions that later tokens overwrite.
+    regions: Vec<Vec<u8>>,
 }
 
 /// The matrices of the product of the normalised streams in `mixer`: the
@@ -1311,12 +1323,19 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             next_recurrent = device.alloc(evicted_bytes)?.addr;
             launcher.evict(next_recurrent, evicted_bytes)?;
         }
+        let mut overwritten_regions = Vec::new();
+        if recurrent_bytes > 0 {
+            overwritten_regions.push((next_recurrent, recurrent_bytes as usize));
+        }
         let mut next_indexer = next_recurrent + recurrent_bytes;
         let mut indexer_states = Vec::with_capacity(layers.len());
         let mut layer_states: Vec<LayerState> = Vec::with_capacity(layers.len());
         for layer in layers {
             indexer_states.push([next_indexer, next_indexer + open_key_bytes]);
             if matches!(layer.mixer, reference::TokenMixer::Attention(_)) {
+                if open_key_bytes > 0 {
+                    overwritten_regions.push((next_indexer, open_key_bytes as usize));
+                }
                 next_indexer += open_key_bytes + block_key_bytes;
             }
             layer_states.push(match layer.mixer {
@@ -1373,6 +1392,8 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             embedding: vec![0.0; shape.residual_length() as usize],
             ngram_embedding: vec![0.0; shape.ngram.map_or(0, |ngram| ngram.input_length as usize)],
             logits: Vec::new(),
+            overwritten_regions,
+            saved: None,
         })
     }
 
@@ -1431,10 +1452,68 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
     /// Starts a new sequence. Neither the cache nor the recurrent state is
     /// cleared: attention reads only the positions written since, and the
     /// operators of a Gated DeltaNet, of the n-gram injection and of an indexer
-    /// disregard the earlier state at position zero.
+    /// disregard the earlier state at position zero. A saved state is
+    /// discarded.
     pub fn reset(&mut self) {
         self.position = 0;
         self.preceding_tokens.clear();
+        self.saved = None;
+    }
+
+    /// Saves the state at the present position, in place of any saved
+    /// before, for [`restore`](Self::restore).
+    ///
+    /// The recurrent state and the open keys of the indexers are copied to
+    /// the host: the operators write them back to memory in every step, and
+    /// invalidate them before reading, so that DMA between steps is coherent
+    /// with them. The key/value caches and the keys of complete blocks are
+    /// not copied, since later tokens write only later positions of them.
+    ///
+    /// # Errors
+    ///
+    /// [`DeviceError::Device`] for transfer failures, after which no state is
+    /// saved.
+    pub fn save(&mut self) -> Result<(), DeviceError> {
+        let mut regions = self
+            .saved
+            .take()
+            .map_or_else(Vec::new, |saved| saved.regions);
+        regions.resize_with(self.overwritten_regions.len(), Vec::new);
+        for (contents, &(address, bytes)) in regions.iter_mut().zip(&self.overwritten_regions) {
+            contents.resize(bytes, 0);
+            self.device.memcpy_d2h(address, contents)?;
+        }
+        self.saved = Some(SavedState {
+            position: self.position,
+            preceding_tokens: self.preceding_tokens.clone(),
+            regions,
+        });
+        Ok(())
+    }
+
+    /// The position of the saved state, if any.
+    pub fn saved_position(&self) -> Option<usize> {
+        self.saved.as_ref().map(|saved| saved.position)
+    }
+
+    /// Returns to the saved state, which remains saved, and to its position.
+    ///
+    /// # Errors
+    ///
+    /// [`DeviceError::Device`] for transfer failures, after which a model
+    /// with recurrent layers or indexers must be [`reset`](Self::reset).
+    ///
+    /// # Panics
+    ///
+    /// If no state is saved.
+    pub fn restore(&mut self) -> Result<(), DeviceError> {
+        let saved = self.saved.as_ref().expect("a state is saved");
+        for (contents, &(address, _)) in saved.regions.iter().zip(&self.overwritten_regions) {
+            self.device.memcpy_h2d(contents, address)?;
+        }
+        self.position = saved.position;
+        self.preceding_tokens.clone_from(&saved.preceding_tokens);
+        Ok(())
     }
 
     /// How the operators of each token are issued.
@@ -2107,6 +2186,45 @@ mod tests {
                 }
                 assert_eq!(on_device.position(), tokens.len());
             }
+
+            // A restored state is written where it was saved from: over the
+            // recurrent state and the open keys, and nowhere else.
+            on_device.reset();
+            assert_eq!(on_device.saved_position(), None);
+            on_device.evaluate(tokens[0]).unwrap();
+            on_device.save().unwrap();
+            let preceding_tokens = on_device.preceding_tokens.clone();
+            on_device.evaluate(tokens[1]).unwrap();
+            device.transport().written.borrow_mut().clear();
+            on_device.restore().unwrap();
+            assert_eq!(on_device.position(), 1);
+            assert_eq!(on_device.saved_position(), Some(1));
+            assert_eq!(on_device.preceding_tokens, preceding_tokens);
+            let written = device.transport().written.borrow().clone();
+            let regions: Vec<(u64, u64)> = on_device
+                .overwritten_regions
+                .iter()
+                .map(|&(address, bytes)| (address, bytes as u64))
+                .collect();
+            assert_eq!(written, regions);
+            let bytes: u64 = regions.iter().map(|&(_, bytes)| bytes).sum();
+            let shape = on_device.decoder.shape();
+            let open_key_bytes: u64 = on_device
+                .decoder
+                .weights()
+                .layers
+                .iter()
+                .filter_map(|layer| match &layer.mixer {
+                    TokenMixer::Attention(attention) => attention.indexer.as_ref(),
+                    _ => None,
+                })
+                .map(|indexer| {
+                    assert!(regions.iter().any(|&(start, _)| start == indexer.open_keys));
+                    let open_key_bytes = shape.indexer.unwrap().open_key_bytes();
+                    open_key_bytes.next_multiple_of(TENSOR_ALIGNMENT)
+                })
+                .sum();
+            assert_eq!(bytes, on_device.recurrent_state_bytes() + open_key_bytes);
         }
     }
 

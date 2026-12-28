@@ -133,6 +133,30 @@ pub(super) struct IndexerState {
     block_keys: Vec<f32>,
 }
 
+/// A copy of what later tokens alter in an [`IndexerState`].
+pub(super) struct SavedIndexerState {
+    open_keys: Vec<f32>,
+    /// Elements of the keys of the complete blocks, to which later tokens
+    /// only append.
+    block_key_elements: usize,
+}
+
+impl IndexerState {
+    pub(super) fn save(&self) -> SavedIndexerState {
+        SavedIndexerState {
+            open_keys: self.open_keys.clone(),
+            block_key_elements: self.block_keys.len(),
+        }
+    }
+
+    /// Returns to the state from which `saved` was made, of the same
+    /// sequence.
+    pub(super) fn restore(&mut self, saved: &SavedIndexerState) {
+        self.open_keys.clone_from(&saved.open_keys);
+        self.block_keys.truncate(saved.block_key_elements);
+    }
+}
+
 /// Weights of the n-gram embedding.
 pub struct NgramEmbedding {
     pub shape: NgramShape,
@@ -881,6 +905,40 @@ pub(crate) mod tests {
 
     /// The tensors that join two projections and the separate ones give the
     /// same logits, which depend on the tokens before the current one.
+    /// A state saved within and between blocks of the indexer, after more
+    /// blocks than are attended, repeats the evaluation of later tokens.
+    #[test]
+    fn returns_to_a_saved_state() {
+        let (model, _) = random_model();
+        let tokens = [1, 2, 3, 1, 5, 4, 7, 2, 6, 3, 3, 5, 1, 4, 2, 2];
+        let mut uninterrupted = model.session(tokens.len());
+        let expected = tokens
+            .map(|token| uninterrupted.evaluate_with_logits(token).unwrap().to_vec())
+            .to_vec();
+        for saved_position in 1..12 {
+            let mut session = model.session(tokens.len());
+            assert_eq!(session.saved_position(), None);
+            for &token in &tokens[..saved_position] {
+                session.evaluate(token).unwrap();
+            }
+            session.save();
+            let mut evaluate = |tokens: &[u32]| -> Vec<Vec<f32>> {
+                session.restore();
+                assert_eq!(session.position(), saved_position);
+                tokens
+                    .iter()
+                    .map(|&token| session.evaluate_with_logits(token).unwrap().to_vec())
+                    .collect()
+            };
+            let remainder = &tokens[saved_position..];
+            let expected = &expected[saved_position..];
+            // Other tokens must leave no trace.
+            let other: Vec<u32> = remainder.iter().map(|token| 8 - token).collect();
+            assert_ne!(evaluate(&other), expected);
+            assert_eq!(evaluate(remainder), expected);
+        }
+    }
+
     #[test]
     fn evaluates_joined_and_separate_projections() {
         let (joined, tensors) = random_model();
