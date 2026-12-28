@@ -15,8 +15,7 @@ The project builds on:
   [`et-llm-k-rs`](https://crates.io/crates/et-llm-k-rs), the transformer
   operators (the `decode-rs` kernel image). Qwen3.5 requires the
   operators of et-llm 0.10.0, and Qwen3.6 those of et-llm 0.11.0. Qwen 4
-  requires those of et-llm 0.12.0, which is not yet published: until then
-  `Cargo.toml` refers to an et-rs checkout beside this repository.
+  requires those of et-llm 0.12.0.
 
 ## Status
 

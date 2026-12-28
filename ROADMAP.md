@@ -6,7 +6,7 @@ model, hold a conversation from the command line, and serve an
 Ollama-compatible HTTP API.
 
 This document records the plan as of 2026-12-28, after et-rs 0.7.0 and with
-et-llm 0.12.0 ready for publication. Milestones 0 to 6 are complete. The next
+et-llm 0.12.0, both published. Milestones 0 to 6 are complete. The next
 major goal is Qwen 4 (Qwen4-35B-A3B) on the ET-SoC-1, which milestone 7
 addresses: it runs at 13.2 tokens/s after a short prompt and 12.5 after one of
 2328 tokens, which uses its sparse attention. The plans of the SDK and of the
@@ -1154,8 +1154,8 @@ Beyond milestones 5 and 6:
       mixer, without w, replaces the output norm. The down product has 260
       rows, so it is padded to the 16-row groups of the packed formats. These
       products read about 520 MB per token in the ggml-org file.
-      The operators and the decoder of et-llm-rs provide it (0.12.0, not yet
-      published), verified on hardware on 2026-12-26, and are connected
+      The operators and the decoder of et-llm-rs provide it (0.12.0),
+      verified on hardware on 2026-12-26, and are connected
       here. In the complete model the 81 mixers take 12.5 M cycles per token
       (22%), where their traffic alone would take about 5 M at 100 bytes per
       cycle: their products read at 45 to 66 bytes per cycle.
@@ -1184,7 +1184,7 @@ Beyond milestones 5 and 6:
       positive parts of the products; the 512 best blocks and the incomplete
       last block; and attention over the selected positions. Required for
       practical use, since the model reasons at length before answering.
-      Implemented in et-llm-rs (0.12.0, not yet published), connected here and
+      Implemented in et-llm-rs (0.12.0), connected here and
       run on aifoundry3 (018c6ce, 2026-12-28). The indexer is placed on the
       device only when the context exceeds the 2051 tokens of which attention
       reads every one, so that shorter contexts keep their 940 operators.
