@@ -1264,7 +1264,8 @@ The model reads 3.27 GB in 56.3 M cycles, 58 bytes per cycle on average. The
 distance from the ceiling is thus largely the lower rate of the smaller
 products, as expected above.
 
-The multi-token prediction module and image input are omitted.
+The multi-token prediction module was omitted here (milestone 8 has it), as is
+image input.
 
 ### 8. Prompt processing
 
@@ -1314,7 +1315,18 @@ argument from the outset, with one the only value supported at first.
       chunked prompts (`ATTENTION_BATCH` of et-llm, unreleased, 2026-12-28).
       Each token attends to the positions up to its own, and the attentions of
       a batch are one phase; before, they took one phase per token. The
-      emulator tests above pass with it. Not yet measured on hardware.
+      emulator tests above pass with it, as do the device tests on aifoundry3
+      (2026-12-28, c9daeb6 with et-rs 85f4e88). The phase cycles are per token
+      and include 15 steps of generation; the clock differs between runs:
+
+      | Model             | Batch | Tokens/s | Phase cycles | Before |
+      |-------------------|-------|----------|--------------|--------|
+      | Qwen2.5 0.5B Q8_0 | 64    | 984.7    | 0.79 M       | 1.53 M |
+      | Qwen2.5 0.5B Q8_0 | 128   | 1333.3   | 0.85 M       | -      |
+      | Qwen3.5 0.8B Q8_0 | 64    | 726.2    | 1.43 M       | 1.73 M |
+      | Qwen3.5 0.8B Q8_0 | 128   | 680.7    | 1.17 M       | -      |
+      | Qwen 4 Q4_K_M     | 64    | 93.8     | 8.32 M       | 8.71 M |
+      | Qwen 4 Q4_K_M     | 128   | 126.4    | 7.61 M       | 8.03 M |
 - [x] The recurrence of Gated DeltaNet over a batch, sequential in its state,
       and the normalisations, rotation, router, stream operators, short
       convolution and gates, each in one phase for all the tokens of a batch
@@ -1365,10 +1377,29 @@ argument from the outset, with one the only value supported at first.
       that cycles and not rates compare the versions: in the same session
       Qwen2.5 took 1.53 M phase cycles per token at 64 tokens, 1.58 M before,
       although its rate was 529.6 tokens/s after 578.6.
-- [ ] Afterwards, speculative decoding with the multi-token prediction module
-      of Qwen 4, which verifies several tokens in one such batch and is the
-      one means of exceeding the bandwidth ceilings above. A rejected token
-      requires the recurrent state to be restored.
+- [ ] Speculative decoding with the multi-token prediction layer of Qwen 4
+      (`--prediction-layer`, `--draft`; 2026-12-28), which verifies several
+      tokens in one such batch and is the one means of exceeding the bandwidth
+      ceilings above.
+      - The layer is one attention layer with experts, distributed as a file of
+        its own (`mtp-Qwen4-35B-A3B-Q4_K.gguf`, 1.58 GB). It evaluates a token
+        from its embedding and the residual of the model for the token before,
+        and predicts the token after it; a further proposal takes the residual
+        of the layer itself.
+      - The model evaluates the next token and the proposals in one step and
+        computes the logits after each. The sampler chooses from these logits
+        for as long as its choices are the tokens proposed, so that the text is
+        that generated without proposals, sampled or not. The remaining tokens
+        are withdrawn: the caches are written again, and the updates of the
+        recurrent state are deferred until their tokens are certain.
+      - Share of the proposals accepted, with greedy choices on the host
+        reference (94 steps of each text), up to and including the first,
+        second and third: 74, 51 and 26 % for prose, 98, 93 and 79 % for code (of 94
+        drafts each).
+      - The emulator tests compare proposals, trials, withdrawals and saved
+        states with the host reference. The rate on hardware is to be measured;
+        the number of proposals that is best depends on the cost of a step of 2
+        to 4 tokens relative to one, in which the routed experts gain least.
 
 ### 9. Application
 

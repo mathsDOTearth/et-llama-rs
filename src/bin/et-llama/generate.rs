@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use et_llama::chat::{ChatTemplate, ChatTemplateError, Message, Reasoning, Role};
-use et_llama::device::{DeviceModel, MatrixStorage};
+use et_llama::device::{DeviceCapacity, DeviceModel, MatrixStorage};
 use et_llama::generation::{
     Conversation, Generation, GenerationError, Progress, Sequence, generate,
 };
@@ -123,6 +123,14 @@ device options:
                       1 to 128 (default: 32), which share each reading of
                       the weights; --compare compares the logits of the last
                       step only
+  --prediction-layer <path>
+                      read the multi-token prediction layer of the model from
+                      this GGUF file, which holds no other layer, and let it
+                      propose tokens (Qwen 4)
+  --draft <count>     number of tokens that the prediction layer proposes for
+                      each step of the generation (default: 1 with
+                      --prediction-layer, otherwise 0), below --prompt-batch;
+                      the text is that which would be generated without
   --phase-profile     record the cycles of each phase of the token programs
                       and report them by operator and matrix shape, with
                       the bytes per cycle of each matrix-vector product
@@ -216,6 +224,8 @@ pub struct GenerateOptions {
     prefetch_lead_bytes: Option<u32>,
     attention_prefetch_lead_bytes: Option<u32>,
     prompt_batch: Option<usize>,
+    prediction_path: Option<PathBuf>,
+    draft_length: Option<usize>,
     phase_profile: bool,
     matvec_splits: Vec<(u32, u32, MatvecSplitPolicy)>,
     prompt: String,
@@ -291,6 +301,8 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
         prefetch_lead_bytes: None,
         attention_prefetch_lead_bytes: None,
         prompt_batch: None,
+        prediction_path: None,
+        draft_length: None,
         phase_profile: false,
         matvec_splits: Vec::new(),
         prompt: String::new(),
@@ -346,6 +358,20 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
             "--prompt-batch" => {
                 options.prompt_batch = Some(parse_number(
                     "--prompt-batch",
+                    remaining.next(),
+                    "a number of tokens",
+                )?);
+            }
+            "--prediction-layer" => {
+                options.prediction_path = Some(PathBuf::from(
+                    remaining
+                        .next()
+                        .ok_or("--prediction-layer requires a value")?,
+                ));
+            }
+            "--draft" => {
+                options.draft_length = Some(parse_number(
+                    "--draft",
                     remaining.next(),
                     "a number of tokens",
                 )?);
@@ -475,6 +501,8 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
             || options.prefetch_lead_bytes.is_some()
             || options.attention_prefetch_lead_bytes.is_some()
             || options.prompt_batch.is_some()
+            || options.prediction_path.is_some()
+            || options.draft_length.is_some()
             || options.phase_profile
             || !options.matvec_splits.is_empty()
             || options.kernel_path.is_some()
@@ -482,8 +510,8 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
         {
             return Err(
                 "--compare, --launches, --prefetch-lead, --attention-prefetch-lead, \
-                 --prompt-batch, --phase-profile, --matvec-split, --kernel and --shires apply to the device, \
-                 not --cpu"
+                 --prompt-batch, --prediction-layer, --draft, --phase-profile, --matvec-split, \
+                 --kernel and --shires apply to the device, not --cpu"
                     .into(),
             );
         }
@@ -597,6 +625,8 @@ impl Comparison {
 struct Lockstep<'a, Tr: Transport> {
     device: DeviceModel<'a, Tr>,
     host: ReferenceSession<'a>,
+    /// The tokens of the present trial, which the host has not evaluated.
+    trial: Vec<u32>,
     comparison: Comparison,
 }
 
@@ -629,6 +659,37 @@ impl<Tr: Transport> Sequence for Lockstep<'_, Tr> {
         let host = Sequence::evaluate_batch_with_logits(&mut self.host, tokens)?;
         self.comparison.record(position, device, host);
         Ok(device)
+    }
+
+    fn draft_length(&self) -> usize {
+        self.device.draft_length()
+    }
+
+    fn draft(&mut self, next: u32, count: usize) -> Result<Vec<u32>, GenerationError> {
+        Ok(self.device.draft(next, count)?)
+    }
+
+    fn evaluate_trial(&mut self, tokens: &[u32]) -> Result<(), GenerationError> {
+        self.trial = tokens.to_vec();
+        self.device.evaluate_trial(tokens)?;
+        Ok(())
+    }
+
+    fn trial_logits(&self, index: usize) -> &[f32] {
+        self.device.trial_logits(index)
+    }
+
+    // The host, which cannot withdraw a token, evaluates those that remain.
+    fn end_trial(&mut self, withdrawn: usize) -> Result<(), GenerationError> {
+        self.trial.truncate(self.trial.len() - withdrawn);
+        let position = self.host.position();
+        for (index, &token) in self.trial.iter().enumerate() {
+            let host = Sequence::evaluate_with_logits(&mut self.host, token)?;
+            let device = self.device.trial_logits(index);
+            self.comparison.record(position + index, device, host);
+        }
+        self.device.withdraw(withdrawn);
+        Ok(())
     }
 
     fn position(&self) -> usize {
@@ -871,6 +932,16 @@ fn report_timings(generation: &Generation) {
         rate(generation.evaluated, generation_seconds),
         generation.stop_reason
     );
+    if generation.drafted > 0 {
+        eprintln!(
+            "proposals: {} of {} tokens accepted ({:.1}%), {} steps of the model for {} tokens",
+            generation.accepted,
+            generation.drafted,
+            100.0 * generation.accepted as f64 / generation.drafted as f64,
+            generation.evaluated - generation.accepted,
+            generation.evaluated
+        );
+    }
 }
 
 /// Reports the device cycles of each operator per evaluated token, as
@@ -1043,8 +1114,13 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         })
         .transpose()?;
     let load_start = Instant::now();
-    let weights = ModelWeights::open(&options.model_path)
+    let mut weights = ModelWeights::open(&options.model_path)
         .map_err(|error| format!("{}: {error}", options.model_path.display()))?;
+    if let Some(path) = &options.prediction_path {
+        weights
+            .add_prediction_layers(path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+    }
     if !options.on_host {
         let config = ModelConfig::from_gguf(weights.gguf()).map_err(|error| error.to_string())?;
         if config.is_host_architecture() && !config.is_device_architecture() {
@@ -1210,9 +1286,14 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         &device,
         &kernel,
         n_shires,
-        capacity,
+        DeviceCapacity {
+            positions: capacity,
+            batch_length: options.prompt_batch.unwrap_or(DEFAULT_PROMPT_BATCH),
+            draft_length: options
+                .draft_length
+                .unwrap_or(usize::from(options.prediction_path.is_some())),
+        },
         storage,
-        options.prompt_batch.unwrap_or(DEFAULT_PROMPT_BATCH),
     )
     .map_err(|error| error.to_string())?;
     if options.launches {
@@ -1232,7 +1313,8 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         "uploaded {:.1} MB of weights ({:.1} MB quantised, the rest in f16 and f32) and \
          allocated {:.1} MB of {:?} cache and {:.1} MB of recurrent state on \
          device {} ({n_shires} shires) in {:.2} s; {:?} schedule, prefetch \
-         lead {} bytes (matrix-vector), {} bytes (attention); prompt batches of {} tokens",
+         lead {} bytes (matrix-vector), {} bytes (attention); prompt batches of {} tokens, \
+         {} proposed for a step",
         device_model.weight_bytes() as f64 / 1.0e6,
         device_model.quantised_bytes() as f64 / 1.0e6,
         device_model.cache_bytes() as f64 / 1.0e6,
@@ -1243,7 +1325,8 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         device_model.schedule(),
         device_model.matvec_prefetch_lead_bytes(),
         device_model.attention_prefetch_lead_bytes(),
-        device_model.batch_length()
+        device_model.batch_length(),
+        device_model.draft_length()
     );
     if device_model.indexer_state_bytes() > 0 {
         eprintln!(
@@ -1283,6 +1366,7 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         let mut lockstep = Lockstep {
             device: device_model,
             host: model.session(capacity),
+            trial: Vec::new(),
             comparison: Comparison::default(),
         };
         continue_prompt(

@@ -480,6 +480,10 @@ pub struct GgufPart {
     pub file_length: u64,
 }
 
+/// Suffix of the metadata key that states how many of the layers predict
+/// further tokens and are not part of the forward pass.
+pub(crate) const PREDICTION_LAYER_COUNT_SUFFIX: &str = "nextn_predict_layers";
+
 impl GgufFile {
     /// Opens and parses the file at `path`. If it is the first part of a
     /// divided model, the other parts are read as well and their tensors
@@ -574,6 +578,83 @@ impl GgufFile {
                 part: part_index,
                 ..tensor
             }));
+        Ok(())
+    }
+
+    /// Appends the prediction layers of `source`, a file that describes the
+    /// same model with those layers added, as llama.cpp writes them for use
+    /// beside a model without them. The result equals the header of a single
+    /// file that holds the whole.
+    ///
+    /// The hyperparameters of the model must equal those that `source` states;
+    /// an array of one value per layer may only be longer there. Other tensors
+    /// of `source`, such as its copy of the token embedding, are left out.
+    pub(crate) fn append_prediction_layers(&mut self, source: Self) -> Result<(), GgufError> {
+        let architecture = self.architecture().unwrap_or_default().to_owned();
+        if source.architecture() != Some(architecture.as_str()) {
+            return Err(malformed(format!(
+                "the prediction layers are those of architecture {:?}, the model is of {:?}",
+                source.architecture().unwrap_or_default(),
+                architecture
+            )));
+        }
+        let count_key = format!("{architecture}.{PREDICTION_LAYER_COUNT_SUFFIX}");
+        let block_key = format!("{architecture}.block_count");
+        if self.part_integer(&count_key)? != 0 {
+            return Err(malformed("the model already holds prediction layers"));
+        }
+        let added = source.part_integer(&count_key)?;
+        let present = self.part_integer(&block_key)?;
+        let total = source.part_integer(&block_key)?;
+        if added == 0 || present.checked_add(added) != Some(total) {
+            return Err(malformed(format!(
+                "{total} layers, {added} of them prediction layers, do not extend a model of \
+                 {present} layers"
+            )));
+        }
+        let prefix = format!("{architecture}.");
+        for (key, value) in self.metadata.range(prefix.clone()..) {
+            if !key.starts_with(&prefix) {
+                break;
+            }
+            let Some(stated) = source.metadata(key).filter(|_| *key != block_key) else {
+                continue;
+            };
+            let agrees = match (value.as_array(), stated.as_array()) {
+                (Some(own), Some(stated)) if own.len() as u64 == present => stated.starts_with(own),
+                _ => value == stated,
+            };
+            if !agrees {
+                return Err(malformed(format!(
+                    "the file of the prediction layers states another value of {key}"
+                )));
+            }
+        }
+        let part_offset = self.parts.len();
+        self.parts.extend(source.parts);
+        self.metadata.extend(
+            source
+                .metadata
+                .into_iter()
+                .filter(|(key, _)| key.starts_with(&prefix)),
+        );
+        let layer_prefixes: Vec<String> = (present..total)
+            .map(|layer| format!("blk.{layer}."))
+            .collect();
+        self.tensors.extend(
+            source
+                .tensors
+                .into_iter()
+                .filter(|tensor| {
+                    layer_prefixes
+                        .iter()
+                        .any(|prefix| tensor.name.starts_with(prefix))
+                })
+                .map(|tensor| TensorInfo {
+                    part: part_offset + tensor.part,
+                    ..tensor
+                }),
+        );
         Ok(())
     }
 
@@ -1004,6 +1085,12 @@ pub(crate) mod tests {
             payload.extend((values.len() as u64).to_le_bytes());
             payload.extend(values.iter().flat_map(|value| value.to_le_bytes()));
             self.raw(key, 9, payload)
+        }
+
+        /// Removes every tensor.
+        pub(crate) fn without_tensors(mut self) -> Self {
+            self.tensors.clear();
+            self
         }
 
         /// Removes the metadata key `key`.

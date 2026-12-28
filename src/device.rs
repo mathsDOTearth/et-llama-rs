@@ -29,9 +29,18 @@
 //! than as one launch each ([`DecodeSchedule::Launches`]); see
 //! [`DeviceModel::set_schedule`]. In a batch the matrix-vector products become
 //! matrix-matrix products, which read each weight once for all tokens, those of
-//! a routed expert for the tokens that select it; most other operators are one
-//! phase for all tokens, whereas attention runs for each token in turn
-//! ([`DeviceModel::evaluate_batch`]).
+//! a routed expert for the tokens that select it; the other operators are one
+//! phase for all tokens ([`DeviceModel::evaluate_batch`]).
+//!
+//! # Prediction
+//!
+//! The multi-token prediction layer of Qwen 4 ([`crate::reference::prediction`]),
+//! placed on request ([`DeviceCapacity::draft_length`]), proposes the tokens
+//! that follow the next one ([`DeviceModel::draft`]). The model evaluates the
+//! next token and the proposals in one step ([`DeviceModel::evaluate_trial`]),
+//! whose logits show how many of them it would have chosen; the others are
+//! withdrawn ([`DeviceModel::withdraw`]). The step costs less than one step for
+//! each of its tokens, since every weight is read once.
 //!
 //! # Precision
 //!
@@ -98,16 +107,18 @@ use et_llm::decode::{
     rope_table,
 };
 use et_llm::decoder::{
-    AttentionLayer, DecodeSchedule, Decoder, DecoderLayer, DecoderShape, DecoderWeights,
-    DeltaNetLayer, DeltaNetShape, FeedForward, IndexerLayer, MixtureLayer, MixtureShape,
-    NgramInjection, NgramShape, ResidualInput, SharedExpert, StepPhaseTotal, StreamMixer,
-    StreamShape, TokenMixer,
+    AttentionLayer, DecodeSchedule, Decoder, DecoderCapacity, DecoderLayer, DecoderShape,
+    DecoderWeights, DeltaNetLayer, DeltaNetShape, FeedForward, IndexerLayer, MixtureLayer,
+    MixtureShape, NgramInjection, NgramShape, PrecedingResidual, PredictionActivations,
+    PredictionWeights, ResidualInput, SharedExpert, StepPhaseTotal, StreamMixer, StreamShape,
+    TokenMixer,
 };
 use et_soc1::transport::Transport;
-use et_soc1::{Device, DeviceRegion, LoadedKernel};
+use et_soc1::{Device, DeviceBuffer, DeviceRegion, LoadedKernel};
 use rayon::prelude::*;
 
 use crate::quantisation::HostFormat;
+use crate::reference::prediction::PredictionLayer;
 use crate::reference::qwen4::{self, NgramEmbedding};
 use crate::reference::{self, ReferenceError, ReferenceModel};
 use crate::weights::{Matrix, ModelWeights, shared_quantised_format};
@@ -293,18 +304,23 @@ fn projection_bias(attention: &reference::Attention, head_length: usize) -> Opti
     Some(concatenated)
 }
 
-/// Device addresses of the sequence state of one layer: of the key and value
-/// caches of an attention, or of the ring and the state matrices of a Gated
-/// DeltaNet.
-type LayerState = [u64; 2];
+/// Device addresses of the sequence state of one layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LayerState {
+    /// The key and value caches of an attention, or the ring and the state
+    /// matrices of a Gated DeltaNet.
+    mixer: [u64; 2],
+    /// The open keys and the block keys of the indexer of an attention; `None`
+    /// when it is not evaluated.
+    indexer: Option<[u64; 2]>,
+}
 
 /// Device addresses of the state of a sequence.
 struct SequenceState {
     /// The state of each layer.
     layers: Vec<LayerState>,
-    /// The open keys and the block keys of the indexer of each layer, unused
-    /// in a recurrent layer; `None` when no indexer is evaluated.
-    indexers: Option<Vec<[u64; 2]>>,
+    /// The state of the prediction layer, `None` when it is not evaluated.
+    prediction: Option<LayerState>,
     /// The ring of the n-gram injection; unused in a model without one.
     ngram_ring: u64,
 }
@@ -441,20 +457,18 @@ impl WeightLayout {
         }
     }
 
-    /// Reserves the weights of layer `index` of `reference`, whose sequence
-    /// state is that of the layer in `state`.
+    /// Reserves the weights of `layer` of `reference`, whose sequence state is
+    /// at `state`; `injection` is that at the beginning of the layer.
     fn reserve_layer(
         &mut self,
         storage: MatrixStorage,
         reference: &ReferenceModel,
-        index: usize,
-        state: &SequenceState,
+        layer: &reference::Layer,
+        injection: Option<NgramInjection>,
+        state: LayerState,
     ) -> DecoderLayer {
-        let layer = &reference.layers()[index];
         let embedding_length = reference.config().embedding_length as usize;
         let head_length = reference.config().key_length as usize;
-        let injection = injection_at(reference, index)
-            .map(|ngram| self.reserve_injection(storage, ngram, state.ngram_ring));
         let mixer_input =
             self.reserve_input(storage, &layer.mixer_norm, layer.mixer_streams.as_ref());
         let mixer = match &layer.mixer {
@@ -474,7 +488,7 @@ impl WeightLayout {
                 ];
                 projections.extend(gates.map(|gates| (query_format, gates.count)));
                 let placed = self.reserve_runs(&projections, embedding_length);
-                let [key_cache, value_cache] = state.layers[index];
+                let [key_cache, value_cache] = state.mixer;
                 TokenMixer::Attention(AttentionLayer {
                     query: placed[0],
                     key: placed[1],
@@ -493,9 +507,11 @@ impl WeightLayout {
                     output: self.reserve_product(storage, &[&attention.output]),
                     key_cache,
                     value_cache,
-                    indexer: attention.indexer.as_ref().zip(state.indexers.as_ref()).map(
-                        |(indexer, states)| self.reserve_indexer(storage, indexer, states[index]),
-                    ),
+                    indexer: attention
+                        .indexer
+                        .as_ref()
+                        .zip(state.indexer)
+                        .map(|(indexer, keys)| self.reserve_indexer(storage, indexer, keys)),
                 })
             }
             reference::TokenMixer::DeltaNet(delta_net) => {
@@ -507,7 +523,7 @@ impl WeightLayout {
                 ]
                 .map(|matrix| (storage.format(&[matrix]), matrix.output_length));
                 let placed = self.reserve_runs(&projections, embedding_length);
-                let [ring, state] = state.layers[index];
+                let [ring, state] = state.mixer;
                 TokenMixer::DeltaNet(DeltaNetLayer {
                     qkv: placed[0],
                     gate: placed[1],
@@ -608,17 +624,44 @@ impl WeightLayout {
         self.reserve_matrix(storage.format(matrices), rows, matrices[0].input_length)
     }
 
+    /// Reserves the weights of the prediction layer of `reference`, whose
+    /// sequence state is at `state`.
+    fn reserve_prediction(
+        &mut self,
+        storage: MatrixStorage,
+        reference: &ReferenceModel,
+        prediction: &PredictionLayer,
+        state: LayerState,
+    ) -> PredictionWeights {
+        let [embedding_projection, residual_projection] = projection_halves(prediction)
+            .expect("decoder_shape has checked the projection")
+            .map(|matrix| self.reserve_product(storage, &[&matrix]));
+        PredictionWeights {
+            embedding_norm: self.reserve_vector(prediction.embedding_norm.len()),
+            residual_norm: self.reserve_vector(prediction.residual_norm.len()),
+            embedding_projection,
+            residual_projection,
+            layer: self.reserve_layer(storage, reference, &prediction.layer, None, state),
+            output_input: self.reserve_input(
+                storage,
+                &prediction.output_norm,
+                Some(&prediction.output_streams),
+            ),
+        }
+    }
+
     /// Reserves every weight of `reference` and a rotary table of
     /// `rope_elements` elements; `state` holds the addresses of the sequence
-    /// state.
+    /// state. The weights of the prediction layer are reserved only if it has
+    /// a state.
     fn reserve_model(
         &mut self,
         storage: MatrixStorage,
         reference: &ReferenceModel,
         rope_elements: usize,
         state: &SequenceState,
-    ) -> DecoderWeights {
-        DecoderWeights {
+    ) -> (DecoderWeights, Option<PredictionWeights>) {
+        let weights = DecoderWeights {
             rope_table: DeviceRegion {
                 addr: self.reserve_vector(rope_elements),
                 size: rope_elements as u64 * 4,
@@ -629,11 +672,142 @@ impl WeightLayout {
                 reference.output_streams(),
             ),
             output: self.reserve_product(storage, &[reference.output()]),
-            layers: (0..reference.layers().len())
-                .map(|index| self.reserve_layer(storage, reference, index, state))
+            layers: reference
+                .layers()
+                .iter()
+                .zip(&state.layers)
+                .enumerate()
+                .map(|(index, (layer, &layer_state))| {
+                    let injection = injection_at(reference, index)
+                        .map(|ngram| self.reserve_injection(storage, ngram, state.ngram_ring));
+                    self.reserve_layer(storage, reference, layer, injection, layer_state)
+                })
                 .collect(),
+        };
+        let prediction = reference
+            .prediction()
+            .zip(state.prediction)
+            .map(|(layer, state)| self.reserve_prediction(storage, reference, layer, state));
+        (weights, prediction)
+    }
+}
+
+/// The numbers of tokens for which a [`DeviceModel`] has room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceCapacity {
+    /// Positions of the context.
+    pub positions: usize,
+    /// Tokens evaluated in one step, from 1 to [`MATMUL_MAX_TOKENS`].
+    pub batch_length: usize,
+    /// Tokens that the prediction layer of the model proposes for one step
+    /// ([`DeviceModel::draft`]), below `batch_length`; zero to evaluate no
+    /// prediction layer.
+    pub draft_length: usize,
+}
+
+impl DeviceCapacity {
+    /// Room for `positions` positions, evaluated in steps of up to
+    /// `batch_length` tokens, none of them proposed.
+    pub const fn new(positions: usize, batch_length: usize) -> Self {
+        Self {
+            positions,
+            batch_length,
+            draft_length: 0,
         }
     }
+
+    /// Tokens of a step that may be withdrawn: those proposed, and that which
+    /// they follow.
+    fn trial_length(&self) -> usize {
+        match self.draft_length {
+            0 => 0,
+            count => count + 1,
+        }
+    }
+}
+
+/// The progress of the prediction layer, which evaluates each token with the
+/// residual that the model computed for the token before it. A token can
+/// therefore be evaluated once the model has evaluated its predecessor, and must
+/// be before the next step of the model replaces the residuals.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PredictionProgress {
+    /// Positions evaluated from the residuals of the model.
+    evaluated: usize,
+    /// Index, within the last step of the model, of the token at the position
+    /// before `evaluated`.
+    preceding_row: u32,
+    /// Tokens that the model has evaluated and the layer has not, from position
+    /// `evaluated` onwards.
+    pending: Vec<u32>,
+    /// The token at position `evaluated - 1` where the layer is one token ahead
+    /// of the model, and has thus evaluated a token that the model may not be
+    /// given.
+    ahead: Option<u32>,
+}
+
+impl PredictionProgress {
+    /// The tokens to evaluate so that the layer has evaluated `next` after
+    /// those of the model, and the residuals to evaluate them with, if there
+    /// are any. An earlier evaluation at the position of `next` is repeated if
+    /// it was of another token, or if `repeat`.
+    fn outstanding(
+        &mut self,
+        next: Option<u32>,
+        repeat: bool,
+    ) -> Option<(Vec<u32>, PrecedingResidual)> {
+        if let (Some(ahead), Some(next)) = (self.ahead, next) {
+            if ahead == next && !repeat {
+                return None;
+            }
+            self.ahead = None;
+            self.evaluated -= 1;
+            self.preceding_row = self.preceding_row.saturating_sub(1);
+        }
+        let mut tokens = self.pending.clone();
+        tokens.extend(next);
+        if tokens.is_empty() {
+            return None;
+        }
+        let preceding = match self.evaluated {
+            0 => PrecedingResidual::Zero,
+            _ => PrecedingResidual::Model(self.preceding_row),
+        };
+        Some((tokens, preceding))
+    }
+
+    /// Records the evaluation of the `count` tokens of
+    /// [`outstanding`](Self::outstanding) for `next`.
+    fn record_prediction(&mut self, count: usize, next: Option<u32>) {
+        // The first token of a sequence has no preceding residual.
+        let rows = count - usize::from(self.evaluated == 0);
+        self.preceding_row += rows as u32;
+        self.evaluated += count;
+        self.pending.clear();
+        self.ahead = next;
+    }
+
+    /// Records a step of the model over `tokens`, the first of which the layer
+    /// has evaluated.
+    fn record_step(&mut self, tokens: &[u32]) {
+        self.preceding_row = 0;
+        self.pending.clear();
+        self.pending.extend_from_slice(&tokens[1..]);
+        self.ahead = None;
+    }
+
+    /// Records the withdrawal of the last `count` tokens of the model.
+    fn withdraw(&mut self, count: usize) {
+        self.pending.truncate(self.pending.len() - count);
+    }
+}
+
+/// The last step of a model in which tokens can be withdrawn.
+#[derive(Clone, Debug, Default)]
+struct TrialStep {
+    tokens: Vec<u32>,
+    /// [`DeviceModel::preceding_tokens`] before the step.
+    preceding_tokens: Vec<u32>,
 }
 
 /// A model placed on the device, together with the key/value cache and the
@@ -644,9 +818,10 @@ pub struct DeviceModel<'a, Tr: Transport> {
     decoder: Decoder<'a, Tr>,
     weight_bytes: u64,
     quantised_bytes: u64,
+    cache_bytes: u64,
     recurrent_state_bytes: u64,
     indexer_state_bytes: u64,
-    capacity: usize,
+    capacity: DeviceCapacity,
     position: usize,
     /// The most recent tokens, the latest last, as far as the n-gram embedding
     /// of the next one depends on them.
@@ -658,6 +833,12 @@ pub struct DeviceModel<'a, Tr: Transport> {
     /// model without one.
     ngram_embedding: Vec<f32>,
     logits: Vec<f32>,
+    /// The encoding of `logits` read from the device.
+    logit_bytes: Vec<u8>,
+    /// Progress of the prediction layer; `None` when none is evaluated.
+    prediction: Option<PredictionProgress>,
+    /// The tokens of the last step that remain and may be withdrawn.
+    trial: TrialStep,
     /// The regions `(address, bytes)` of the state that a later token
     /// overwrites: the recurrent state and the open keys of the indexers.
     overwritten_regions: Vec<(u64, usize)>,
@@ -668,8 +849,22 @@ pub struct DeviceModel<'a, Tr: Transport> {
 struct SavedState {
     position: usize,
     preceding_tokens: Vec<u32>,
+    /// The residual that the model computed for the last token, on which the
+    /// evaluation of the next by the prediction layer depends; empty at
+    /// position zero and without a prediction layer.
+    residual: Vec<u8>,
     /// The contents of each of the regions that later tokens overwrite.
     regions: Vec<Vec<u8>>,
+}
+
+/// The projections of the embedding and of a residual stream that the
+/// projection of `prediction` joins, or `None` when its format does not divide
+/// between them.
+fn projection_halves(prediction: &PredictionLayer) -> Option<[Matrix; 2]> {
+    let (embedding, residual) = prediction
+        .projection
+        .split_columns(prediction.projection.output_length)?;
+    Some([embedding, residual])
 }
 
 /// The matrices of the product of the normalised streams in `mixer`: the
@@ -725,10 +920,12 @@ fn mixture_shape(mixture: &reference::MixtureOfExperts) -> Result<MixtureShape, 
     })
 }
 
-/// The feed-forward length of the dense networks of `layers`, zero if every
-/// network is a mixture, and the shape of the mixtures, if there are any.
+/// The feed-forward length of the dense networks of `layers` and of the
+/// prediction layer `prediction`, zero if every network is a mixture, and the
+/// shape of the mixtures, if there are any.
 fn feed_forward_shape(
     layers: &[reference::Layer],
+    prediction: Option<&reference::Layer>,
 ) -> Result<(u32, Option<MixtureShape>), DeviceError> {
     if layers.is_empty() {
         return Err(DeviceError::Unsupported(
@@ -737,7 +934,7 @@ fn feed_forward_shape(
     }
     let mut dense_length = None;
     let mut mixture = None;
-    for layer in layers {
+    for layer in layers.iter().chain(prediction) {
         let uniform = match &layer.feed_forward {
             reference::FeedForwardNetwork::Dense(network) => {
                 let length = whole_blocks("feed-forward length", network.gate.output_length)?;
@@ -757,14 +954,30 @@ fn feed_forward_shape(
     Ok((dense_length.unwrap_or(0), mixture))
 }
 
-/// The dimensions of `reference` on the device, with a cache of `capacity`
-/// positions, rounded up to a multiple of [`DECODE_BLOCK`], and steps of at
-/// most `batch_length` tokens.
+/// The dimensions of `reference` on the device, with a cache of the positions
+/// of `capacity`, rounded up to a multiple of [`DECODE_BLOCK`].
 fn decoder_shape(
     reference: &ReferenceModel,
-    capacity: usize,
-    batch_length: u32,
+    capacity: DeviceCapacity,
 ) -> Result<DecoderShape, DeviceError> {
+    let batch_length = capacity.batch_length as u32;
+    // Tokens that a step may repeat after they are withdrawn.
+    let repeated = capacity.trial_length().saturating_sub(1) as u32;
+    let prediction = if capacity.draft_length == 0 {
+        None
+    } else {
+        let prediction = reference.prediction().ok_or_else(|| {
+            DeviceError::Unsupported("proposals by a model without a prediction layer".to_owned())
+        })?;
+        if projection_halves(prediction).is_none() {
+            return Err(DeviceError::Unsupported(format!(
+                "a prediction layer with a projection in {:?}",
+                prediction.projection.format
+            )));
+        }
+        Some(&prediction.layer)
+    };
+    let capacity = capacity.positions;
     let config = reference.config();
     if !config.is_device_architecture() {
         return Err(DeviceError::Unsupported(format!(
@@ -786,7 +999,7 @@ fn decoder_shape(
     }
     let embedding_length = whole_blocks("embedding length", config.embedding_length as usize)?;
     let head_dim = whole_blocks("head dimension", config.key_length as usize)?;
-    let (feed_forward_length, mixture) = feed_forward_shape(reference.layers())?;
+    let (feed_forward_length, mixture) = feed_forward_shape(reference.layers(), prediction)?;
     let vocabulary_size = whole_blocks("vocabulary size", reference.vocabulary_size())?;
     if capacity == 0 {
         return Err(DeviceError::Unsupported("a context of 0 tokens".to_owned()));
@@ -837,11 +1050,16 @@ fn decoder_shape(
     };
     let ngram = match reference.ngram().map(|ngram| &ngram.shape) {
         None => None,
-        Some(shape) => Some(NgramShape {
-            input_length: whole_blocks("n-gram embedding length", shape.embedding_length())?,
-            kernel_length: shape.convolution_length as u32,
-            dilation: shape.ngram_length() as u32,
-        }),
+        Some(shape) => {
+            let kernel_length = shape.convolution_length as u32;
+            let dilation = shape.ngram_length() as u32;
+            Some(NgramShape {
+                input_length: whole_blocks("n-gram embedding length", shape.embedding_length())?,
+                kernel_length,
+                dilation,
+                ring_rows: (kernel_length - 1) * dilation + 1 + repeated,
+            })
+        }
     };
     let indexer = config
         .indexer
@@ -851,10 +1069,12 @@ fn decoder_shape(
                 u32::try_from(value)
                     .map_err(|_| DeviceError::Unsupported(format!("{name} {value} of the indexer")))
             };
+            let block_length = dimension("block length", indexer.block_length)?;
             Ok(IndexerShape {
                 query_heads: dimension("head count", indexer.head_count)?,
                 key_length: whole_blocks("indexer key length", indexer.key_length as usize)?,
-                block_length: dimension("block length", indexer.block_length)?,
+                block_length,
+                open_blocks: 1 + repeated.div_ceil(block_length),
                 block_count: dimension("block count", indexer.block_count)?,
                 context,
             })
@@ -1159,20 +1379,41 @@ fn upload_indexer<Tr: Transport>(
     Ok(())
 }
 
-/// Writes the weights of layer `index` of `reference` at the addresses of
-/// `placed`.
+/// Writes the weights of `prediction`, the prediction layer of `reference`, at
+/// the addresses of `placed`.
+fn upload_prediction<Tr: Transport>(
+    device: &Device<Tr>,
+    reference: &ReferenceModel,
+    prediction: &PredictionLayer,
+    placed: &PredictionWeights,
+) -> Result<(), DeviceError> {
+    let weights = reference.weights();
+    let [embedding, residual] =
+        projection_halves(prediction).expect("decoder_shape has checked the projection");
+    upload_product(device, weights, &[&embedding], placed.embedding_projection)?;
+    upload_product(device, weights, &[&residual], placed.residual_projection)?;
+    device.upload_slice(&prediction.embedding_norm, placed.embedding_norm)?;
+    device.upload_slice(&prediction.residual_norm, placed.residual_norm)?;
+    upload_layer(device, reference, &prediction.layer, &placed.layer)?;
+    upload_input(
+        device,
+        weights,
+        &prediction.output_norm,
+        Some(&prediction.output_streams),
+        &placed.output_input,
+    )
+}
+
+/// Writes the weights of `layer` of `reference`, except those of an injection,
+/// at the addresses of `placed`.
 fn upload_layer<Tr: Transport>(
     device: &Device<Tr>,
     reference: &ReferenceModel,
-    index: usize,
+    layer: &reference::Layer,
     placed: &DecoderLayer,
 ) -> Result<(), DeviceError> {
     let weights = reference.weights();
-    let layer = &reference.layers()[index];
     let head_length = reference.config().key_length as usize;
-    if let (Some(ngram), Some(placed)) = (injection_at(reference, index), &placed.injection) {
-        upload_injection(device, weights, ngram, placed)?;
-    }
     upload_input(
         device,
         weights,
@@ -1251,6 +1492,30 @@ fn upload_layer<Tr: Transport>(
     }
 }
 
+/// The tokens of a step whose logits are computed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StepLogits {
+    None,
+    LastToken,
+    EveryToken,
+}
+
+/// The index of the greatest of `logits`, the first of several.
+fn most_probable(logits: &[f32]) -> u32 {
+    let greatest =
+        logits
+            .iter()
+            .enumerate()
+            .fold((0, f32::NEG_INFINITY), |greatest, (index, &logit)| {
+                if logit > greatest.1 {
+                    (index, logit)
+                } else {
+                    greatest
+                }
+            });
+    greatest.0 as u32
+}
+
 /// Bytes of the ring and of the state matrices of one Gated DeltaNet layer,
 /// each padded to whole cache lines.
 fn recurrent_layer_bytes(shape: &DeltaNetShape) -> (u64, u64) {
@@ -1262,14 +1527,16 @@ fn recurrent_layer_bytes(shape: &DeltaNetShape) -> (u64, u64) {
 
 impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
     /// Places the weights of `reference` on `device`, the matrices stored as
-    /// `storage` specifies, and allocates a cache of `capacity` positions
-    /// (rounded up to a multiple of [`DECODE_BLOCK`] on the device) in the
-    /// reference's
+    /// `storage` specifies, and allocates a cache of the positions of
+    /// `capacity` (rounded up to a multiple of [`DECODE_BLOCK`] on the device)
+    /// in the reference's
     /// [`cache_format`](crate::reference::ReferenceModel::cache_format).
     /// `kernel` is the loaded `decode-rs` image, whose operators run on
     /// shires `0 .. n_shires`. [`evaluate_batch`](Self::evaluate_batch)
-    /// evaluates up to `batch_length` tokens in one step; the rings of Gated
-    /// DeltaNet layers, which a saved state includes, grow with it.
+    /// evaluates up to `capacity.batch_length` tokens in one step; the rings of
+    /// Gated DeltaNet layers, which a saved state includes, grow with it. The
+    /// prediction layer of the model is placed only if `capacity.draft_length`
+    /// is not zero.
     ///
     /// The weights are converted on the host, in parallel; the model's
     /// [`WeightRounding`](crate::reference::WeightRounding) does not affect
@@ -1279,7 +1546,9 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
     ///
     /// [`DeviceError::Unsupported`] when the key and value lengths differ or
     /// a dimension of the model is not a multiple of [`DECODE_BLOCK`], or
-    /// `batch_length` is not from 1 to [`MATMUL_MAX_TOKENS`];
+    /// `capacity.batch_length` is not from 1 to [`MATMUL_MAX_TOKENS`], or
+    /// `capacity.draft_length` is neither zero nor below it, or is not zero for
+    /// a model without a prediction layer;
     /// [`DeviceError::Device`] for dimensions of the Gated DeltaNet layers,
     /// of the mixtures of experts or of the indexers that et-llm does not
     /// support, and for allocation, transfer and launch failures.
@@ -1288,30 +1557,40 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         device: &'a Device<Tr>,
         kernel: &'a LoadedKernel,
         n_shires: u32,
-        capacity: usize,
+        capacity: DeviceCapacity,
         storage: MatrixStorage,
-        batch_length: usize,
     ) -> Result<Self, DeviceError> {
+        let batch_length = capacity.batch_length;
         if !(1..=MATMUL_MAX_TOKENS as usize).contains(&batch_length) {
             return Err(DeviceError::Unsupported(format!(
                 "batches of {batch_length} tokens, which are not from 1 to {MATMUL_MAX_TOKENS}"
             )));
         }
-        let batch_length = batch_length as u32;
-        let shape = decoder_shape(reference, capacity, batch_length)?;
+        if capacity.trial_length() > batch_length {
+            return Err(DeviceError::Unsupported(format!(
+                "{} proposed tokens in a step of at most {batch_length}",
+                capacity.draft_length
+            )));
+        }
+        let shape = decoder_shape(reference, capacity)?;
         let launcher = DecodeLauncher::new(device, kernel, n_shires)?;
         let layers = reference.layers();
+        let prediction = reference.prediction().filter(|_| capacity.draft_length > 0);
         let rope_values = rope_table(&reference.rope().inverse_frequencies, shape.heads.context);
 
         // The layout at address zero gives the size of the region.
         let mut layout = WeightLayout::default();
+        let unplaced = LayerState {
+            mixer: [0; 2],
+            indexer: shape.indexer.map(|_| [0; 2]),
+        };
         layout.reserve_model(
             storage,
             reference,
             rope_values.len(),
             &SequenceState {
-                layers: vec![LayerState::default(); layers.len()],
-                indexers: shape.indexer.map(|_| vec![[0; 2]; layers.len()]),
+                layers: vec![unplaced; layers.len()],
+                prediction: prediction.map(|_| unplaced),
                 ngram_ring: 0,
             },
         );
@@ -1339,7 +1618,8 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
                 indexer.block_key_bytes().next_multiple_of(TENSOR_ALIGNMENT),
             )
         });
-        let attention_layers = layers.len() as u64 - recurrent_layers;
+        let attention_layers =
+            layers.len() as u64 - recurrent_layers + u64::from(prediction.is_some());
         let indexer_bytes = attention_layers * (open_key_bytes + block_key_bytes);
         let evicted_bytes = recurrent_bytes + indexer_bytes;
         let mut next_recurrent = 0;
@@ -1352,38 +1632,47 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             overwritten_regions.push((next_recurrent, recurrent_bytes as usize));
         }
         let mut next_indexer = next_recurrent + recurrent_bytes;
-        let mut indexer_states = Vec::with_capacity(layers.len());
-        let mut layer_states: Vec<LayerState> = Vec::with_capacity(layers.len());
-        for layer in layers {
-            indexer_states.push([next_indexer, next_indexer + open_key_bytes]);
-            if matches!(layer.mixer, reference::TokenMixer::Attention(_)) {
-                if open_key_bytes > 0 {
-                    overwritten_regions.push((next_indexer, open_key_bytes as usize));
-                }
-                next_indexer += open_key_bytes + block_key_bytes;
-            }
-            layer_states.push(match layer.mixer {
-                reference::TokenMixer::Attention(_) => [
-                    device.alloc(shape.heads.cache_bytes())?.addr,
-                    device.alloc(shape.heads.cache_bytes())?.addr,
-                ],
+        let mut place_state = |layer: &reference::Layer| -> Result<LayerState, DeviceError> {
+            Ok(match layer.mixer {
+                reference::TokenMixer::Attention(_) => LayerState {
+                    mixer: [
+                        device.alloc(shape.heads.cache_bytes())?.addr,
+                        device.alloc(shape.heads.cache_bytes())?.addr,
+                    ],
+                    indexer: shape.indexer.map(|_| {
+                        let open_keys = next_indexer;
+                        next_indexer += open_key_bytes + block_key_bytes;
+                        overwritten_regions.push((open_keys, open_key_bytes as usize));
+                        [open_keys, open_keys + open_key_bytes]
+                    }),
+                },
                 reference::TokenMixer::DeltaNet(_) => {
                     let ring = next_recurrent;
                     next_recurrent += ring_bytes + state_bytes;
-                    [ring, ring + ring_bytes]
+                    LayerState {
+                        mixer: [ring, ring + ring_bytes],
+                        indexer: None,
+                    }
                 }
-            });
-        }
-
+            })
+        };
+        let layer_states = layers
+            .iter()
+            .map(&mut place_state)
+            .collect::<Result<Vec<_>, _>>()?;
+        let prediction_state = prediction
+            .map(|prediction| place_state(&prediction.layer))
+            .transpose()?;
         let state = SequenceState {
             layers: layer_states,
-            indexers: shape.indexer.map(|_| indexer_states),
+            prediction: prediction_state,
             ngram_ring: next_recurrent,
         };
 
         // Convert and write the weights.
         let mut layout = WeightLayout::new(weight_region.addr);
-        let placed = layout.reserve_model(storage, reference, rope_values.len(), &state);
+        let (placed, placed_prediction) =
+            layout.reserve_model(storage, reference, rope_values.len(), &state);
         let weights = reference.weights();
         device.upload_slice(&rope_values, placed.rope_table.addr)?;
         upload_input(
@@ -1394,13 +1683,27 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             &placed.output_input,
         )?;
         upload_product(device, weights, &[reference.output()], placed.output)?;
-        for (index, placed) in placed.layers.iter().enumerate() {
-            upload_layer(device, reference, index, placed)?;
+        for (index, (layer, placed)) in layers.iter().zip(&placed.layers).enumerate() {
+            if let (Some(ngram), Some(placed)) = (injection_at(reference, index), &placed.injection)
+            {
+                upload_injection(device, weights, ngram, placed)?;
+            }
+            upload_layer(device, reference, layer, placed)?;
+        }
+        if let (Some(prediction), Some(placed)) = (prediction, &placed_prediction) {
+            upload_prediction(device, reference, prediction, placed)?;
         }
         launcher.evict(weight_region.addr, layout.bytes)?;
         launcher.clear_profile()?;
 
-        let mut decoder = Decoder::with_batch_capacity(launcher, shape, placed, batch_length)?;
+        let decoder_capacity = DecoderCapacity {
+            batch_tokens: batch_length as u32,
+            trial_tokens: capacity.trial_length() as u32,
+        };
+        let mut decoder = Decoder::with_capacity(launcher, shape, placed, decoder_capacity)?;
+        if let Some(weights) = placed_prediction {
+            decoder = decoder.with_prediction(weights)?;
+        }
         decoder.set_schedule(DecodeSchedule::Program);
         Ok(Self {
             reference,
@@ -1408,6 +1711,7 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             decoder,
             weight_bytes: layout.bytes,
             quantised_bytes: layout.quantised_bytes,
+            cache_bytes: 2 * shape.heads.cache_bytes() * attention_layers,
             recurrent_state_bytes: recurrent_bytes,
             indexer_state_bytes: indexer_bytes,
             capacity,
@@ -1416,6 +1720,9 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             embedding: Vec::new(),
             ngram_embedding: Vec::new(),
             logits: Vec::new(),
+            logit_bytes: Vec::new(),
+            prediction: prediction.map(|_| PredictionProgress::default()),
+            trial: TrialStep::default(),
             overwritten_regions,
             saved: None,
         })
@@ -1433,16 +1740,9 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
     }
 
     /// Bytes of device DRAM holding the key/value caches of the attention
-    /// layers.
+    /// layers, that of the prediction layer included.
     pub fn cache_bytes(&self) -> u64 {
-        let attention_layers = self
-            .decoder
-            .weights()
-            .layers
-            .iter()
-            .filter(|layer| matches!(layer.mixer, TokenMixer::Attention(_)))
-            .count();
-        2 * self.decoder.shape().heads.cache_bytes() * attention_layers as u64
+        self.cache_bytes
     }
 
     /// Bytes of device DRAM holding the recurrent state: the latest
@@ -1470,12 +1770,17 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
 
     /// Capacity of the key/value cache, in positions.
     pub fn capacity(&self) -> usize {
-        self.capacity
+        self.capacity.positions
     }
 
     /// Largest number of tokens evaluated in one step.
     pub fn batch_length(&self) -> usize {
-        self.decoder.activations().batch_capacity as usize
+        self.capacity.batch_length
+    }
+
+    /// Largest number of tokens that [`draft`](Self::draft) proposes.
+    pub fn draft_length(&self) -> usize {
+        self.capacity.draft_length
     }
 
     /// Starts a new sequence. Neither the cache nor the recurrent state is
@@ -1486,6 +1791,10 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
     pub fn reset(&mut self) {
         self.position = 0;
         self.preceding_tokens.clear();
+        self.trial.tokens.clear();
+        if let Some(progress) = &mut self.prediction {
+            *progress = PredictionProgress::default();
+        }
         self.saved = None;
     }
 
@@ -1496,17 +1805,34 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
     /// the host: the operators write them back to memory in every step, and
     /// invalidate them before reading, so that DMA between steps is coherent
     /// with them. The key/value caches and the keys of complete blocks are
-    /// not copied, since later tokens write only later positions of them.
+    /// not copied, since later tokens write only later positions of them. The
+    /// updates of the recurrent state that are pending after a step whose tokens
+    /// could be withdrawn are applied first, after which they no longer can.
     ///
     /// # Errors
     ///
-    /// [`DeviceError::Device`] for transfer failures, after which no state is
-    /// saved.
+    /// [`DeviceError::Device`] for transfer and launch failures, after which no
+    /// state is saved.
     pub fn save(&mut self) -> Result<(), DeviceError> {
-        let mut regions = self
+        let (mut regions, mut residual) = self
             .saved
             .take()
-            .map_or_else(Vec::new, |saved| saved.regions);
+            .map_or_else(Default::default, |saved| (saved.regions, saved.residual));
+        self.decoder.settle(self.position as u32)?;
+        self.trial.tokens.clear();
+        self.predict(None, false)?;
+        residual.clear();
+        if let Some(progress) = &self.prediction
+            && self.position > 0
+        {
+            // One token ahead, the layer has evaluated the token after that
+            // whose residual is saved.
+            let row = u64::from(progress.preceding_row) - u64::from(progress.ahead.is_some());
+            let row_bytes = self.decoder.shape().residual_length() as usize * size_of::<f32>();
+            residual.resize(row_bytes, 0);
+            let address = self.decoder.activations().residual.addr() + row * row_bytes as u64;
+            self.device.memcpy_d2h(address, &mut residual)?;
+        }
         regions.resize_with(self.overwritten_regions.len(), Vec::new);
         for (contents, &(address, bytes)) in regions.iter_mut().zip(&self.overwritten_regions) {
             contents.resize(bytes, 0);
@@ -1515,6 +1841,7 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         self.saved = Some(SavedState {
             position: self.position,
             preceding_tokens: self.preceding_tokens.clone(),
+            residual,
             regions,
         });
         Ok(())
@@ -1540,6 +1867,18 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         for (contents, &(address, _)) in saved.regions.iter().zip(&self.overwritten_regions) {
             self.device.memcpy_h2d(contents, address)?;
         }
+        if let Some(progress) = &mut self.prediction {
+            let address = self.decoder.activations().residual.addr();
+            if !saved.residual.is_empty() {
+                self.device.memcpy_h2d(&saved.residual, address)?;
+            }
+            *progress = PredictionProgress {
+                evaluated: saved.position,
+                ..PredictionProgress::default()
+            };
+        }
+        self.decoder.set_settled(saved.position as u32);
+        self.trial.tokens.clear();
         self.position = saved.position;
         self.preceding_tokens.clone_from(&saved.preceding_tokens);
         Ok(())
@@ -1693,26 +2032,204 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
     pub fn evaluate_batch_with_logits(&mut self, tokens: &[u32]) -> Result<&[f32], DeviceError> {
         assert!(!tokens.is_empty(), "logits follow a token");
         self.advance(tokens, true)?;
-        self.logits = self.device.download(&self.decoder.activations().logits)?;
+        let logits = self.decoder.activations().logits;
+        self.read_logits(logits, 1)?;
         Ok(&self.logits)
+    }
+
+    /// Proposes up to `count` tokens, at most
+    /// [`draft_length`](Self::draft_length), to follow `next` at the next
+    /// position, each the most probable according to the prediction layer. None
+    /// is proposed for a position beyond the context. The sequence remains as it
+    /// was, except that the prediction layer has evaluated the tokens which the
+    /// model has, after which none of them can be withdrawn.
+    ///
+    /// # Errors
+    ///
+    /// As [`evaluate`](Self::evaluate).
+    pub fn draft(&mut self, next: u32, count: usize) -> Result<Vec<u32>, DeviceError> {
+        let room = (self.capacity.positions - self.position).saturating_sub(1);
+        let count = count.min(self.capacity.draft_length).min(room);
+        let mut drafts = Vec::with_capacity(count);
+        if count == 0 {
+            return Ok(drafts);
+        }
+        self.trial.tokens.clear();
+        // The residual of the last token of the prediction, for the next one.
+        let mut row = self.predict(Some(next), true)?;
+        loop {
+            let logits = self.prediction_activations().logits;
+            self.read_logits(logits, 1)?;
+            let proposed = most_probable(&self.logits);
+            drafts.push(proposed);
+            if drafts.len() == count {
+                return Ok(drafts);
+            }
+            self.write_prediction_embeddings(&[proposed])?;
+            self.decoder.predict(
+                (self.position + drafts.len()) as u32,
+                1,
+                PrecedingResidual::Prediction(row),
+                true,
+            )?;
+            row = 0;
+        }
+    }
+
+    /// Evaluates `tokens`, from one to one more than
+    /// [`draft_length`](Self::draft_length), at the next positions in one step
+    /// and returns the logits after each of them, consecutively. Until the next
+    /// evaluation, or [`save`](Self::save), the last of the tokens can be
+    /// withdrawn ([`withdraw`](Self::withdraw)).
+    ///
+    /// # Errors
+    ///
+    /// As [`evaluate`](Self::evaluate).
+    ///
+    /// # Panics
+    ///
+    /// If there are no tokens, or more than those of one step whose tokens can
+    /// be withdrawn.
+    pub fn evaluate_trial(&mut self, tokens: &[u32]) -> Result<&[f32], DeviceError> {
+        assert!(
+            (1..=self.capacity.trial_length()).contains(&tokens.len()),
+            "a trial of {} tokens",
+            tokens.len()
+        );
+        if tokens.len() > self.capacity.positions - self.position {
+            return Err(DeviceError::ContextFull(self.capacity.positions));
+        }
+        self.advance_step(tokens, StepLogits::EveryToken)?;
+        let logits = self.decoder.activations().logits;
+        self.read_logits(logits, tokens.len())?;
+        Ok(&self.logits)
+    }
+
+    /// The logits after the token of index `index` of the last
+    /// [`evaluate_trial`](Self::evaluate_trial), until the next evaluation or
+    /// [`draft`](Self::draft).
+    ///
+    /// # Panics
+    ///
+    /// If the trial had no such token.
+    pub fn trial_logits(&self, index: usize) -> &[f32] {
+        let length = self.decoder.shape().vocabulary_size as usize;
+        &self.logits[index * length..][..length]
+    }
+
+    /// Withdraws the last `count` tokens of the sequence, which must be fewer
+    /// than those of the last [`evaluate_trial`](Self::evaluate_trial) that
+    /// remain.
+    ///
+    /// # Panics
+    ///
+    /// If `count` is not below the number of these tokens.
+    pub fn withdraw(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let trial = &mut self.trial;
+        assert!(
+            count < trial.tokens.len(),
+            "{count} tokens to withdraw of the {} of the last step",
+            trial.tokens.len()
+        );
+        trial.tokens.truncate(trial.tokens.len() - count);
+        self.position -= count;
+        if let Some(ngram) = self.reference.ngram() {
+            self.preceding_tokens.clone_from(&trial.preceding_tokens);
+            for &token in &trial.tokens {
+                ngram
+                    .shape
+                    .extend_context(&mut self.preceding_tokens, token);
+            }
+        }
+        if let Some(progress) = &mut self.prediction {
+            progress.withdraw(count);
+        }
+    }
+
+    /// Reads the first `tokens` vectors of `buffer` into
+    /// [`logits`](Self::logits).
+    fn read_logits(&mut self, buffer: DeviceBuffer<f32>, tokens: usize) -> Result<(), DeviceError> {
+        let length = tokens * self.decoder.shape().vocabulary_size as usize;
+        self.logit_bytes.resize(length * size_of::<f32>(), 0);
+        self.device
+            .memcpy_d2h(buffer.addr(), &mut self.logit_bytes)?;
+        let (values, _) = self.logit_bytes.as_chunks();
+        self.logits.clear();
+        self.logits
+            .extend(values.iter().map(|&value| f32::from_le_bytes(value)));
+        Ok(())
+    }
+
+    fn prediction_activations(&self) -> PredictionActivations {
+        *self
+            .decoder
+            .prediction_activations()
+            .expect("a prediction layer is evaluated")
+    }
+
+    /// Writes the embeddings of `tokens` for the prediction layer.
+    fn write_prediction_embeddings(&mut self, tokens: &[u32]) -> Result<(), DeviceError> {
+        let embedding_length = self.decoder.shape().embedding_length as usize;
+        self.embedding.resize(tokens.len() * embedding_length, 0.0);
+        for (&token, embedding) in tokens
+            .iter()
+            .zip(self.embedding.chunks_exact_mut(embedding_length))
+        {
+            self.reference.embed(token, embedding)?;
+        }
+        let buffer = self.prediction_activations().embedding;
+        Ok(self.device.write_buffer(&buffer, &self.embedding)?)
+    }
+
+    /// Evaluates with the prediction layer the tokens that the model has
+    /// evaluated since, and then `next`, if there is one, at the next position;
+    /// if `logits`, the logits of the last token are computed even if it has
+    /// been evaluated before. Returns the index of the last token within the
+    /// batch of the prediction. Without a prediction layer nothing is done.
+    fn predict(&mut self, next: Option<u32>, logits: bool) -> Result<u32, DeviceError> {
+        let Some(progress) = &mut self.prediction else {
+            return Ok(0);
+        };
+        let Some((tokens, preceding)) = progress.outstanding(next, logits) else {
+            return Ok(0);
+        };
+        let position = progress.evaluated as u32;
+        self.write_prediction_embeddings(&tokens)?;
+        self.decoder
+            .predict(position, tokens.len() as u32, preceding, logits)?;
+        if let Some(progress) = &mut self.prediction {
+            progress.record_prediction(tokens.len(), next);
+        }
+        Ok(tokens.len() as u32 - 1)
     }
 
     /// Runs the layers for `tokens` at the next positions and, if `logits`,
     /// the output projection for the last of them.
     fn advance(&mut self, tokens: &[u32], logits: bool) -> Result<(), DeviceError> {
-        if tokens.len() > self.capacity - self.position {
-            return Err(DeviceError::ContextFull(self.capacity));
+        if tokens.len() > self.capacity.positions - self.position {
+            return Err(DeviceError::ContextFull(self.capacity.positions));
         }
         let mut steps = tokens.chunks(self.batch_length()).peekable();
         while let Some(step) = steps.next() {
-            self.advance_step(step, logits && steps.peek().is_none())?;
+            let step_logits = if logits && steps.peek().is_none() {
+                StepLogits::LastToken
+            } else {
+                StepLogits::None
+            };
+            self.advance_step(step, step_logits)?;
         }
         Ok(())
     }
 
     /// [`advance`](Self::advance) for the tokens of one step, for which the
     /// context has room.
-    fn advance_step(&mut self, tokens: &[u32], logits: bool) -> Result<(), DeviceError> {
+    fn advance_step(&mut self, tokens: &[u32], logits: StepLogits) -> Result<(), DeviceError> {
+        // The step replaces the residuals from which the prediction layer
+        // evaluates the tokens before and the first of the step.
+        self.predict(Some(tokens[0]), false)?;
         // Every residual stream begins as the embedding of the token.
         let embedding_length = self.decoder.shape().embedding_length as usize;
         let residual_length = self.decoder.shape().residual_length() as usize;
@@ -1751,9 +2268,23 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             self.device
                 .write_buffer(&buffers.embedding, &self.ngram_embedding)?;
         }
-        self.decoder
-            .step_batch(self.position as u32, tokens.len() as u32, logits)?;
-        self.preceding_tokens = preceding_tokens;
+        let (position, token_count) = (self.position as u32, tokens.len() as u32);
+        match logits {
+            StepLogits::EveryToken => self.decoder.step_trial(position, token_count)?,
+            _ => {
+                let last_token = logits == StepLogits::LastToken;
+                self.decoder.step_batch(position, token_count, last_token)?;
+            }
+        }
+        let earlier_tokens = std::mem::replace(&mut self.preceding_tokens, preceding_tokens);
+        self.trial.tokens.clear();
+        if logits == StepLogits::EveryToken {
+            self.trial.tokens.extend_from_slice(tokens);
+            self.trial.preceding_tokens = earlier_tokens;
+        }
+        if let Some(progress) = &mut self.prediction {
+            progress.record_step(tokens);
+        }
         self.position += tokens.len();
         Ok(())
     }
@@ -1780,8 +2311,13 @@ mod tests {
     /// Distinct addresses for the state of a model of two layers.
     fn two_layer_state() -> SequenceState {
         SequenceState {
-            layers: vec![[0x100, 0x200], [0x300, 0x400]],
-            indexers: None,
+            layers: [[0x100, 0x200], [0x300, 0x400]]
+                .map(|mixer| LayerState {
+                    mixer,
+                    indexer: None,
+                })
+                .to_vec(),
+            prediction: None,
             ngram_ring: 0x500,
         }
     }
@@ -1820,7 +2356,7 @@ mod tests {
     #[test]
     fn places_a_mixture_of_experts() {
         let model = load(experts_model()).unwrap();
-        let shape = decoder_shape(&model, 8, 1).unwrap();
+        let shape = decoder_shape(&model, DeviceCapacity::new(8, 1)).unwrap();
         assert_eq!(shape.feed_forward_length, 0);
         let mixture = shape.mixture.unwrap();
         assert_eq!(
@@ -1835,7 +2371,8 @@ mod tests {
         assert_eq!(mixture.router_rows(), 16);
 
         let mut layout = WeightLayout::new(0x1000);
-        let placed = layout.reserve_model(MatrixStorage::default(), &model, 8, &two_layer_state());
+        let (placed, _) =
+            layout.reserve_model(MatrixStorage::default(), &model, 8, &two_layer_state());
         for layer in &placed.layers {
             let FeedForward::Mixture(experts) = layer.feed_forward else {
                 panic!("the feed-forward network is a mixture of experts");
@@ -1872,7 +2409,7 @@ mod tests {
             panic!("the feed-forward network is a mixture of experts");
         };
         mixture.used_count = 1;
-        match decoder_shape(&model, 8, 1) {
+        match decoder_shape(&model, DeviceCapacity::new(8, 1)) {
             Err(DeviceError::Unsupported(reason)) => {
                 assert!(reason.contains("differ between layers"), "{reason}");
             }
@@ -1947,7 +2484,7 @@ mod tests {
     #[test]
     fn places_a_hybrid_model() {
         let model = load(hybrid_model()).unwrap();
-        let shape = decoder_shape(&model, 20, 1).unwrap();
+        let shape = decoder_shape(&model, DeviceCapacity::new(20, 1)).unwrap();
         assert_eq!(shape.heads.context, 32);
         assert_eq!(shape.rotated_dimensions, 4);
         let delta_net = shape.delta_net.unwrap();
@@ -1958,7 +2495,7 @@ mod tests {
         let mut sizing = WeightLayout::default();
         sizing.reserve_model(storage, &model, 8, &states);
         let mut layout = WeightLayout::new(0x1000);
-        let placed = layout.reserve_model(storage, &model, 8, &states);
+        let (placed, _) = layout.reserve_model(storage, &model, 8, &states);
         assert_eq!(layout.bytes, sizing.bytes);
         assert_eq!(placed.rope_table.addr, 0x1000);
 
@@ -1966,7 +2503,7 @@ mod tests {
         let TokenMixer::DeltaNet(recurrent) = placed.layers[0].mixer else {
             panic!("layer 0 is recurrent");
         };
-        assert_eq!([recurrent.ring, recurrent.state], states.layers[0]);
+        assert_eq!([recurrent.ring, recurrent.state], states.layers[0].mixer);
         let products = adjacent_products(
             &[
                 (recurrent.qkv, 512),
@@ -1983,7 +2520,7 @@ mod tests {
         };
         assert_eq!(
             [attention.key_cache, attention.value_cache],
-            states.layers[1]
+            states.layers[1].mixer
         );
         assert!(attention.query_norm.is_some() && attention.key_norm.is_some());
         assert_eq!(attention.qkv_bias, None);
@@ -2004,7 +2541,7 @@ mod tests {
         // An embedding length of 8.
         let model = load(one_layer_model("qwen2")).unwrap();
         assert!(matches!(
-            decoder_shape(&model, 8, 1),
+            decoder_shape(&model, DeviceCapacity::new(8, 1)),
             Err(DeviceError::Unsupported(_))
         ));
     }
@@ -2074,9 +2611,9 @@ mod tests {
     #[test]
     fn places_the_indexer_when_it_is_effective() {
         let model = load(qwen4_model(true)).unwrap();
-        let without = decoder_shape(&model, 5, 1).unwrap();
+        let without = decoder_shape(&model, DeviceCapacity::new(5, 1)).unwrap();
         assert_eq!((without.heads.context, without.indexer), (16, None));
-        let shape = decoder_shape(&model, 6, 1).unwrap();
+        let shape = decoder_shape(&model, DeviceCapacity::new(6, 1)).unwrap();
         assert_eq!(
             shape.indexer,
             Some(IndexerShape {
@@ -2085,16 +2622,15 @@ mod tests {
                 block_length: 2,
                 block_count: 2,
                 context: 16,
+                open_blocks: 1,
             })
         );
 
-        let place = |indexers| {
-            let state = SequenceState {
-                indexers,
-                ..two_layer_state()
-            };
+        let place = |indexer| {
+            let mut state = two_layer_state();
+            state.layers[1].indexer = indexer;
             let mut layout = WeightLayout::new(0x1000);
-            let placed = layout.reserve_model(MatrixStorage::default(), &model, 8, &state);
+            let (placed, _) = layout.reserve_model(MatrixStorage::default(), &model, 8, &state);
             let TokenMixer::Attention(attention) = placed.layers[1].mixer else {
                 panic!("layer 1 is an attention layer");
             };
@@ -2102,7 +2638,7 @@ mod tests {
         };
         let (absent, bytes_without) = place(None);
         assert_eq!(absent, None);
-        let (indexer, bytes) = place(Some(vec![[0; 2], [0x600, 0x700]]));
+        let (indexer, bytes) = place(Some([0x600, 0x700]));
         let indexer = indexer.unwrap();
         assert_eq!([indexer.open_keys, indexer.block_keys], [0x600, 0x700]);
         // 16 + 48 rows of 16 f16 in one product, and two norms of 16 f32.
@@ -2116,7 +2652,7 @@ mod tests {
     fn places_streams_and_ngram_injection() {
         for joined in [true, false] {
             let model = load(qwen4_model(joined)).unwrap();
-            let shape = decoder_shape(&model, 4, 1).unwrap();
+            let shape = decoder_shape(&model, DeviceCapacity::new(4, 1)).unwrap();
             let streams = StreamShape { count: 3, rank: 16 };
             assert_eq!(shape.streams, Some(streams));
             assert_eq!(shape.residual_length(), 48);
@@ -2126,6 +2662,7 @@ mod tests {
                     input_length: 16,
                     kernel_length: 2,
                     dilation: 3,
+                    ring_rows: 4,
                 })
             );
             assert_eq!(
@@ -2134,7 +2671,7 @@ mod tests {
             );
 
             let mut layout = WeightLayout::new(0x1000);
-            let placed =
+            let (placed, _) =
                 layout.reserve_model(MatrixStorage::default(), &model, 8, &two_layer_state());
             let mixer = |input: ResidualInput| {
                 let ResidualInput::Streams(mixer) = input else {
@@ -2236,7 +2773,8 @@ mod tests {
 
     /// Uploads `model`, evaluates `tokens`, and checks that the upload writes
     /// each byte of the weights once, apart from the padding between them.
-    fn check_upload(model: &ReferenceModel, n_shires: u32, capacity: usize, tokens: &[u32]) {
+    fn check_upload(model: &ReferenceModel, n_shires: u32, positions: usize, tokens: &[u32]) {
+        let capacity = DeviceCapacity::new(positions, 2);
         let device = Device::with_transport(AcknowledgingTransport::default()).unwrap();
         let kernel = LoadedKernel {
             code_start_address: 0x1000,
@@ -2244,8 +2782,7 @@ mod tests {
         for storage in [MatrixStorage::QuantisedWherePossible, MatrixStorage::F16] {
             device.transport().written.borrow_mut().clear();
             let mut on_device =
-                DeviceModel::upload(model, &device, &kernel, n_shires, capacity, storage, 2)
-                    .unwrap();
+                DeviceModel::upload(model, &device, &kernel, n_shires, capacity, storage).unwrap();
             let start = on_device.decoder.weights().rope_table.addr;
             let end = start + on_device.weight_bytes();
             let mut written = device.transport().written.borrow().clone();
@@ -2284,7 +2821,7 @@ mod tests {
                 assert_eq!(device.transport().launches.get() - launches, steps);
                 assert_eq!(on_device.position(), batch.len());
             }
-            let too_many = vec![0; capacity - 2];
+            let too_many = vec![0; positions - 2];
             assert!(matches!(
                 on_device.evaluate_batch(&too_many),
                 Err(DeviceError::ContextFull(_))
@@ -2404,6 +2941,43 @@ mod tests {
         assert!(whole_blocks("x", 0).is_err());
     }
 
+    #[test]
+    fn prediction_follows_the_model() {
+        let mut progress = PredictionProgress::default();
+        // The first token has no preceding residual.
+        assert_eq!(
+            progress.outstanding(Some(7), false),
+            Some((vec![7], PrecedingResidual::Zero))
+        );
+        progress.record_prediction(1, Some(7));
+        assert_eq!(progress.outstanding(Some(7), false), None);
+        assert_eq!(progress.outstanding(None, false), None);
+        progress.record_step(&[7, 8, 9, 10]);
+        progress.withdraw(1);
+        assert_eq!(
+            progress.outstanding(Some(11), false),
+            Some((vec![8, 9, 11], PrecedingResidual::Model(0)))
+        );
+        assert_eq!(progress.evaluated, 1);
+        progress.record_prediction(3, Some(11));
+        // Another token at the position of the last one, or its repetition,
+        // follows the residual of the third token of the step.
+        assert_eq!(
+            progress.clone().outstanding(Some(12), false),
+            Some((vec![12], PrecedingResidual::Model(2)))
+        );
+        assert_eq!(
+            progress.outstanding(Some(11), true),
+            Some((vec![11], PrecedingResidual::Model(2)))
+        );
+        progress.record_prediction(1, Some(11));
+        progress.record_step(&[11]);
+        assert_eq!(
+            progress.outstanding(Some(13), false),
+            Some((vec![13], PrecedingResidual::Model(0)))
+        );
+    }
+
     /// Comparison of the device with the host reference, for small models of
     /// each architecture with pseudo-random weights, in the emulator of the
     /// SDK. The environment variable `ET_LLAMA_DECODE_KERNEL` names the
@@ -2419,6 +2993,7 @@ mod tests {
         use super::*;
         use crate::gguf::tests::parse;
         use crate::reference::WeightRounding;
+        use crate::reference::prediction::tests::predicting_model;
 
         const CAPACITY: usize = 16;
         const TOKENS: [u32; CAPACITY] = [1, 2, 9, 1, 3, 5, 14, 2, 2, 7, 11, 0, 4, 8, 1, 6];
@@ -2458,10 +3033,9 @@ mod tests {
             assert!(difference <= TOLERANCE * magnitude, "{description}");
         }
 
-        /// Evaluation in steps of `batch_length` tokens gives the logits of the
-        /// host reference: from position zero onwards or, if `resumes`, in
-        /// batches at other positions and after a return to a saved state.
-        fn check(name: &str, builder: GgufBuilder, batch_length: usize, resumes: bool) {
+        /// The emulated device, the kernel on it and the number of shires on
+        /// which it runs.
+        fn open_emulator() -> (Device<impl Transport>, LoadedKernel, u32) {
             let kernel_path = std::env::var("ET_LLAMA_DECODE_KERNEL").expect("the decode-rs image");
             let sdk = std::env::var("ET_SDK_PREFIX").unwrap_or_else(|_| "/opt/et".to_owned());
             let run_directory = std::env::temp_dir().join(format!("sysemu-{}", std::process::id()));
@@ -2470,22 +3044,172 @@ mod tests {
             let kernel = device
                 .load_kernel(&std::fs::read(kernel_path).unwrap())
                 .unwrap();
+            let n_shires = std::env::var("ET_LLAMA_EMULATED_SHIRES")
+                .map_or(1, |count| count.parse().expect("a number of shires"));
+            (device, kernel, n_shires)
+        }
+
+        /// The tokens that the prediction layer of `model` proposes on the host
+        /// after the first `position` tokens of [`TOKENS`] and the token
+        /// `next`, and the logits from which the last of them is chosen.
+        fn proposals_on_host(
+            model: &ReferenceModel,
+            position: usize,
+            next: u32,
+            count: usize,
+        ) -> (Vec<u32>, Vec<f32>) {
+            let mut session = model.session(CAPACITY);
+            let mut prediction = model.prediction_session(CAPACITY).unwrap();
+            for &token in &TOKENS[..position] {
+                prediction
+                    .evaluate(Some(session.residual()), token)
+                    .unwrap();
+                session.evaluate(token).unwrap();
+            }
+            prediction.evaluate(Some(session.residual()), next).unwrap();
+            let mut proposals = vec![most_probable(prediction.logits())];
+            while proposals.len() < count {
+                let token = proposals[proposals.len() - 1];
+                prediction.evaluate(None, token).unwrap();
+                proposals.push(most_probable(prediction.logits()));
+            }
+            (proposals, prediction.logits().to_vec())
+        }
+
+        /// The proposals of the device are those of the host, and the logits of
+        /// trials those of the tokens evaluated one by one, whatever tokens are
+        /// withdrawn between, and after a return to a saved state.
+        fn check_speculation(draft_length: usize) {
+            let (device, kernel, n_shires) = open_emulator();
+            let model = predicting_model().with_weight_rounding(WeightRounding::F16);
+            let mut on_host = model.session(CAPACITY);
+            let expected: Vec<Vec<f32>> = TOKENS
+                .iter()
+                .map(|&token| on_host.evaluate_with_logits(token).unwrap().to_vec())
+                .collect();
+            let capacity = DeviceCapacity {
+                positions: CAPACITY,
+                batch_length: 5,
+                draft_length,
+            };
+            let mut on_device = DeviceModel::upload(
+                &model,
+                &device,
+                &kernel,
+                n_shires,
+                capacity,
+                MatrixStorage::F16,
+            )
+            .unwrap();
+
+            let draft = |on_device: &mut DeviceModel<'_, _>, next, count| {
+                let position = on_device.position();
+                let proposals = on_device.draft(next, count).unwrap();
+                let (tokens, logits) = proposals_on_host(&model, position, next, count);
+                assert_close(
+                    &format!("{count} proposals at {position}"),
+                    &on_device.logits,
+                    &logits,
+                );
+                assert_eq!(proposals, tokens);
+            };
+            // A trial of which `kept` tokens remain.
+            let trial = |on_device: &mut DeviceModel<'_, _>, kept: usize| {
+                let position = on_device.position();
+                let length = (draft_length + 1).min(CAPACITY - position);
+                let tokens: Vec<u32> = (0..length)
+                    .map(|index| TOKENS[position + index] ^ u32::from(index >= kept))
+                    .collect();
+                on_device.evaluate_trial(&tokens).unwrap();
+                for index in 0..kept {
+                    assert_close(
+                        &format!("token {index} of a trial at {position}, {kept} kept"),
+                        on_device.trial_logits(index),
+                        &expected[position + index],
+                    );
+                }
+                on_device.withdraw(length - kept);
+                assert_eq!(on_device.position(), position + kept);
+            };
+
+            // From position zero, where no residual precedes.
+            draft(&mut on_device, TOKENS[0], draft_length);
+            trial(&mut on_device, 1);
+            // A token other than that for which the proposals were made.
+            draft(&mut on_device, TOKENS[1] ^ 1, 1);
+            draft(&mut on_device, TOKENS[1], draft_length);
+            trial(&mut on_device, draft_length + 1);
+            // Tokens accepted, of which the layer has yet to evaluate some.
+            draft(
+                &mut on_device,
+                TOKENS[draft_length + 2],
+                draft_length.min(2),
+            );
+            trial(&mut on_device, 1);
+            // A state saved after a withdrawal, with a trial pending.
+            trial(&mut on_device, draft_length);
+            let saved = on_device.position();
+            on_device.save().unwrap();
+            let resume = |on_device: &mut DeviceModel<'_, _>| {
+                draft(on_device, TOKENS[saved], draft_length);
+                trial(on_device, 1);
+                draft(on_device, TOKENS[saved + 1], 1);
+            };
+            resume(&mut on_device);
+            on_device.restore().unwrap();
+            resume(&mut on_device);
+            // A state saved one token ahead, then a batch across the end of the
+            // trials, and the last position.
+            on_device.save().unwrap();
+            on_device.restore().unwrap();
+            let position = on_device.position();
+            let logits = on_device
+                .evaluate_batch_with_logits(&TOKENS[position..CAPACITY - 2])
+                .unwrap();
+            assert_close("a batch", logits, &expected[CAPACITY - 3]);
+            draft(&mut on_device, TOKENS[CAPACITY - 2], 1);
+            trial(&mut on_device, 2.min(draft_length + 1));
+            assert!(on_device.draft(0, draft_length).unwrap().is_empty());
+
+            // A new sequence in place of one with a trial pending.
+            on_device.reset();
+            draft(&mut on_device, TOKENS[0], 1);
+            trial(&mut on_device, 1);
+        }
+
+        #[test]
+        fn speculates_by_1() {
+            check_speculation(1);
+        }
+
+        #[test]
+        fn speculates_by_2() {
+            check_speculation(2);
+        }
+
+        #[test]
+        fn speculates_by_4() {
+            check_speculation(4);
+        }
+
+        /// Evaluation in steps of `batch_length` tokens gives the logits of the
+        /// host reference: from position zero onwards or, if `resumes`, in
+        /// batches at other positions and after a return to a saved state.
+        fn check(name: &str, builder: GgufBuilder, batch_length: usize, resumes: bool) {
+            let (device, kernel, n_shires) = open_emulator();
             let model = randomised_model(builder);
             let mut on_host = model.session(CAPACITY);
             let expected: Vec<Vec<f32>> = TOKENS
                 .iter()
                 .map(|&token| on_host.evaluate_with_logits(token).unwrap().to_vec())
                 .collect();
-            let n_shires = std::env::var("ET_LLAMA_EMULATED_SHIRES")
-                .map_or(1, |count| count.parse().expect("a number of shires"));
             let mut on_device = DeviceModel::upload(
                 &model,
                 &device,
                 &kernel,
                 n_shires,
-                CAPACITY,
+                DeviceCapacity::new(CAPACITY, batch_length),
                 MatrixStorage::F16,
-                batch_length,
             )
             .unwrap();
             if resumes {

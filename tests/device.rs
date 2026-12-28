@@ -32,7 +32,7 @@
 
 use std::path::PathBuf;
 
-use et_llama::device::{DeviceModel, MatrixStorage};
+use et_llama::device::{DeviceCapacity, DeviceModel, MatrixStorage};
 use et_llama::reference::{ReferenceModel, WeightRounding, greedy};
 use et_llama::tokeniser::{TokenId, Tokeniser};
 use et_llama::weights::ModelWeights;
@@ -273,9 +273,8 @@ fn device_agrees_with_reference(
             &device,
             &kernel,
             n_shires,
-            capacity,
+            DeviceCapacity::new(capacity, PROMPT_BATCH),
             storage,
-            PROMPT_BATCH,
         )
         .expect("upload");
         eprintln!(

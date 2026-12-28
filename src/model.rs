@@ -13,7 +13,7 @@
 use std::fmt;
 
 use crate::delta_net::DeltaNetShape;
-use crate::gguf::{GgufFile, MetadataTypeError, MetadataValue};
+use crate::gguf::{GgufFile, MetadataTypeError, MetadataValue, PREDICTION_LAYER_COUNT_SUFFIX};
 use crate::ngram::NgramShape;
 
 /// Architecture whose layers are Gated DeltaNet or gated attention (Qwen3.5).
@@ -139,8 +139,8 @@ impl RecurrentLayers {
         };
         // The layers that predict further tokens are counted in
         // `block_count` but are not part of the forward pass.
-        let prediction_layers = key("nextn_predict_layers");
-        if file.metadata(&prediction_layers).is_some() {
+        let prediction_layers = key(PREDICTION_LAYER_COUNT_SUFFIX);
+        if architecture != QWEN4_ARCHITECTURE && file.metadata(&prediction_layers).is_some() {
             return Err(ModelConfigError::Unsupported(format!(
                 "metadata key {prediction_layers}"
             )));
@@ -345,8 +345,12 @@ fn required_integer(
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelConfig {
     pub architecture: String,
-    /// Number of transformer layers (`block_count`).
+    /// Number of transformer layers of the forward pass: `block_count` less
+    /// the prediction layers.
     pub layer_count: u64,
+    /// Number of layers after those, each of which predicts a further token
+    /// from the residual of the last one.
+    pub prediction_layer_count: u64,
     /// Context length the model was trained for.
     pub context_length: u64,
     /// Width of the residual stream (`embedding_length`).
@@ -404,7 +408,21 @@ impl ModelConfig {
         };
         let optional_float = |suffix: &str| file.optional_f32(&key(suffix));
 
-        let layer_count = integer("block_count")?;
+        let is_qwen4 = architecture == QWEN4_ARCHITECTURE;
+        let block_count = integer("block_count")?;
+        let prediction_layer_count = if is_qwen4 {
+            optional_integer(PREDICTION_LAYER_COUNT_SUFFIX)?.unwrap_or(0)
+        } else {
+            0
+        };
+        let layer_count = block_count
+            .checked_sub(prediction_layer_count)
+            .filter(|&layer_count| layer_count > 0 || prediction_layer_count == 0)
+            .ok_or_else(|| {
+                ModelConfigError::Inconsistent(format!(
+                    "{prediction_layer_count} prediction layers among {block_count}"
+                ))
+            })?;
         let context_length = integer("context_length")?;
         let embedding_length = integer("embedding_length")?;
         let head_count = integer("attention.head_count")?;
@@ -433,10 +451,10 @@ impl ModelConfig {
             Some(MetadataValue::Array { .. }) => None,
             _ => optional_integer("feed_forward_length")?,
         };
-        let recurrent = is_hybrid(&architecture)
-            .then(|| RecurrentLayers::from_gguf(file, &architecture, layer_count))
+        // The arrays of one value per layer include the prediction layers.
+        let mut recurrent = is_hybrid(&architecture)
+            .then(|| RecurrentLayers::from_gguf(file, &architecture, block_count))
             .transpose()?;
-        let is_qwen4 = architecture == QWEN4_ARCHITECTURE;
         let experts = (is_qwen4 || architecture == QWEN35MOE_ARCHITECTURE)
             .then(|| ExpertShape::from_gguf(file, &architecture))
             .transpose()?;
@@ -446,8 +464,15 @@ impl ModelConfig {
         let indexer = recurrent
             .as_ref()
             .filter(|_| is_qwen4)
-            .map(|recurrent| IndexerShape::from_gguf(file, &architecture, layer_count, recurrent))
+            .map(|recurrent| IndexerShape::from_gguf(file, &architecture, block_count, recurrent))
             .transpose()?;
+        if let Some(RecurrentLayers {
+            pattern: LayerPattern::PerLayer(layers),
+            ..
+        }) = &mut recurrent
+        {
+            layers.truncate(layer_count as usize);
+        }
         let ngram = is_qwen4
             .then(|| NgramShape::from_gguf(file, &architecture, layer_count))
             .transpose()?;
@@ -459,6 +484,7 @@ impl ModelConfig {
             rms_norm_epsilon: optional_float("attention.layer_norm_rms_epsilon")?,
             architecture,
             layer_count,
+            prediction_layer_count,
             context_length,
             embedding_length,
             head_count,

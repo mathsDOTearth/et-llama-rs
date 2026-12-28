@@ -94,6 +94,20 @@ impl ModelWeights {
         Ok(Self { gguf, mappings })
     }
 
+    /// Adds the prediction layers held by the file at `path`, separately from
+    /// the model, as if the model had been stored with them.
+    pub fn add_prediction_layers(&mut self, path: impl AsRef<Path>) -> Result<(), WeightsError> {
+        self.join_prediction_layers(Self::open(path)?)
+    }
+
+    /// Adds the prediction layers of `source`, which holds them for this
+    /// model.
+    pub(crate) fn join_prediction_layers(&mut self, source: Self) -> Result<(), WeightsError> {
+        self.gguf.append_prediction_layers(source.gguf)?;
+        self.mappings.extend(source.mappings);
+        Ok(())
+    }
+
     /// A model held in memory, parsed from the bytes of a GGUF file.
     #[cfg(test)]
     pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
@@ -247,6 +261,7 @@ impl ModelWeights {
             part: info.part,
             data_offset: (self.gguf.parts[info.part].data_offset + info.offset) as usize,
             row_bytes,
+            row_stride: row_bytes,
             input_length,
             output_length,
         })
@@ -260,14 +275,18 @@ impl ModelWeights {
 /// Location and layout of a weight matrix within a [`ModelWeights`].
 ///
 /// Row `r` holds the weights of output `r` and is contiguous, so a
-/// matrix-vector product is one inner product per row.
+/// matrix-vector product is one inner product per row. Consecutive rows are
+/// contiguous too, except in a matrix of [`split_columns`](Self::split_columns).
 #[derive(Clone, Copy, Debug)]
 pub struct Matrix {
     pub format: HostFormat,
     /// Index of the part of the model that holds the matrix.
     part: usize,
     data_offset: usize,
+    /// Encoded bytes of a row.
     row_bytes: usize,
+    /// Distance in bytes between the beginnings of consecutive rows.
+    row_stride: usize,
     /// Elements per row (the innermost GGUF dimension).
     pub input_length: usize,
     /// Number of rows.
@@ -294,7 +313,7 @@ impl Matrix {
         assert!(row < self.output_length, "row {row} out of range");
         weights.bytes(
             self.part,
-            self.data_offset + row * self.row_bytes,
+            self.data_offset + row * self.row_stride,
             self.row_bytes,
         )
     }
@@ -311,11 +330,34 @@ impl Matrix {
             ..*self
         };
         let second = Self {
-            data_offset: self.data_offset + first.byte_size(),
+            data_offset: self.data_offset + row_count * self.row_stride,
             output_length: self.output_length - row_count,
             ..*self
         };
         (first, second)
+    }
+
+    /// The matrix formed by the first `column_count` columns and that formed by
+    /// the others, for a projection of two joined inputs; `None` when the first
+    /// columns are not whole blocks of the format, or not fewer than all.
+    pub fn split_columns(&self, column_count: usize) -> Option<(Self, Self)> {
+        let first_bytes = self.format.row_bytes(column_count)?;
+        let other_columns = self
+            .input_length
+            .checked_sub(column_count)
+            .filter(|&columns| columns > 0)?;
+        let first = Self {
+            row_bytes: first_bytes,
+            input_length: column_count,
+            ..*self
+        };
+        let second = Self {
+            data_offset: self.data_offset + first_bytes,
+            row_bytes: self.format.row_bytes(other_columns)?,
+            input_length: other_columns,
+            ..*self
+        };
+        Some((first, second))
     }
 
     /// Converts row `row` to f32.

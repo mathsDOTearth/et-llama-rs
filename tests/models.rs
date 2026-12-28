@@ -14,6 +14,8 @@
 //! - `ET_LLAMA_QWEN4`: `Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf`, with the
 //!   other parts beside it (hyper-connections, block-sparse attention, n-gram
 //!   embedding);
+//! - `ET_LLAMA_QWEN4_PREDICTION`: `mtp-Qwen4-35B-A3B-Q4_K.gguf` (prediction
+//!   layer), which requires `ET_LLAMA_QWEN4` as well;
 //! - `ET_LLAMA_LLAMA31_8B`: `Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf` (rotary
 //!   frequency factors of `rope_freqs.weight`).
 //!
@@ -24,6 +26,7 @@
 //! ET_LLAMA_QWEN35_4B=~/models/Qwen3.5-4B-Q8_0.gguf \
 //! ET_LLAMA_QWEN36=~/models/Qwen3.6-35B-A3B-Q4_K_M.gguf \
 //! ET_LLAMA_QWEN4=~/models/Qwen4-35B-A3B-Q4_K_M/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf \
+//! ET_LLAMA_QWEN4_PREDICTION=~/models/Qwen4-35B-A3B-MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf \
 //! ET_LLAMA_LLAMA31_8B=~/models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf \
 //!     cargo test --release --test models -- --nocapture
 //! ```
@@ -157,6 +160,85 @@ fn qwen36_tokenises_and_generates() {
 #[test]
 fn qwen4_tokenises_and_generates() {
     check_qwen35("ET_LLAMA_QWEN4");
+}
+
+/// Number of tokens that the prediction layer drafts in succession.
+const DRAFT_LENGTH: usize = 3;
+
+/// The drafts of the prediction layer agree with the greedy continuation of
+/// the model as often as is to be expected of a trained layer: another
+/// normalisation, position or residual would leave next to no agreement.
+#[test]
+fn qwen4_prediction_layer_drafts_the_continuation() {
+    let (Some(model_file), Some(prediction_file)) = (
+        model_path("ET_LLAMA_QWEN4"),
+        model_path("ET_LLAMA_QWEN4_PREDICTION"),
+    ) else {
+        return;
+    };
+    let mut weights = ModelWeights::open(model_file).expect("model opens");
+    weights
+        .add_prediction_layers(prediction_file)
+        .expect("prediction layer belongs to the model");
+    let tokeniser = Tokeniser::from_gguf(weights.gguf()).expect("tokeniser loads");
+    let model = ReferenceModel::load(weights).expect("model loads");
+    let count = 96;
+    let mut accepted = [0; DRAFT_LENGTH];
+    let mut attempts = 0;
+    for prompt in [
+        "The history of the steam engine begins with",
+        "/// Returns the greatest common divisor of two integers.\npub fn gcd(",
+    ] {
+        let prompt = tokeniser.encode(prompt, true, false);
+        let capacity = prompt.len() + count + DRAFT_LENGTH;
+        let mut session = model.session(capacity);
+        let mut prediction = model
+            .prediction_session(capacity)
+            .expect("layer is present");
+        // The tokens of the sequence and, for each position of the
+        // continuation, the drafts of the tokens after it.
+        let mut tokens = prompt.clone();
+        let mut drafts = Vec::new();
+        for position in 0..prompt.len() + count {
+            let token = tokens[position];
+            prediction
+                .evaluate(Some(session.residual()), token)
+                .unwrap();
+            if position >= prompt.len() {
+                prediction.save();
+                let mut draft = [0; DRAFT_LENGTH];
+                for (index, drafted) in draft.iter_mut().enumerate() {
+                    *drafted = greedy(prediction.logits());
+                    if index + 1 < DRAFT_LENGTH {
+                        prediction.evaluate(None, *drafted).unwrap();
+                    }
+                }
+                prediction.restore();
+                drafts.push((position, draft));
+            }
+            let next = greedy(session.evaluate_with_logits(token).unwrap());
+            if position + 1 == tokens.len() {
+                tokens.push(next);
+            }
+        }
+        for (position, draft) in drafts {
+            let Some(continuation) = tokens.get(position + 1..position + 1 + DRAFT_LENGTH) else {
+                continue;
+            };
+            attempts += 1;
+            let agreeing = draft
+                .iter()
+                .zip(continuation)
+                .take_while(|(draft, token)| draft == token)
+                .count();
+            for count in &mut accepted[..agreeing] {
+                *count += 1;
+            }
+        }
+        eprintln!("{:?}", tokeniser.decode(&tokens));
+        eprintln!("of {attempts} drafts, accepted to each length: {accepted:?}");
+    }
+    assert!(2 * accepted[0] > attempts, "{accepted:?} of {attempts}");
 }
 
 /// The expected tokens are those of llama.cpp. The words written with

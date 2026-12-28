@@ -903,8 +903,6 @@ pub(crate) mod tests {
         assert!(gate_of_score(-1e-9) < 0.5 && gate_of_score(1e-9) > 0.5);
     }
 
-    /// The tensors that join two projections and the separate ones give the
-    /// same logits, which depend on the tokens before the current one.
     /// A state saved within and between blocks of the indexer, after more
     /// blocks than are attended, repeats the evaluation of later tokens.
     #[test]
@@ -939,6 +937,8 @@ pub(crate) mod tests {
         }
     }
 
+    /// The tensors that join two projections and the separate ones give the
+    /// same logits, which depend on the tokens before the current one.
     #[test]
     fn evaluates_joined_and_separate_projections() {
         let (joined, tensors) = random_model();

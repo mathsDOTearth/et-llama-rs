@@ -56,6 +56,7 @@
 //! the oracle against which the device implementation is checked.
 //! Matrix-vector products are distributed over the host's cores by rayon.
 
+pub mod prediction;
 pub mod qwen4;
 
 use std::collections::HashSet;
@@ -71,6 +72,7 @@ use crate::model::{
     QWEN4_ARCHITECTURE, TOKEN_EMBEDDING_TENSOR,
 };
 use crate::weights::{Matrix, ModelWeights, WeightsError, shared_quantised_format};
+use prediction::{PredictionLayer, PredictionSession};
 use qwen4::{Indexer, IndexerState, NgramEmbedding, StreamMixer};
 
 /// Default base frequency of the rotary position embedding.
@@ -311,6 +313,69 @@ pub struct DeltaNet {
     /// Weight of the RMS normalisation of each output head.
     pub output_norm: Vec<f32>,
     pub output: Matrix,
+}
+
+impl Layer {
+    /// Locates the tensors of one layer, whose names `name` derives from
+    /// their suffixes. Its token mixer is recurrent if `recurrent` gives the
+    /// dimensions of one, and an attention otherwise.
+    fn load(
+        weights: &ModelWeights,
+        config: &ModelConfig,
+        recurrent: Option<&DeltaNetShape>,
+        name: &mut impl FnMut(&str) -> String,
+    ) -> Result<Self, ReferenceError> {
+        let embedding_length = config.embedding_length as usize;
+        let residual_length = config.stream_count() as usize * embedding_length;
+        let (mixer_norm_suffix, feed_forward_norm_suffix) = if config.hyper_connections.is_some() {
+            ("hc_attn_norm.weight", "hc_ffn_norm.weight")
+        } else if config.is_hybrid() {
+            ("attn_norm.weight", "post_attention_norm.weight")
+        } else {
+            ("attn_norm.weight", "ffn_norm.weight")
+        };
+        let mixer = match recurrent {
+            Some(shape) => TokenMixer::DeltaNet(DeltaNet::load(weights, config, *shape, name)?),
+            None => TokenMixer::Attention(Attention::load(weights, config, name)?),
+        };
+        let feed_forward = match &config.experts {
+            Some(shape) => FeedForwardNetwork::Experts(MixtureOfExperts::load(
+                weights,
+                embedding_length,
+                shape,
+                name,
+            )?),
+            None => {
+                let gate = weights.tensor_info(&name("ffn_gate.weight"))?;
+                let feed_forward_length = gate.dimensions.get(1).copied().unwrap_or(0) as usize;
+                FeedForwardNetwork::Dense(GatedNetwork::load(
+                    weights,
+                    embedding_length,
+                    feed_forward_length,
+                    ".weight",
+                    name,
+                )?)
+            }
+        };
+        let mut streams = |prefix: &str| {
+            config
+                .hyper_connections
+                .map(|shape| {
+                    StreamMixer::load(weights, embedding_length, &shape, prefix, true, name)
+                })
+                .transpose()
+        };
+        let mixer_streams = streams("hc_attn")?;
+        let feed_forward_streams = streams("hc_ffn")?;
+        Ok(Self {
+            mixer_norm: weights.vector(&name(mixer_norm_suffix), residual_length)?,
+            mixer_streams,
+            mixer,
+            feed_forward_norm: weights.vector(&name(feed_forward_norm_suffix), residual_length)?,
+            feed_forward_streams,
+            feed_forward,
+        })
+    }
 }
 
 impl Attention {
@@ -556,6 +621,7 @@ pub struct ReferenceModel {
     output_streams: Option<StreamMixer>,
     ngram: Option<NgramEmbedding>,
     layers: Vec<Layer>,
+    prediction: Option<PredictionLayer>,
     rope: Rope,
     rms_norm_epsilon: f32,
     embedding_length: usize,
@@ -623,22 +689,11 @@ impl ReferenceModel {
             used_tensors.insert(suffix.to_owned());
             suffix.to_owned()
         };
-        let (output_norm_name, mixer_norm_suffix, feed_forward_norm_suffix) =
-            if config.hyper_connections.is_some() {
-                (
-                    "output_hc_norm.weight",
-                    "hc_attn_norm.weight",
-                    "hc_ffn_norm.weight",
-                )
-            } else if config.is_hybrid() {
-                (
-                    OUTPUT_NORM_TENSOR,
-                    "attn_norm.weight",
-                    "post_attention_norm.weight",
-                )
-            } else {
-                (OUTPUT_NORM_TENSOR, "attn_norm.weight", "ffn_norm.weight")
-            };
+        let output_norm_name = if config.hyper_connections.is_some() {
+            "output_hc_norm.weight"
+        } else {
+            OUTPUT_NORM_TENSOR
+        };
         let output_norm = weights.vector(&output_name(output_norm_name), residual_length)?;
         let output_streams = config
             .hyper_connections
@@ -661,61 +716,29 @@ impl ReferenceModel {
                 used_tensors.insert(name.clone());
                 name
             };
-            let mixer = match config.recurrent_layer(index) {
-                Some(shape) => {
-                    TokenMixer::DeltaNet(DeltaNet::load(&weights, &config, *shape, &mut name)?)
-                }
-                None => TokenMixer::Attention(Attention::load(&weights, &config, &mut name)?),
-            };
-            let feed_forward = match &config.experts {
-                Some(shape) => FeedForwardNetwork::Experts(MixtureOfExperts::load(
-                    &weights,
-                    embedding_length,
-                    shape,
-                    &mut name,
-                )?),
-                None => {
-                    let gate = weights.tensor_info(&name("ffn_gate.weight"))?;
-                    let feed_forward_length = gate.dimensions.get(1).copied().unwrap_or(0) as usize;
-                    FeedForwardNetwork::Dense(GatedNetwork::load(
-                        &weights,
-                        embedding_length,
-                        feed_forward_length,
-                        ".weight",
-                        &mut name,
-                    )?)
-                }
-            };
-            let mut streams = |prefix: &str| {
-                config
-                    .hyper_connections
-                    .map(|shape| {
-                        StreamMixer::load(
-                            &weights,
-                            embedding_length,
-                            &shape,
-                            prefix,
-                            true,
-                            &mut name,
-                        )
-                    })
-                    .transpose()
-            };
-            let mixer_streams = streams("hc_attn")?;
-            let feed_forward_streams = streams("hc_ffn")?;
             if let Some(shape) = config.ngram.as_ref().filter(|shape| shape.layer == index) {
                 ngram = Some(NgramEmbedding::load(&weights, &config, shape, &mut name)?);
             }
-            layers.push(Layer {
-                mixer_norm: weights.vector(&name(mixer_norm_suffix), residual_length)?,
-                mixer_streams,
-                mixer,
-                feed_forward_norm: weights
-                    .vector(&name(feed_forward_norm_suffix), residual_length)?,
-                feed_forward_streams,
-                feed_forward,
-            });
+            layers.push(Layer::load(
+                &weights,
+                &config,
+                config.recurrent_layer(index),
+                &mut name,
+            )?);
         }
+        let prediction = match config.prediction_layer_count {
+            0 => None,
+            1 => Some(PredictionLayer::load(&weights, &config, &mut |suffix| {
+                let name = format!("blk.{}.{suffix}", config.layer_count);
+                used_tensors.insert(name.clone());
+                name
+            })?),
+            count => {
+                return Err(ReferenceError::Unsupported(format!(
+                    "{count} prediction layers"
+                )));
+            }
+        };
 
         reject_unused_tensors(weights.gguf(), &used_tensors)?;
 
@@ -729,6 +752,7 @@ impl ReferenceModel {
             output_streams,
             ngram,
             layers,
+            prediction,
             rope,
             rms_norm_epsilon,
             embedding_length,
@@ -940,6 +964,19 @@ impl ReferenceModel {
         self.embedding
             .dequantise_row(&self.weights, token as usize, output);
         Ok(())
+    }
+
+    /// The layer that predicts the token after the next, if the model has one.
+    pub fn prediction(&self) -> Option<&PredictionLayer> {
+        self.prediction.as_ref()
+    }
+
+    /// Opens a session of the prediction layer of at most `capacity`
+    /// positions, or returns `None` if the model has no such layer.
+    pub fn prediction_session(&self, capacity: usize) -> Option<PredictionSession<'_>> {
+        self.prediction
+            .as_ref()
+            .map(|prediction| PredictionSession::new(self, prediction, capacity))
     }
 
     /// Opens a session of at most `capacity` positions.
@@ -1242,6 +1279,14 @@ impl<'model> ReferenceSession<'model> {
         self.smallest_selection_margin = saved.smallest_selection_margin;
     }
 
+    /// The residual of the last token evaluated, after the last layer and
+    /// before the output normalisation: the streams in sequence. It is what
+    /// the prediction layer reads. Zero before the first token, unspecified
+    /// after [`restore`](Self::restore) until a token is evaluated.
+    pub fn residual(&self) -> &[f32] {
+        &self.residual
+    }
+
     /// Number of positions evaluated so far.
     pub fn position(&self) -> usize {
         self.position
@@ -1320,73 +1365,15 @@ impl<'model> ReferenceSession<'model> {
                     &mut self.residual,
                 );
             }
-            let stream_weights = model.read_residual(
-                &self.residual,
-                &layer.mixer_norm,
-                layer.mixer_streams.as_ref(),
-                &mut self.normalised,
+            let margins = model.apply_layer(
+                layer,
+                state,
+                self.position,
+                &mut self.residual,
+                (&mut self.normalised, &mut self.projected),
             );
-            match (&layer.mixer, state) {
-                (
-                    TokenMixer::Attention(attention),
-                    LayerState::Cache {
-                        keys,
-                        values,
-                        indexer,
-                    },
-                ) => {
-                    let positions = match &attention.indexer {
-                        None => (0..self.position + 1).collect(),
-                        Some(weights) => {
-                            let (positions, margin) = model.choose_positions(
-                                weights,
-                                indexer,
-                                self.position,
-                                &self.normalised,
-                            );
-                            self.smallest_selection_margin =
-                                self.smallest_selection_margin.min(margin);
-                            positions
-                        }
-                    };
-                    model.attend(
-                        attention,
-                        self.position,
-                        &positions,
-                        (keys, values),
-                        &self.normalised,
-                        &mut self.projected,
-                    );
-                }
-                (TokenMixer::DeltaNet(delta_net), LayerState::Recurrent { history, state }) => {
-                    model.recur(
-                        delta_net,
-                        history,
-                        state,
-                        &self.normalised,
-                        &mut self.projected,
-                    );
-                }
-                _ => unreachable!("the state of each layer is created for its token mixer"),
-            }
-            model.update_residual(&mut self.residual, &self.projected, &stream_weights);
-
-            let stream_weights = model.read_residual(
-                &self.residual,
-                &layer.feed_forward_norm,
-                layer.feed_forward_streams.as_ref(),
-                &mut self.normalised,
-            );
-            match &layer.feed_forward {
-                FeedForwardNetwork::Dense(network) => {
-                    model.transform(network, &self.normalised, &mut self.projected);
-                }
-                FeedForwardNetwork::Experts(mixture) => {
-                    let margin = model.mix_experts(mixture, &self.normalised, &mut self.projected);
-                    self.smallest_routing_margin = self.smallest_routing_margin.min(margin);
-                }
-            }
-            model.update_residual(&mut self.residual, &self.projected, &stream_weights);
+            self.smallest_routing_margin = self.smallest_routing_margin.min(margins.routing);
+            self.smallest_selection_margin = self.smallest_selection_margin.min(margins.selection);
         }
         if let Some(ngram) = &model.ngram {
             ngram
@@ -1399,7 +1386,89 @@ impl<'model> ReferenceSession<'model> {
 }
 
 /// The token mixers.
+/// The [`routing_margin`]s of the choices that one layer made for one token,
+/// infinite where it made none.
+struct LayerMargins {
+    /// Of the experts.
+    routing: f32,
+    /// Of the blocks of sparse attention.
+    selection: f32,
+}
+
 impl ReferenceModel {
+    /// Applies `layer`, whose state is `state`, to `residual`, the residual of
+    /// the token at `position`. The two buffers, each of the embedding length,
+    /// are overwritten.
+    fn apply_layer(
+        &self,
+        layer: &Layer,
+        state: &mut LayerState,
+        position: usize,
+        residual: &mut [f32],
+        (normalised, projected): (&mut [f32], &mut [f32]),
+    ) -> LayerMargins {
+        let mut margins = LayerMargins {
+            routing: f32::INFINITY,
+            selection: f32::INFINITY,
+        };
+        let stream_weights = self.read_residual(
+            residual,
+            &layer.mixer_norm,
+            layer.mixer_streams.as_ref(),
+            normalised,
+        );
+        match (&layer.mixer, state) {
+            (
+                TokenMixer::Attention(attention),
+                LayerState::Cache {
+                    keys,
+                    values,
+                    indexer,
+                },
+            ) => {
+                let positions = match &attention.indexer {
+                    None => (0..position + 1).collect(),
+                    Some(weights) => {
+                        let (positions, margin) =
+                            self.choose_positions(weights, indexer, position, normalised);
+                        margins.selection = margin;
+                        positions
+                    }
+                };
+                self.attend(
+                    attention,
+                    position,
+                    &positions,
+                    (keys, values),
+                    normalised,
+                    projected,
+                );
+            }
+            (TokenMixer::DeltaNet(delta_net), LayerState::Recurrent { history, state }) => {
+                self.recur(delta_net, history, state, normalised, projected);
+            }
+            _ => unreachable!("the state of each layer is created for its token mixer"),
+        }
+        self.update_residual(residual, projected, &stream_weights);
+
+        let stream_weights = self.read_residual(
+            residual,
+            &layer.feed_forward_norm,
+            layer.feed_forward_streams.as_ref(),
+            normalised,
+        );
+        match &layer.feed_forward {
+            FeedForwardNetwork::Dense(network) => {
+                self.transform(network, normalised, projected);
+            }
+            FeedForwardNetwork::Experts(mixture) => {
+                margins.routing = self.mix_experts(mixture, normalised, projected);
+            }
+        }
+        self.update_residual(residual, projected, &stream_weights);
+        margins
+    }
+
     /// The product of `matrix`, a device product of its own, with `input`.
     fn project(&self, matrix: &Matrix, input: &[f32]) -> Vec<f32> {
         let mut output = vec![0.0; matrix.output_length];

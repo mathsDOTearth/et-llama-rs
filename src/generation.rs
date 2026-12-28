@@ -54,6 +54,42 @@ pub trait Sequence {
         self.evaluate_with_logits(last)
     }
 
+    /// The number of tokens that [`draft`](Self::draft) proposes at most; zero
+    /// if the sequence evaluates no trials.
+    fn draft_length(&self) -> usize {
+        0
+    }
+
+    /// Proposes at most `count` tokens to follow `next`, which is to be
+    /// evaluated at the next position. The sequence remains as it was.
+    fn draft(&mut self, next: TokenId, count: usize) -> Result<Vec<TokenId>, GenerationError> {
+        let _ = (next, count);
+        Ok(Vec::new())
+    }
+
+    /// Evaluates `tokens`, at most one more than
+    /// [`draft_length`](Self::draft_length), at the next positions. The logits
+    /// after each of them are those of [`trial_logits`](Self::trial_logits),
+    /// until [`end_trial`](Self::end_trial), which must precede any other
+    /// evaluation.
+    fn evaluate_trial(&mut self, tokens: &[TokenId]) -> Result<(), GenerationError> {
+        let _ = tokens;
+        Err("the sequence evaluates no trials".into())
+    }
+
+    /// The logits after the token of index `index` of the trial. Panics if
+    /// there is none.
+    fn trial_logits(&self, index: usize) -> &[f32] {
+        panic!("no trial has a token {index}")
+    }
+
+    /// Ends the trial, of whose tokens the last `withdrawn`, fewer than all,
+    /// are withdrawn: the sequence is as if they had not been evaluated.
+    fn end_trial(&mut self, withdrawn: usize) -> Result<(), GenerationError> {
+        let _ = withdrawn;
+        Ok(())
+    }
+
     /// Number of positions evaluated since the sequence began.
     fn position(&self) -> usize;
 
@@ -132,6 +168,28 @@ impl<Tr: Transport> Sequence for DeviceModel<'_, Tr> {
         tokens: &[TokenId],
     ) -> Result<&[f32], GenerationError> {
         Ok(DeviceModel::evaluate_batch_with_logits(self, tokens)?)
+    }
+
+    fn draft_length(&self) -> usize {
+        DeviceModel::draft_length(self)
+    }
+
+    fn draft(&mut self, next: TokenId, count: usize) -> Result<Vec<TokenId>, GenerationError> {
+        Ok(DeviceModel::draft(self, next, count)?)
+    }
+
+    fn evaluate_trial(&mut self, tokens: &[TokenId]) -> Result<(), GenerationError> {
+        DeviceModel::evaluate_trial(self, tokens)?;
+        Ok(())
+    }
+
+    fn trial_logits(&self, index: usize) -> &[f32] {
+        DeviceModel::trial_logits(self, index)
+    }
+
+    fn end_trial(&mut self, withdrawn: usize) -> Result<(), GenerationError> {
+        DeviceModel::withdraw(self, withdrawn);
+        Ok(())
     }
 
     fn position(&self) -> usize {
@@ -219,14 +277,86 @@ pub struct Generation {
     /// How many of [`tokens`](Self::tokens), from the first, were evaluated.
     /// The last one is not when nothing was to follow it.
     pub evaluated: usize,
+    /// Number of tokens proposed by the sequence ([`Sequence::draft`]).
+    pub drafted: usize,
+    /// Number of the proposed tokens that were chosen.
+    pub accepted: usize,
     /// Time taken after the prompt.
     pub generation_time: Duration,
     /// Why the generation ended.
     pub stop_reason: StopReason,
 }
 
+/// The evaluation of the tokens of a generation, each together with those that
+/// the sequence proposes to follow it.
+///
+/// The logits after a token depend on the tokens up to it alone, so that those
+/// computed in a trial hold for as long as the tokens chosen are the tokens
+/// proposed. Every token is thus chosen from the logits that would have been
+/// computed without proposals, which alter only the time taken.
+#[derive(Default)]
+struct Speculation {
+    /// The tokens of the trial, empty if there is none.
+    trial: Vec<TokenId>,
+    /// How many of them, from the first, have been chosen.
+    chosen: usize,
+    drafted: usize,
+    accepted: usize,
+}
+
+impl Speculation {
+    /// Tokens that the sequence has evaluated and that have not been chosen.
+    fn unchosen(&self) -> usize {
+        self.trial.len() - self.chosen
+    }
+
+    /// The logits after `token`, chosen for the next position, after which at
+    /// most `remaining` tokens are to be chosen.
+    fn evaluate<'a>(
+        &mut self,
+        sequence: &'a mut dyn Sequence,
+        token: TokenId,
+        remaining: usize,
+    ) -> Result<&'a [f32], GenerationError> {
+        if sequence.draft_length() == 0 {
+            return sequence.evaluate_with_logits(token);
+        }
+        if self.trial.get(self.chosen) == Some(&token) {
+            self.accepted += 1;
+        } else {
+            self.end(sequence)?;
+            // The last token chosen need not be evaluated.
+            let count = sequence
+                .draft_length()
+                .min(remaining.saturating_sub(1))
+                .min(sequence.capacity() - sequence.position() - 1);
+            let mut trial = vec![token];
+            if count > 0 {
+                trial.extend(sequence.draft(token, count)?);
+            }
+            sequence.evaluate_trial(&trial)?;
+            self.drafted += trial.len() - 1;
+            self.trial = trial;
+        }
+        self.chosen += 1;
+        Ok(sequence.trial_logits(self.chosen - 1))
+    }
+
+    /// Withdraws the tokens that have not been chosen.
+    fn end(&mut self, sequence: &mut dyn Sequence) -> Result<(), GenerationError> {
+        if !self.trial.is_empty() {
+            sequence.end_trial(self.unchosen())?;
+            self.trial.clear();
+            self.chosen = 0;
+        }
+        Ok(())
+    }
+}
+
 /// Evaluates `prompt_tokens` at the next positions of `sequence` and
-/// generates at most `token_limit` tokens, each chosen by `sampler`.
+/// generates at most `token_limit` tokens, each chosen by `sampler`. Tokens
+/// that the sequence proposes ([`Sequence::draft`]) are evaluated together with
+/// the token before them, which does not alter the choices.
 ///
 /// `begins_text` states that the generated text has nothing before it, so
 /// that the space which some tokenisers place before the first word is
@@ -280,6 +410,8 @@ fn generate_and_save(
         prompt_time: prompt_start.elapsed(),
         tokens: Vec::new(),
         evaluated: 0,
+        drafted: 0,
+        accepted: 0,
         generation_time: Duration::ZERO,
         stop_reason: StopReason::Interrupted,
     };
@@ -321,6 +453,7 @@ fn generate_and_save(
     let mut stream = Utf8Stream::default();
     let mut tokens = Vec::new();
     let mut evaluated = 0;
+    let mut speculation = Speculation::default();
     let mut strip_leading_space = begins_text && tokeniser.adds_space_prefix();
     let mut report_text = |text: String| {
         if text.is_empty() {
@@ -351,13 +484,15 @@ fn generate_and_save(
         if tokens.len() == token_limit {
             break StopReason::TokenLimit;
         }
-        if sequence.position() == sequence.capacity() {
+        if sequence.position() - speculation.unchosen() == sequence.capacity() {
             break StopReason::ContextFull;
         }
         sampler.accept(next_token);
-        next_token = sampler.sample(sequence.evaluate_with_logits(next_token)?);
+        let remaining = token_limit - tokens.len();
+        next_token = sampler.sample(speculation.evaluate(sequence, next_token, remaining)?);
         evaluated += 1;
     };
+    speculation.end(sequence)?;
     if stop_reason != StopReason::Interrupted {
         // The generation has ended, whatever the callback returns.
         let _ = report_text(stream.finish());
@@ -368,6 +503,8 @@ fn generate_and_save(
         prompt_time,
         tokens,
         evaluated,
+        drafted: speculation.drafted,
+        accepted: speculation.accepted,
         generation_time: generation_start.elapsed(),
         stop_reason,
     })
@@ -657,6 +794,13 @@ pub(crate) mod tests {
         batch_length: usize,
         /// The number of tokens of each batch evaluated.
         batches: Vec<usize>,
+        /// Number of tokens proposed together; every third position of the
+        /// proposals departs from the script.
+        draft_length: usize,
+        /// Tokens and logits of the present trial.
+        trial: Vec<(TokenId, Vec<f32>)>,
+        /// The number of tokens of each trial.
+        trials: Vec<usize>,
         /// Time taken by each evaluation.
         pub(crate) delay: Duration,
         logits: Vec<f32>,
@@ -674,6 +818,9 @@ pub(crate) mod tests {
                 fails: false,
                 batch_length: 1,
                 batches: Vec::new(),
+                draft_length: 0,
+                trial: Vec::new(),
+                trials: Vec::new(),
                 delay: Duration::ZERO,
                 logits: Vec::new(),
             }
@@ -708,6 +855,42 @@ pub(crate) mod tests {
             tokens.iter().try_for_each(|&token| self.evaluate(token))
         }
 
+        fn draft_length(&self) -> usize {
+            self.draft_length
+        }
+
+        fn draft(&mut self, _: TokenId, count: usize) -> Result<Vec<TokenId>, GenerationError> {
+            assert!(self.trial.is_empty(), "a proposal within a trial");
+            assert!((1..=self.draft_length).contains(&count));
+            let proposed = self.script.iter().enumerate().skip(self.predicted);
+            Ok(proposed
+                .take(count)
+                .map(|(index, &token)| if index % 3 == 2 { token ^ 1 } else { token })
+                .collect())
+        }
+
+        fn evaluate_trial(&mut self, tokens: &[TokenId]) -> Result<(), GenerationError> {
+            assert!(self.trial.is_empty(), "a trial within a trial");
+            self.trials.push(tokens.len());
+            for &token in tokens {
+                let logits = self.evaluate_with_logits(token)?.to_vec();
+                self.trial.push((token, logits));
+            }
+            Ok(())
+        }
+
+        fn trial_logits(&self, index: usize) -> &[f32] {
+            &self.trial[index].1
+        }
+
+        fn end_trial(&mut self, withdrawn: usize) -> Result<(), GenerationError> {
+            assert!(withdrawn < self.trial.len());
+            self.evaluated.truncate(self.evaluated.len() - withdrawn);
+            self.predicted -= withdrawn;
+            self.trial.clear();
+            Ok(())
+        }
+
         fn position(&self) -> usize {
             self.evaluated.len()
         }
@@ -739,6 +922,47 @@ pub(crate) mod tests {
 
     fn greedy() -> Sampler {
         Sampler::new(SamplerSettings::default(), 0).unwrap()
+    }
+
+    #[test]
+    fn proposals_do_not_alter_the_tokens() {
+        let script = [2, 3, 4, 0, 1, 2, 3, 0, 4, 1, 2, 0, END, 0, 0, 0];
+        // The end is reached by the end-of-generation token, by the limit of
+        // tokens and by the capacity of the context, within trials and between.
+        for capacity in 3..=16 {
+            for token_limit in 0..=14 {
+                let mut plain = Scripted::new(&script, capacity);
+                let (expected, expected_text) = run(&mut plain, token_limit);
+                for draft_length in 1..=4 {
+                    let mut speculative = Scripted::new(&script, capacity);
+                    speculative.draft_length = draft_length;
+                    let (generation, text) = run(&mut speculative, token_limit);
+                    let case = format!("{capacity} {token_limit} {draft_length}");
+                    assert_eq!(generation.tokens, expected.tokens, "{case}");
+                    assert_eq!(text, expected_text, "{case}");
+                    assert_eq!(generation.stop_reason, expected.stop_reason, "{case}");
+                    assert_eq!(generation.evaluated, expected.evaluated, "{case}");
+                    assert_eq!(speculative.evaluated, plain.evaluated, "{case}");
+                    assert_eq!(
+                        generation.evaluated,
+                        speculative.trials.len() + generation.accepted,
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn accepted_proposals_save_evaluations() {
+        let mut sequence = Scripted::new(&[2, 3, 4, 0, 1, 2, 3], 16);
+        sequence.draft_length = 2;
+        let (generation, _) = run(&mut sequence, 6);
+        assert_eq!(generation.tokens, [2, 3, 4, 0, 1, 2]);
+        // The proposals at indices 2 and 5 of the script are wrong, and none is
+        // made for a token that would not be evaluated.
+        assert_eq!(sequence.trials, [3, 3]);
+        assert_eq!((generation.drafted, generation.accepted), (4, 3));
     }
 
     /// Generates from the prompt "ab"; returns the outcome and the text.

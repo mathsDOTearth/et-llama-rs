@@ -117,6 +117,7 @@ et-llama generate <model.gguf> [--prompt <text>] [--tokens <count>]
                                [--launches] [--prefetch-lead <bytes>]
                                [--attention-prefetch-lead <bytes>]
                                [--prompt-batch <tokens>]
+                               [--prediction-layer <path> [--draft <count>]]
                                [--kv-cache <f16|f32>] [--f16-weights]
                                [--cpu [--f16-weights]]
 ```
@@ -195,6 +196,12 @@ token from 12.46M to 11.71M cycles (45.9 tokens/s against 43.0).
 those of a routed expert for all the tokens of the batch that select it; 1
 evaluates them one at a time. With
 `--compare` the logits of the last step of the prompt are compared.
+`--prediction-layer` reads the multi-token prediction layer of Qwen 4 from a
+file of its own, such as `mtp-Qwen4-35B-A3B-Q4_K.gguf`, and has it propose
+`--draft` tokens (default 1) for each step of the generation. The model
+evaluates them together with the token before them, and those that it would not
+have chosen are withdrawn, so that the text is the same as without; the number
+of proposals accepted is reported.
 `--kv-cache` sets the element format of the key/value cache, f16 by
 default (as in llama.cpp) or f32; the host reference of `--compare` and
 `--cpu` rounds each key and value to f16 as the device does. With Llama 3.1
