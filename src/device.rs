@@ -27,9 +27,10 @@
 //! By default the operators of a token run as the phases of one program
 //! ([`DecodeSchedule::Program`]), separated by device-wide barriers, rather
 //! than as one launch each ([`DecodeSchedule::Launches`]); see
-//! [`DeviceModel::set_schedule`]. In a batch the matrix-vector products, except
-//! those of routed experts, become matrix-matrix products, which read each
-//! weight once for all tokens; the other operators run for each token in turn
+//! [`DeviceModel::set_schedule`]. In a batch the matrix-vector products become
+//! matrix-matrix products, which read each weight once for all tokens, those of
+//! a routed expert for the tokens that select it; most other operators are one
+//! phase for all tokens, whereas attention runs for each token in turn
 //! ([`DeviceModel::evaluate_batch`]).
 //!
 //! # Precision

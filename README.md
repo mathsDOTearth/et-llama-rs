@@ -192,7 +192,8 @@ default reduces attention from 1.56M to 0.82M cycles per token, and the
 token from 12.46M to 11.71M cycles (45.9 tokens/s against 43.0).
 `--prompt-batch` sets how many tokens of the prompt are evaluated in one step
 (default 32, at most 128), for which each weight is read from memory once,
-except those of routed experts; 1 evaluates them one at a time. With
+those of a routed expert for all the tokens of the batch that select it; 1
+evaluates them one at a time. With
 `--compare` the logits of the last step of the prompt are compared.
 `--kv-cache` sets the element format of the key/value cache, f16 by
 default (as in llama.cpp) or f32; the host reference of `--compare` and

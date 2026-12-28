@@ -92,27 +92,27 @@ recorded) with the same GGUF files on 2026-12-23:
 llama.cpp b8cf501 by `llama-bench` with a prompt of 128 tokens, 64 generated
 tokens and 3 repetitions; et-llama with 64 generated tokens, on Qwen2.5 at
 edee223 with a prompt of 4 tokens and on Qwen3.5 at bff18c2 with one of 22.
+The prompt rates of et-llama are those of milestone 8 (b258aab), over prompts
+of 514 and 529 tokens in batches of 64.
 Rates in tokens/s:
 
 | Same file, same device | Generation | Prompt |
 |------------------------|------------|--------|
 | Qwen2.5 0.5B Q8_0, llama.cpp, combined kernel off | 16.43 | 139.33 |
-| Qwen2.5 0.5B Q8_0, et-llama                       | 83.0  | not batched |
+| Qwen2.5 0.5B Q8_0, et-llama                       | 83.0  | 578.6 |
 | Qwen3.5 0.8B Q8_0, llama.cpp, combined kernel off | 9.42  | 98.03  |
 | Qwen3.5 0.8B Q8_0, llama.cpp, combined kernel on  | pending | 81.43 |
-| Qwen3.5 0.8B Q8_0, et-llama                       | 59.5  | 75.9, not batched |
+| Qwen3.5 0.8B Q8_0, et-llama                       | 59.5  | 487.1 |
 
 1. Generation is 5.1 times (Qwen2.5 0.5B) and 6.3 times (Qwen3.5 0.8B) as
    fast as that of llama.cpp with its combined kernel off. The measurements
    with it on are outstanding.
-2. Prompt processing is slower than that of llama.cpp: et-llama evaluates a
-   prompt at about its generation rate, against 139 tokens/s.
+2. Prompt processing is 4.2 times (Qwen2.5 0.5B) and 5.0 times (Qwen3.5
+   0.8B) as fast, since the batches of milestone 8; the prompts differ in
+   text and length. One token at a time it was slower than that of llama.cpp
+   for both models.
 3. The prompt rate of llama.cpp on Qwen3.5 0.8B is more than twice the
-   published 43.7. While et-llama evaluates one token at a time, the DRAM
-   rate limits it to about 72 tokens/s with logits and about 100 without
-   them, as for all but the last token of a prompt. Milestone 5 therefore
-   exceeds llama.cpp in generation only; prompts require the batches of
-   milestone 8.
+   published 43.7.
 
 - [ ] Both programmes measured on aifoundry3 with the same GGUF files, with
       the revision of llama.cpp recorded. Outstanding: the combined kernel
@@ -1284,8 +1284,8 @@ argument from the outset, with one the only value supported at first.
       than the matrix-vector products; the roadmap of et-rs has the figures.
 - [x] Evaluation of a prompt in batches (`DeviceModel::evaluate_batch`,
       `--prompt-batch`, 32 tokens by default). The products of the model and
-      SwiGLU are computed for the batch, the other operators, among them the
-      routed experts, once per token. A batch ends where the state is to be
+      SwiGLU were at first computed for the batch, the other operators once
+      per token. A batch ends where the state is to be
       saved. Small models of the structure of Qwen3.5, Qwen3.6 and Qwen 4 with
       pseudo-random weights agree with the host reference in the emulator of
       the SDK, in batches of 1, 3, 5 and 16 tokens and after the restoration of
@@ -1317,10 +1317,38 @@ argument from the outset, with one the only value supported at first.
       and the normalisations, rotation, router, stream operators, short
       convolution and gates, each in one phase for all the tokens of a batch
       (`BatchOperator` of et-llm, unreleased, 2026-12-28). The emulator tests
-      above pass with them. Not yet measured on hardware: the rates and shares
-      above precede them.
-- [ ] The products of routed experts over a batch, in which each token has its
-      own experts, so that they benefit less than the other weights.
+      above pass with them, as do the device tests on aifoundry3 (2026-12-28,
+      b258aab with et-rs 9e2cb52), where the same prompts are evaluated at
+      (tokens/s):
+
+      | Model             | 1     | 32    | 64    |
+      |-------------------|-------|-------|-------|
+      | Qwen2.5 0.5B Q8_0 | 102.0 | 504.8 | 578.6 |
+      | Qwen3.5 0.8B Q8_0 | 77.3  | 438.9 | 487.1 |
+      | Qwen 4 Q4_K_M     | 14.4  | 69.2  | 74.1  |
+
+      At 32 tokens the largest shares of the phase cycles are now attention
+      (43 %) and the matrix-matrix products (29 %) for Qwen2.5; those products
+      (32 %), attention (20 %) and the delta rule (19 %) for Qwen3.5; and the
+      routed experts (49 %) and the matrix-matrix products (24 %) for Qwen 4.
+- [x] The products of routed experts over a batch, grouped by expert
+      (`ROUTED_MATMUL` of et-llm, unreleased, 2026-12-28): the weights of an
+      expert are read once for all the tokens that select it. The gain depends
+      on how many tokens share an expert. Measured with the host reference of
+      Qwen 4 on a prose prompt of 392 tokens and a code prompt of 272, as the
+      mean over the 40 layers, each token selecting 8 of 256 experts:
+
+      | Tokens in a batch | Distinct experts | Uses of each |
+      |-------------------|------------------|--------------|
+      | 8                 | 32               | 2.0          |
+      | 16                | 47               | 2.7          |
+      | 32                | 69               | 3.7          |
+      | 64                | 96               | 5.3          |
+      | 128               | 121 to 130       | 8.2          |
+
+      Independent uniform selection would give 1.6 uses at 32 tokens. The
+      emulator tests above pass with the operator. Not yet measured on
+      hardware: about 100 tokens/s are expected of Qwen 4 at 32 tokens.
 - [ ] Afterwards, speculative decoding with the multi-token prediction module
       of Qwen 4, which verifies several tokens in one such batch and is the
       one means of exceeding the bandwidth ceilings above. A rejected token
