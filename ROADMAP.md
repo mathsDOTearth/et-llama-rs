@@ -1327,6 +1327,11 @@ argument from the outset, with one the only value supported at first.
       | Qwen3.5 0.8B Q8_0 | 128   | 680.7    | 1.17 M       | -      |
       | Qwen 4 Q4_K_M     | 64    | 93.8     | 8.32 M       | 8.71 M |
       | Qwen 4 Q4_K_M     | 128   | 126.4    | 7.61 M       | 8.03 M |
+
+      With e7d6c8c and et-rs 9431c0d (2026-12-28) the rates at 64 and 128
+      tokens are 949.0 and 1337.3 for Qwen2.5, 616.5 and 664.6 for Qwen3.5 (at
+      a clock of about 640 MHz), and 97.5 and 128.7 for Qwen 4, whose phase
+      cycles are 8.03 and 7.56 M.
 - [x] The recurrence of Gated DeltaNet over a batch, sequential in its state,
       and the normalisations, rotation, router, stream operators, short
       convolution and gates, each in one phase for all the tokens of a batch
@@ -1397,9 +1402,34 @@ argument from the outset, with one the only value supported at first.
         second and third: 74, 51 and 26 % for prose, 98, 93 and 79 % for code (of 94
         drafts each).
       - The emulator tests compare proposals, trials, withdrawals and saved
-        states with the host reference. The rate on hardware is to be measured;
-        the number of proposals that is best depends on the cost of a step of 2
-        to 4 tokens relative to one, in which the routed experts gain least.
+        states with the host reference. The device tests do not load the layer.
+      - Measured on aifoundry3 (2026-12-28, e7d6c8c with et-rs 9431c0d) over 128
+        generated tokens of Qwen 4 Q4_K_M. The text is the same for every number
+        of proposals, and with one proposal 16 of 16 choices agree with the host
+        reference (largest logit difference 0.0007). The cycles are those of the
+        launches less an estimate of those of the prompt:
+
+        | Text  | Proposals | Tokens/s | Accepted | Steps | Cycles per token | Cycles per step |
+        |-------|-----------|----------|----------|-------|------------------|-----------------|
+        | prose | 0         | 13.0     | -        | 127   | 55.2 M           | 55.2 M          |
+        | prose | 1         | 14.5     | 70.3 %   | 75    | 47.2 M           | 79.9 M          |
+        | prose | 2         | 14.9     | 57.6 %   | 59    | 47.0 M           | 101.1 M         |
+        | prose | 3         | 13.4     | 41.2 %   | 57    | 51.4 M           | 114.6 M         |
+        | code  | 0         | 13.3     | -        | 127   | 56.0 M           | 56.0 M          |
+        | code  | 1         | 16.5     | 89.6 %   | 67    | 45.2 M           | 85.7 M          |
+        | code  | 2         | 17.6     | 79.6 %   | 49    | 40.9 M           | 106.1 M         |
+        | code  | 3         | 19.1     | 71.1 %   | 41    | 38.7 M           | 119.9 M         |
+
+      - The gain in cycles is at most 1.18 for prose and 1.45 for code, below
+        the 1.4 and 1.55 estimated at one proposal: a step of two tokens costs
+        1.4 to 1.5 times one of a single token. Per step of two, the products of
+        the routed experts take about twice the cycles of one token, although
+        two tokens share some experts; and each proposal reads the output matrix
+        (540 MB, about 6 M cycles) once more.
+      - Remaining: fewer proposals where the layer is uncertain, since the best
+        number differs between prose and code; a smaller format of the output
+        matrix for the proposals, which affects their acceptance but not the
+        text; and products of routed experts for 2 to 4 tokens.
 
 ### 9. Application
 
