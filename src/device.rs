@@ -1664,7 +1664,8 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
     /// Evaluates `tokens` at the next positions, in steps of
     /// [`batch_length`](Self::batch_length) tokens. The outcome is that of
     /// [`evaluate`](Self::evaluate) for each of them, but for rounding: the
-    /// products of a batch sum their terms in another order.
+    /// products and the RMS normalisations of a batch sum their terms in another
+    /// order.
     ///
     /// The phases of steps of several tokens are not part of
     /// [`phase_profile`](Self::phase_profile).

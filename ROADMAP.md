@@ -1313,10 +1313,14 @@ argument from the outset, with one the only value supported at first.
       existing cache (`seq_q < seq_kv`), for multi-turn conversations and
       chunked prompts. The current kernel requires `seq_q == seq_kv` under
       causal masking.
-- [ ] The recurrence of Gated DeltaNet over a batch: sequential in its
-      state, which is loaded and stored once per batch.
-- [ ] Routing over a batch, in which each token has its own experts, so that
-      the experts benefit less than the other weights.
+- [x] The recurrence of Gated DeltaNet over a batch, sequential in its state,
+      and the normalisations, rotation, router, stream operators, short
+      convolution and gates, each in one phase for all the tokens of a batch
+      (`BatchOperator` of et-llm, unreleased, 2026-12-28). The emulator tests
+      above pass with them. Not yet measured on hardware: the rates and shares
+      above precede them.
+- [ ] The products of routed experts over a batch, in which each token has its
+      own experts, so that they benefit less than the other weights.
 - [ ] Afterwards, speculative decoding with the multi-token prediction module
       of Qwen 4, which verifies several tokens in one such batch and is the
       one means of exceeding the bandwidth ceilings above. A rejected token
