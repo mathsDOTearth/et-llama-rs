@@ -971,10 +971,12 @@ struct PhaseGroup {
 /// programs grouped by operator and matrix shape, in order of first
 /// appearance in the program, and for each matrix-vector product the bytes
 /// of weights read per cycle.
-fn report_phase_profile(phases: &[StepPhaseTotal], tokens: usize) {
-    if tokens == 0 || phases.is_empty() {
+fn report_phase_profile(phases: &[StepPhaseTotal]) {
+    // Every step of one token runs the first phase of the program.
+    let steps = phases.iter().map(|entry| entry.total.phases).max();
+    let Some(steps) = steps.filter(|&steps| steps > 0) else {
         return;
-    }
+    };
     let mut groups: Vec<PhaseGroup> = Vec::new();
     for entry in phases.iter().filter(|entry| entry.total.phases > 0) {
         match groups
@@ -994,15 +996,16 @@ fn report_phase_profile(phases: &[StepPhaseTotal], tokens: usize) {
             }),
         }
     }
-    let per_token = |value: u64| value as f64 / tokens as f64;
+    let per_token = |value: u64| value as f64 / steps as f64;
     let total_cycles = groups
         .iter()
         .map(|group| group.total.cycles)
         .sum::<u64>()
         .max(1);
     eprintln!(
-        "device: {:.0} phase cycles per token by operator and matrix ({} phases per \
-         program), each phase including the barrier that follows it",
+        "device: {:.0} phase cycles per token by operator and matrix in the {steps} \
+         steps of one token ({} phases per program), each phase including the barrier that \
+         follows it",
         per_token(total_cycles),
         phases.len()
     );
@@ -1323,7 +1326,6 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
                 &device_model
                     .phase_profile()
                     .map_err(|error| error.to_string())?,
-                device_model.position(),
             );
         }
     }

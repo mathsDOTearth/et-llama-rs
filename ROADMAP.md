@@ -1290,9 +1290,25 @@ argument from the outset, with one the only value supported at first.
       pseudo-random weights agree with the host reference in the emulator of
       the SDK, in batches of 1, 3, 5 and 16 tokens and after the restoration of
       a saved state, on one shire and on two (feature `emu`,
-      `device::tests::emulator`). To follow: the rate on hardware. From the profiles above, the operators that remain once
-      per token bound the gain: about 1.3 of 6.1 M cycles per token for Qwen2.5
-      0.5B, 2 of 10 M for Qwen3.5 0.8B and 20 to 25 of 56 M for Qwen 4.
+      `device::tests::emulator`). On aifoundry3 (2026-12-28, 306353a with et-rs
+      02ff89e) the device tests pass for Qwen2.5 0.5B, Qwen3.5 0.8B, Qwen3.6
+      and Qwen 4, and the first 2500 bytes of LICENSE are evaluated, with the
+      same 16 tokens generated for every batch length, at (tokens/s):
+
+      | Model             | Prompt | 1     | 16    | 32    | 64    |
+      |-------------------|--------|-------|-------|-------|-------|
+      | Qwen2.5 0.5B Q8_0 | 514    | 100.5 | 341.9 | 379.0 | 398.5 |
+      | Qwen3.5 0.8B Q8_0 | 529    | 76.2  | 261.1 | 287.0 | 306.1 |
+      | Qwen 4 Q4_K_M     | 529    | 14.4  | -     | 42.8  | 44.5  |
+
+      The ET backend of llama.cpp evaluates prompts of the first two at 139.3
+      and 98.0 tokens/s (llama-bench, another prompt). At 32 tokens the
+      operators that still run once per token dominate, as shares of all phase
+      cycles, which include 15 steps of generation: attention 38 % and
+      ROPE_APPEND 20 % for Qwen2.5; the delta rule 30 %, attention 13 % and
+      RMS_NORM 11 % for Qwen3.5; the routed experts 31 %, the delta rule 13 %,
+      STREAM_NORM 10 % and the router 8 % for Qwen 4. The matrix-matrix
+      products take 25, 22 and 16 %.
 - [ ] Prefill attention with a causal offset: new queries appended after an
       existing cache (`seq_q < seq_kv`), for multi-turn conversations and
       chunked prompts. The current kernel requires `seq_q == seq_kv` under
