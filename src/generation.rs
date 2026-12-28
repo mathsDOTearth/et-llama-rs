@@ -24,7 +24,7 @@ use crate::tokeniser::{TokenId, Tokeniser, Utf8Stream};
 /// A failure of a sequence, of a template or of a conversation.
 pub type GenerationError = Box<dyn Error>;
 
-/// A sequence evaluated one token at a time.
+/// A sequence evaluated one token, or one batch of tokens, at a time.
 pub trait Sequence {
     /// Evaluates `token` at the next position.
     fn evaluate(&mut self, token: TokenId) -> Result<(), GenerationError>;
@@ -32,6 +32,27 @@ pub trait Sequence {
     /// Evaluates `token` at the next position and returns the logits that
     /// predict the following token.
     fn evaluate_with_logits(&mut self, token: TokenId) -> Result<&[f32], GenerationError>;
+
+    /// The number of tokens of a prompt that are best evaluated together.
+    fn batch_length(&self) -> usize {
+        1
+    }
+
+    /// Evaluates `tokens` at the next positions.
+    fn evaluate_batch(&mut self, tokens: &[TokenId]) -> Result<(), GenerationError> {
+        tokens.iter().try_for_each(|&token| self.evaluate(token))
+    }
+
+    /// Evaluates `tokens` at the next positions and returns the logits that
+    /// predict the token after the last. Panics if there are none.
+    fn evaluate_batch_with_logits(
+        &mut self,
+        tokens: &[TokenId],
+    ) -> Result<&[f32], GenerationError> {
+        let (&last, earlier) = tokens.split_last().expect("logits follow a token");
+        self.evaluate_batch(earlier)?;
+        self.evaluate_with_logits(last)
+    }
 
     /// Number of positions evaluated since the sequence began.
     fn position(&self) -> usize;
@@ -98,6 +119,21 @@ impl<Tr: Transport> Sequence for DeviceModel<'_, Tr> {
         Ok(DeviceModel::evaluate_with_logits(self, token)?)
     }
 
+    fn batch_length(&self) -> usize {
+        DeviceModel::batch_length(self)
+    }
+
+    fn evaluate_batch(&mut self, tokens: &[TokenId]) -> Result<(), GenerationError> {
+        Ok(DeviceModel::evaluate_batch(self, tokens)?)
+    }
+
+    fn evaluate_batch_with_logits(
+        &mut self,
+        tokens: &[TokenId],
+    ) -> Result<&[f32], GenerationError> {
+        Ok(DeviceModel::evaluate_batch_with_logits(self, tokens)?)
+    }
+
     fn position(&self) -> usize {
         DeviceModel::position(self)
     }
@@ -127,7 +163,7 @@ impl<Tr: Transport> Sequence for DeviceModel<'_, Tr> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Progress<'a> {
     /// `evaluated` of the `total` prompt tokens have been evaluated, in the
-    /// time `elapsed`. Not reported for the last token.
+    /// time `elapsed`. Reported after each batch but the last.
     Prompt {
         evaluated: usize,
         total: usize,
@@ -235,9 +271,9 @@ fn generate_and_save(
     report: &mut Report<'_>,
 ) -> Result<Generation, GenerationError> {
     let prompt_start = Instant::now();
-    let (last_prompt_token, earlier_prompt_tokens) = prompt_tokens
-        .split_last()
-        .ok_or("the prompt contains no tokens")?;
+    if prompt_tokens.is_empty() {
+        return Err("the prompt contains no tokens".into());
+    }
     let interrupted_after = |prompt_tokens| Generation {
         prompt_tokens,
         cached_tokens: 0,
@@ -247,27 +283,35 @@ fn generate_and_save(
         generation_time: Duration::ZERO,
         stop_reason: StopReason::Interrupted,
     };
-    for (index, &token) in earlier_prompt_tokens.iter().enumerate() {
-        if save_before == Some(index) {
+    let batch_length = sequence.batch_length();
+    let mut start = 0;
+    let last_batch = loop {
+        // A batch ends where the state is to be saved.
+        let end = match save_before {
+            Some(index) if index > start => index.min(start + batch_length),
+            _ => start + batch_length,
+        };
+        if save_before == Some(start) {
             sequence.save()?;
         }
-        sequence.evaluate(token)?;
+        if end >= prompt_tokens.len() {
+            break &prompt_tokens[start..];
+        }
+        sequence.evaluate_batch(&prompt_tokens[start..end])?;
+        start = end;
         let progress = Progress::Prompt {
-            evaluated: index + 1,
+            evaluated: end,
             total: prompt_tokens.len(),
             elapsed: prompt_start.elapsed(),
         };
         if report(progress).is_break() {
-            return Ok(interrupted_after(index + 1));
+            return Ok(interrupted_after(end));
         }
-    }
-    if save_before == Some(earlier_prompt_tokens.len()) {
-        sequence.save()?;
-    }
+    };
     for &token in prompt_tokens {
         sampler.accept(token);
     }
-    let mut next_token = sampler.sample(sequence.evaluate_with_logits(*last_prompt_token)?);
+    let mut next_token = sampler.sample(sequence.evaluate_batch_with_logits(last_batch)?);
     let prompt_time = prompt_start.elapsed();
     if report(Progress::PromptEvaluated).is_break() {
         return Ok(interrupted_after(prompt_tokens.len()));
@@ -610,6 +654,9 @@ pub(crate) mod tests {
         resets: usize,
         saved: Option<usize>,
         fails: bool,
+        batch_length: usize,
+        /// The number of tokens of each batch evaluated.
+        batches: Vec<usize>,
         /// Time taken by each evaluation.
         pub(crate) delay: Duration,
         logits: Vec<f32>,
@@ -625,6 +672,8 @@ pub(crate) mod tests {
                 resets: 0,
                 saved: None,
                 fails: false,
+                batch_length: 1,
+                batches: Vec::new(),
                 delay: Duration::ZERO,
                 logits: Vec::new(),
             }
@@ -648,6 +697,15 @@ pub(crate) mod tests {
             self.logits[self.script[self.predicted] as usize] = 1.0;
             self.predicted += 1;
             Ok(&self.logits)
+        }
+
+        fn batch_length(&self) -> usize {
+            self.batch_length
+        }
+
+        fn evaluate_batch(&mut self, tokens: &[TokenId]) -> Result<(), GenerationError> {
+            self.batches.push(tokens.len());
+            tokens.iter().try_for_each(|&token| self.evaluate(token))
         }
 
         fn position(&self) -> usize {
@@ -702,6 +760,47 @@ pub(crate) mod tests {
         )
         .unwrap();
         (generation, text)
+    }
+
+    /// Batches end where the state is saved, and the last one gives the logits.
+    #[test]
+    fn evaluates_a_prompt_in_batches() {
+        let prompt = [0, 1, 0, 1, 0, 1, 0];
+        for (save_before, batches, reports) in [
+            (None, vec![3, 3, 0], vec![3, 6]),
+            (Some(0), vec![3, 3, 0], vec![3, 6]),
+            (Some(4), vec![3, 1, 2], vec![3, 4]),
+            (Some(6), vec![3, 3, 0], vec![3, 6]),
+        ] {
+            let mut sequence = Scripted::new(&[END], 9);
+            sequence.batch_length = 3;
+            let mut evaluated = Vec::new();
+            generate_and_save(
+                &mut sequence,
+                &tokeniser(),
+                &prompt,
+                save_before,
+                4,
+                true,
+                &mut greedy(),
+                &mut |progress| {
+                    if let Progress::Prompt {
+                        evaluated: count, ..
+                    } = progress
+                    {
+                        evaluated.push(count);
+                    }
+                    ControlFlow::Continue(())
+                },
+            )
+            .unwrap();
+            // The default evaluation of the last batch passes all but its
+            // last token as a batch.
+            assert_eq!(sequence.batches, batches);
+            assert_eq!(evaluated, reports);
+            assert_eq!(sequence.evaluated, prompt);
+            assert_eq!(sequence.saved, save_before);
+        }
     }
 
     #[test]

@@ -118,10 +118,17 @@ device options:
                       prefetch the keys and values of each attention into
                       L2 this many bytes ahead of the key loads (default:
                       512; 0 disables the prefetch)
+  --prompt-batch <tokens>
+                      evaluate the prompt in steps of this many tokens, from
+                      1 to 128 (default: 32), which share each reading of
+                      the weights; --compare compares the logits of the last
+                      step only
   --phase-profile     record the cycles of each phase of the token programs
                       and report them by operator and matrix shape, with
                       the bytes per cycle of each matrix-vector product
-                      (not with --launches)
+                      (not with --launches); steps of several tokens are not
+                      recorded, so that --prompt-batch 1 is needed to include
+                      the prompt
   --matvec-split <rows>x<cols>=<split>
                       divide the columns of every rows x cols matrix-vector
                       product as <split> gives, in place of et-llm's policy:
@@ -170,6 +177,10 @@ const DEFAULT_PREFETCH_LEAD_BYTES: u32 = 512;
 /// without prefetch; 2048 bytes 0.941.
 const DEFAULT_ATTENTION_PREFETCH_LEAD_BYTES: u32 = 512;
 
+/// Number of prompt tokens evaluated in one step when `--prompt-batch` is
+/// absent.
+const DEFAULT_PROMPT_BATCH: usize = 32;
+
 /// Environment variable naming the decode-rs image when `--kernel` is absent.
 const KERNEL_VARIABLE: &str = "ET_LLAMA_DECODE_KERNEL";
 
@@ -204,6 +215,7 @@ pub struct GenerateOptions {
     launches: bool,
     prefetch_lead_bytes: Option<u32>,
     attention_prefetch_lead_bytes: Option<u32>,
+    prompt_batch: Option<usize>,
     phase_profile: bool,
     matvec_splits: Vec<(u32, u32, MatvecSplitPolicy)>,
     prompt: String,
@@ -278,6 +290,7 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
         launches: false,
         prefetch_lead_bytes: None,
         attention_prefetch_lead_bytes: None,
+        prompt_batch: None,
         phase_profile: false,
         matvec_splits: Vec::new(),
         prompt: String::new(),
@@ -328,6 +341,13 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
                     "--attention-prefetch-lead",
                     remaining.next(),
                     "a number of bytes",
+                )?);
+            }
+            "--prompt-batch" => {
+                options.prompt_batch = Some(parse_number(
+                    "--prompt-batch",
+                    remaining.next(),
+                    "a number of tokens",
                 )?);
             }
             "--phase-profile" => options.phase_profile = true,
@@ -454,6 +474,7 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
             || options.launches
             || options.prefetch_lead_bytes.is_some()
             || options.attention_prefetch_lead_bytes.is_some()
+            || options.prompt_batch.is_some()
             || options.phase_profile
             || !options.matvec_splits.is_empty()
             || options.kernel_path.is_some()
@@ -461,7 +482,7 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
         {
             return Err(
                 "--compare, --launches, --prefetch-lead, --attention-prefetch-lead, \
-                 --phase-profile, --matvec-split, --kernel and --shires apply to the device, \
+                 --prompt-batch, --phase-profile, --matvec-split, --kernel and --shires apply to the device, \
                  not --cpu"
                     .into(),
             );
@@ -589,6 +610,23 @@ impl<Tr: Transport> Sequence for Lockstep<'_, Tr> {
         let position = self.device.position();
         let device = Sequence::evaluate_with_logits(&mut self.device, token)?;
         let host = Sequence::evaluate_with_logits(&mut self.host, token)?;
+        self.comparison.record(position, device, host);
+        Ok(device)
+    }
+
+    fn batch_length(&self) -> usize {
+        self.device.batch_length()
+    }
+
+    fn evaluate_batch(&mut self, tokens: &[u32]) -> Result<(), GenerationError> {
+        self.device.evaluate_batch(tokens)?;
+        Sequence::evaluate_batch(&mut self.host, tokens)
+    }
+
+    fn evaluate_batch_with_logits(&mut self, tokens: &[u32]) -> Result<&[f32], GenerationError> {
+        let position = self.device.position() + tokens.len() - 1;
+        let device = self.device.evaluate_batch_with_logits(tokens)?;
+        let host = Sequence::evaluate_batch_with_logits(&mut self.host, tokens)?;
         self.comparison.record(position, device, host);
         Ok(device)
     }
@@ -1164,9 +1202,16 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         .and_then(|properties| properties.minion_boot_freq);
 
     let upload_start = Instant::now();
-    let mut device_model =
-        DeviceModel::upload(&model, &device, &kernel, n_shires, capacity, storage)
-            .map_err(|error| error.to_string())?;
+    let mut device_model = DeviceModel::upload(
+        &model,
+        &device,
+        &kernel,
+        n_shires,
+        capacity,
+        storage,
+        options.prompt_batch.unwrap_or(DEFAULT_PROMPT_BATCH),
+    )
+    .map_err(|error| error.to_string())?;
     if options.launches {
         device_model.set_schedule(DecodeSchedule::Launches);
     }
@@ -1184,7 +1229,7 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         "uploaded {:.1} MB of weights ({:.1} MB quantised, the rest in f16 and f32) and \
          allocated {:.1} MB of {:?} cache and {:.1} MB of recurrent state on \
          device {} ({n_shires} shires) in {:.2} s; {:?} schedule, prefetch \
-         lead {} bytes (matrix-vector), {} bytes (attention)",
+         lead {} bytes (matrix-vector), {} bytes (attention); prompt batches of {} tokens",
         device_model.weight_bytes() as f64 / 1.0e6,
         device_model.quantised_bytes() as f64 / 1.0e6,
         device_model.cache_bytes() as f64 / 1.0e6,
@@ -1194,7 +1239,8 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         upload_start.elapsed().as_secs_f64(),
         device_model.schedule(),
         device_model.matvec_prefetch_lead_bytes(),
-        device_model.attention_prefetch_lead_bytes()
+        device_model.attention_prefetch_lead_bytes(),
+        device_model.batch_length()
     );
     if device_model.indexer_state_bytes() > 0 {
         eprintln!(

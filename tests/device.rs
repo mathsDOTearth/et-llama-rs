@@ -92,6 +92,9 @@ struct Configuration {
     schedules: &'static [DecodeSchedule],
 }
 
+/// Tokens of one step of the evaluation in batches.
+const PROMPT_BATCH: usize = 32;
+
 const QUANTISED: Configuration = Configuration {
     storage: MatrixStorage::QuantisedWherePossible,
     cache_format: KvCacheFormat::F32,
@@ -265,9 +268,16 @@ fn device_agrees_with_reference(
         }
         let prompt = tokeniser.encode(continuation.prompt, true, false);
         let capacity = prompt.len() + generate_count;
-        let mut on_device =
-            DeviceModel::upload(&model, &device, &kernel, n_shires, capacity, storage)
-                .expect("upload");
+        let mut on_device = DeviceModel::upload(
+            &model,
+            &device,
+            &kernel,
+            n_shires,
+            capacity,
+            storage,
+            PROMPT_BATCH,
+        )
+        .expect("upload");
         eprintln!(
             "{storage:?}, {cache_format:?} cache: {} of {} weight bytes quantised, {} cache bytes, \
              {} recurrent-state bytes",
@@ -297,7 +307,68 @@ fn device_agrees_with_reference(
             schedules,
         );
         check_saved_state(&mut on_device, &prompt);
+        check_batches(&model, &mut on_device, &prompt);
     }
+}
+
+/// Evaluates `prompt` on `on_device` in batches: the logits that follow must
+/// agree with those of the host reference, and be repeated exactly from a
+/// state saved between two batches.
+fn check_batches<Tr: et_soc1::transport::Transport>(
+    model: &ReferenceModel,
+    on_device: &mut DeviceModel<'_, Tr>,
+    prompt: &[TokenId],
+) {
+    let (last, earlier) = prompt.split_last().unwrap();
+    let mut on_host = model.session(prompt.len());
+    for &token in earlier {
+        on_host.evaluate(token).unwrap();
+    }
+    let host_logits = on_host.evaluate_with_logits(*last).unwrap();
+
+    on_device.set_schedule(DecodeSchedule::Program);
+    let mut timed = |batch_length: usize| {
+        on_device.reset();
+        let start = std::time::Instant::now();
+        let mut batches = prompt.chunks(batch_length).peekable();
+        while let Some(batch) = batches.next() {
+            if batches.peek().is_none() {
+                let logits = on_device.evaluate_batch_with_logits(batch).unwrap();
+                return (logits.to_vec(), start.elapsed());
+            }
+            on_device.evaluate_batch(batch).unwrap();
+        }
+        unreachable!("the prompt is not empty")
+    };
+    let (_, single_time) = timed(1);
+    let (device_logits, batch_time) = timed(PROMPT_BATCH);
+    let difference = device_logits
+        .iter()
+        .zip(host_logits)
+        .map(|(device, host)| (device - host).abs())
+        .fold(
+            0.0_f32,
+            |largest, x| if x.is_nan() { x } else { largest.max(x) },
+        );
+    eprintln!(
+        "batches of {PROMPT_BATCH}: {} tokens in {batch_time:?}, one at a time in \
+         {single_time:?}; largest logit difference {difference:.4}",
+        prompt.len()
+    );
+    assert_eq!(greedy(&device_logits), greedy(host_logits));
+    assert!(difference.is_finite());
+
+    let (beginning, remainder) = prompt.split_at(prompt.len() / 2);
+    on_device.reset();
+    on_device.evaluate_batch(beginning).unwrap();
+    on_device.save().unwrap();
+    let first = on_device
+        .evaluate_batch_with_logits(remainder)
+        .unwrap()
+        .to_vec();
+    on_device.restore().unwrap();
+    let second = on_device.evaluate_batch_with_logits(remainder).unwrap();
+    assert!(first == second, "the logits differ after the restoration");
 }
 
 /// Evaluates `prompt` on `on_device`, and its latter part again from a state

@@ -116,6 +116,7 @@ et-llama generate <model.gguf> [--prompt <text>] [--tokens <count>]
                                [--shires <count>] [--compare]
                                [--launches] [--prefetch-lead <bytes>]
                                [--attention-prefetch-lead <bytes>]
+                               [--prompt-batch <tokens>]
                                [--kv-cache <f16|f32>] [--f16-weights]
                                [--cpu [--f16-weights]]
 ```
@@ -189,6 +190,10 @@ attention request its keys and values into L2 that many bytes ahead of
 its key loads (default 512; 0 disables it). With Qwen2.5 1.5B Q4_K_M the
 default reduces attention from 1.56M to 0.82M cycles per token, and the
 token from 12.46M to 11.71M cycles (45.9 tokens/s against 43.0).
+`--prompt-batch` sets how many tokens of the prompt are evaluated in one step
+(default 32, at most 128), for which each weight is read from memory once,
+except those of routed experts; 1 evaluates them one at a time. With
+`--compare` the logits of the last step of the prompt are compared.
 `--kv-cache` sets the element format of the key/value cache, f16 by
 default (as in llama.cpp) or f32; the host reference of `--compare` and
 `--cpu` rounds each key and value to f16 as the device does. With Llama 3.1
@@ -306,6 +311,20 @@ ET_LLAMA_QWEN36=~/models/Qwen3.6-35B-A3B-Q4_K_M.gguf \
 ET_LLAMA_QWEN4=~/models/Qwen4-35B-A3B-Q4_K_M/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf \
 ET_LLAMA_DECODE_KERNEL=../et-rs/et-llm-k-rs/target/riscv64imac-unknown-none-elf/release/decode-rs \
     cargo test --release --test device -- --nocapture --test-threads 1
+```
+
+With the SDK installed in `/opt/et`, the feature `emu` compares small models of
+the structure of Qwen3.5, Qwen3.6 and Qwen 4, with pseudo-random weights, with
+the host reference in the software emulator, which needs no device. Each test
+takes one to two minutes, and one process holds one emulator, so that the tests
+run in sequence unless each is given a process of its own. The directory of
+`libet_emu_shim.so`, which the build of et-rs produces, must be in
+`LD_LIBRARY_PATH`. `ET_LLAMA_EMULATED_SHIRES` sets the number of shires (default
+1):
+
+```bash
+ET_LLAMA_DECODE_KERNEL=../et-rs/et-llm-k-rs/target/riscv64imac-unknown-none-elf/release/decode-rs \
+    cargo test --release --features emu --lib emulator -- --test-threads 1
 ```
 
 ## Licence

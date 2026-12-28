@@ -1275,12 +1275,24 @@ correct run of Qwen 4, since it changes the rate and not the result, but the
 operators of milestones 5 to 7 should take the number of tokens as an
 argument from the outset, with one the only value supported at first.
 
-- [ ] Matrix-matrix products on the tensor unit, with the quantised weights
+- [x] Matrix-matrix products on the tensor unit, with the quantised weights
       converted once per batch. The operator is in et-llm (unreleased,
       `DecodeLauncher::matmul`), for up to 128 tokens and every weight format;
       it uses TensorFMA32 rather than FMA16A32 or IMA8A32, which keeps the
-      activations in f32. Verified in the emulator of the SDK (2026-12-28).
-      To follow: its rate on hardware, and its use by the decoder.
+      activations in f32. On aifoundry3 (2026-12-28, et-rs 3e848d3) the
+      products for 32 tokens take 10.1 to 19.5 times fewer cycles per token
+      than the matrix-vector products; the roadmap of et-rs has the figures.
+- [x] Evaluation of a prompt in batches (`DeviceModel::evaluate_batch`,
+      `--prompt-batch`, 32 tokens by default). The products of the model and
+      SwiGLU are computed for the batch, the other operators, among them the
+      routed experts, once per token. A batch ends where the state is to be
+      saved. Small models of the structure of Qwen3.5, Qwen3.6 and Qwen 4 with
+      pseudo-random weights agree with the host reference in the emulator of
+      the SDK, in batches of 1, 3, 5 and 16 tokens and after the restoration of
+      a saved state, on one shire and on two (feature `emu`,
+      `device::tests::emulator`). To follow: the rate on hardware. From the profiles above, the operators that remain once
+      per token bound the gain: about 1.3 of 6.1 M cycles per token for Qwen2.5
+      0.5B, 2 of 10 M for Qwen3.5 0.8B and 20 to 25 of 56 M for Qwen 4.
 - [ ] Prefill attention with a causal offset: new queries appended after an
       existing cache (`seq_q < seq_kv`), for multi-turn conversations and
       chunked prompts. The current kernel requires `seq_q == seq_kv` under

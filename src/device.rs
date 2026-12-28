@@ -1,33 +1,36 @@
-//! Token generation on the ET-SoC-1 with the single-token decoding operators
-//! of et-llm (the `decode-rs` kernel image of `et-llm-k-rs`).
+//! Token generation on the ET-SoC-1 with the decoding operators of et-llm (the
+//! `decode-rs` kernel image of `et-llm-k-rs`).
 //!
-//! [`DeviceModel::upload`] places the weights of a [`ReferenceModel`] in
-//! device DRAM, quantised matrices as stored and others converted to f16
-//! (see [`MatrixStorage`]), then evaluates one sequence a token at a
-//! time, with its key/value cache held on the device. The launches of each
-//! token are those of an [`et_llm::decoder::Decoder`]: in every layer, RMS
-//! normalisation, the token mixer, its output projection with the residual,
-//! the feed-forward normalisation, the gate/up product, SwiGLU and the down
-//! projection with the residual; then, when logits are required, the final
-//! normalisation and the output projection. The mixer of a layer is an
-//! attention (the QKV product, the head norms of models that have them, the
+//! [`DeviceModel::upload`] places the weights of a [`ReferenceModel`] in device
+//! DRAM, quantised matrices as stored and others converted to f16 (see
+//! [`MatrixStorage`]), then evaluates one sequence, a token or a batch of
+//! prompt tokens at a time, with its key/value cache held on the device. The
+//! launches of each token are those of an [`et_llm::decoder::Decoder`]: in
+//! every layer, RMS normalisation, the token mixer, its output projection with
+//! the residual, the feed-forward normalisation, the gate/up product, SwiGLU
+//! and the down projection with the residual; then, when logits are required,
+//! the final normalisation and the output projection. The mixer of a layer is
+//! an attention (the QKV product, the head norms of models that have them, the
 //! rotary embedding with the cache append, attention and, in Qwen3.5, the
 //! output gate) or a Gated DeltaNet (the projections, the short convolution,
-//! the delta rule and the output gate). In a model with mixtures of experts
-//! the router and the selection of the experts precede the gate/up products,
-//! which, like the down products, are computed for the chosen experts and the
-//! shared expert, and the outputs are added with the routing weights. In a
-//! model with hyper-connections (Qwen 4) a mixer of the residual streams
-//! takes the place of each normalisation, and one layer begins with the
-//! injection of an n-gram embedding. The embedding of each token is converted
-//! on the host and written to every residual stream, the rows of the n-gram
-//! table that the token selects are converted likewise and written beside it,
-//! and the logits are read back to the host.
+//! the delta rule and the output gate). In a model with mixtures of experts the
+//! router and the selection of the experts precede the gate/up products, which,
+//! like the down products, are computed for the chosen experts and the shared
+//! expert, and the outputs are added with the routing weights. In a model with
+//! hyper-connections (Qwen 4) a mixer of the residual streams takes the place
+//! of each normalisation, and one layer begins with the injection of an n-gram
+//! embedding. The embedding of each token is converted on the host and written
+//! to every residual stream, the rows of the n-gram table that the token
+//! selects are converted likewise and written beside it, and the logits are
+//! read back to the host.
 //!
 //! By default the operators of a token run as the phases of one program
 //! ([`DecodeSchedule::Program`]), separated by device-wide barriers, rather
 //! than as one launch each ([`DecodeSchedule::Launches`]); see
-//! [`DeviceModel::set_schedule`].
+//! [`DeviceModel::set_schedule`]. In a batch the matrix-vector products, except
+//! those of routed experts, become matrix-matrix products, which read each
+//! weight once for all tokens; the other operators run for each token in turn
+//! ([`DeviceModel::evaluate_batch`]).
 //!
 //! # Precision
 //!
@@ -86,7 +89,7 @@
 
 use std::fmt;
 
-use et_llm::abi::DECODE_BLOCK;
+use et_llm::abi::{DECODE_BLOCK, MATMUL_MAX_TOKENS};
 use et_llm::decode::{
     DecodeLauncher, DeltaRuleShape, DeviceMatrix, GateActivation, HeadShape, IndexerShape,
     LaunchProfile, MatrixArray, MatrixFormat, MatvecSplitPolicy, RopeStyle,
@@ -647,10 +650,11 @@ pub struct DeviceModel<'a, Tr: Transport> {
     /// The most recent tokens, the latest last, as far as the n-gram embedding
     /// of the next one depends on them.
     preceding_tokens: Vec<u32>,
-    /// The embedding of the current token, once for each residual stream.
+    /// The embeddings of the tokens of the current step, each once for each
+    /// residual stream.
     embedding: Vec<f32>,
-    /// The n-gram embedding of the current token; empty in a model without
-    /// one.
+    /// The n-gram embeddings of the tokens of the current step; empty in a
+    /// model without one.
     ngram_embedding: Vec<f32>,
     logits: Vec<f32>,
     /// The regions `(address, bytes)` of the state that a later token
@@ -753,8 +757,13 @@ fn feed_forward_shape(
 }
 
 /// The dimensions of `reference` on the device, with a cache of `capacity`
-/// positions, rounded up to a multiple of [`DECODE_BLOCK`].
-fn decoder_shape(reference: &ReferenceModel, capacity: usize) -> Result<DecoderShape, DeviceError> {
+/// positions, rounded up to a multiple of [`DECODE_BLOCK`], and steps of at
+/// most `batch_length` tokens.
+fn decoder_shape(
+    reference: &ReferenceModel,
+    capacity: usize,
+    batch_length: u32,
+) -> Result<DecoderShape, DeviceError> {
     let config = reference.config();
     if !config.is_device_architecture() {
         return Err(DeviceError::Unsupported(format!(
@@ -806,6 +815,10 @@ fn decoder_shape(reference: &ReferenceModel, capacity: usize) -> Result<DecoderS
                 head_length: shape.head_length as u32,
             },
             convolution_length: shape.convolution_length as u32,
+            // A multiple of the batch, so that batches in sequence from
+            // position zero do not pass the end of the ring.
+            ring_rows: (shape.convolution_length as u32 + batch_length - 1)
+                .next_multiple_of(batch_length),
             epsilon: reference.rms_norm_epsilon(),
             gate_activation: if sigmoid_gate {
                 GateActivation::Sigmoid
@@ -1253,7 +1266,9 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
     /// reference's
     /// [`cache_format`](crate::reference::ReferenceModel::cache_format).
     /// `kernel` is the loaded `decode-rs` image, whose operators run on
-    /// shires `0 .. n_shires`.
+    /// shires `0 .. n_shires`. [`evaluate_batch`](Self::evaluate_batch)
+    /// evaluates up to `batch_length` tokens in one step; the rings of Gated
+    /// DeltaNet layers, which a saved state includes, grow with it.
     ///
     /// The weights are converted on the host, in parallel; the model's
     /// [`WeightRounding`](crate::reference::WeightRounding) does not affect
@@ -1262,7 +1277,8 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
     /// # Errors
     ///
     /// [`DeviceError::Unsupported`] when the key and value lengths differ or
-    /// a dimension of the model is not a multiple of [`DECODE_BLOCK`];
+    /// a dimension of the model is not a multiple of [`DECODE_BLOCK`], or
+    /// `batch_length` is not from 1 to [`MATMUL_MAX_TOKENS`];
     /// [`DeviceError::Device`] for dimensions of the Gated DeltaNet layers,
     /// of the mixtures of experts or of the indexers that et-llm does not
     /// support, and for allocation, transfer and launch failures.
@@ -1273,8 +1289,15 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         n_shires: u32,
         capacity: usize,
         storage: MatrixStorage,
+        batch_length: usize,
     ) -> Result<Self, DeviceError> {
-        let shape = decoder_shape(reference, capacity)?;
+        if !(1..=MATMUL_MAX_TOKENS as usize).contains(&batch_length) {
+            return Err(DeviceError::Unsupported(format!(
+                "batches of {batch_length} tokens, which are not from 1 to {MATMUL_MAX_TOKENS}"
+            )));
+        }
+        let batch_length = batch_length as u32;
+        let shape = decoder_shape(reference, capacity, batch_length)?;
         let launcher = DecodeLauncher::new(device, kernel, n_shires)?;
         let layers = reference.layers();
         let rope_values = rope_table(&reference.rope().inverse_frequencies, shape.heads.context);
@@ -1376,7 +1399,7 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         launcher.evict(weight_region.addr, layout.bytes)?;
         launcher.clear_profile()?;
 
-        let mut decoder = Decoder::new(launcher, shape, placed)?;
+        let mut decoder = Decoder::with_batch_capacity(launcher, shape, placed, batch_length)?;
         decoder.set_schedule(DecodeSchedule::Program);
         Ok(Self {
             reference,
@@ -1389,8 +1412,8 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             capacity,
             position: 0,
             preceding_tokens: Vec::new(),
-            embedding: vec![0.0; shape.residual_length() as usize],
-            ngram_embedding: vec![0.0; shape.ngram.map_or(0, |ngram| ngram.input_length as usize)],
+            embedding: Vec::new(),
+            ngram_embedding: Vec::new(),
             logits: Vec::new(),
             overwritten_regions,
             saved: None,
@@ -1447,6 +1470,11 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
     /// Capacity of the key/value cache, in positions.
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// Largest number of tokens evaluated in one step.
+    pub fn batch_length(&self) -> usize {
+        self.decoder.activations().batch_capacity as usize
     }
 
     /// Starts a new sequence. Neither the cache nor the recurrent state is
@@ -1620,7 +1648,7 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
     /// launch failures, after which a model with recurrent layers must be
     /// [`reset`](Self::reset): their state may have been advanced in part.
     pub fn evaluate(&mut self, token: u32) -> Result<(), DeviceError> {
-        self.advance(token, false)
+        self.advance(&[token], false)
     }
 
     /// Evaluates `token` at the next position and returns the logits that
@@ -1630,45 +1658,101 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
     ///
     /// As [`evaluate`](Self::evaluate).
     pub fn evaluate_with_logits(&mut self, token: u32) -> Result<&[f32], DeviceError> {
-        self.advance(token, true)?;
+        self.evaluate_batch_with_logits(&[token])
+    }
+
+    /// Evaluates `tokens` at the next positions, in steps of
+    /// [`batch_length`](Self::batch_length) tokens. The outcome is that of
+    /// [`evaluate`](Self::evaluate) for each of them, but for rounding: the
+    /// products of a batch sum their terms in another order.
+    ///
+    /// The phases of steps of several tokens are not part of
+    /// [`phase_profile`](Self::phase_profile).
+    ///
+    /// # Errors
+    ///
+    /// As [`evaluate`](Self::evaluate); for a token outside the vocabulary the
+    /// steps before that of the token remain evaluated.
+    pub fn evaluate_batch(&mut self, tokens: &[u32]) -> Result<(), DeviceError> {
+        self.advance(tokens, false)
+    }
+
+    /// Evaluates `tokens`, of which there must be at least one, as
+    /// [`evaluate_batch`](Self::evaluate_batch) does, and returns the logits
+    /// that predict the token after the last.
+    ///
+    /// # Errors
+    ///
+    /// As [`evaluate_batch`](Self::evaluate_batch).
+    ///
+    /// # Panics
+    ///
+    /// If `tokens` is empty.
+    pub fn evaluate_batch_with_logits(&mut self, tokens: &[u32]) -> Result<&[f32], DeviceError> {
+        assert!(!tokens.is_empty(), "logits follow a token");
+        self.advance(tokens, true)?;
         self.logits = self.device.download(&self.decoder.activations().logits)?;
         Ok(&self.logits)
     }
 
-    /// Runs the layers for `token` at the next position and, if `logits`,
-    /// the output projection.
-    fn advance(&mut self, token: u32, logits: bool) -> Result<(), DeviceError> {
-        if self.position >= self.capacity {
+    /// Runs the layers for `tokens` at the next positions and, if `logits`,
+    /// the output projection for the last of them.
+    fn advance(&mut self, tokens: &[u32], logits: bool) -> Result<(), DeviceError> {
+        if tokens.len() > self.capacity - self.position {
             return Err(DeviceError::ContextFull(self.capacity));
         }
+        let mut steps = tokens.chunks(self.batch_length()).peekable();
+        while let Some(step) = steps.next() {
+            self.advance_step(step, logits && steps.peek().is_none())?;
+        }
+        Ok(())
+    }
+
+    /// [`advance`](Self::advance) for the tokens of one step, for which the
+    /// context has room.
+    fn advance_step(&mut self, tokens: &[u32], logits: bool) -> Result<(), DeviceError> {
         // Every residual stream begins as the embedding of the token.
         let embedding_length = self.decoder.shape().embedding_length as usize;
-        let (first_stream, _) = self.embedding.split_at_mut(embedding_length);
-        self.reference.embed(token, first_stream)?;
-        for start in (embedding_length..self.embedding.len()).step_by(embedding_length) {
-            self.embedding.copy_within(..embedding_length, start);
+        let residual_length = self.decoder.shape().residual_length() as usize;
+        self.embedding.resize(tokens.len() * residual_length, 0.0);
+        for (&token, residual) in tokens
+            .iter()
+            .zip(self.embedding.chunks_exact_mut(residual_length))
+        {
+            self.reference
+                .embed(token, &mut residual[..embedding_length])?;
+            for start in (embedding_length..residual_length).step_by(embedding_length) {
+                residual.copy_within(..embedding_length, start);
+            }
         }
         let activations = self.decoder.activations();
         self.device
             .write_buffer(&activations.residual, &self.embedding)?;
-        let ngram = self.reference.ngram();
-        if let (Some(ngram), Some(buffers)) = (ngram, &activations.ngram) {
-            ngram.embed(
-                self.reference.weights(),
-                &self.preceding_tokens,
-                token,
-                &mut self.ngram_embedding,
-            );
+        // Kept only if the step succeeds.
+        let mut preceding_tokens = self.preceding_tokens.clone();
+        if let (Some(ngram), Some(buffers)) = (self.reference.ngram(), &activations.ngram) {
+            let ngram_length = ngram.shape.embedding_length();
+            self.ngram_embedding
+                .resize(tokens.len() * ngram_length, 0.0);
+            for (&token, embedding) in tokens
+                .iter()
+                .zip(self.ngram_embedding.chunks_exact_mut(ngram_length))
+            {
+                ngram.embed(
+                    self.reference.weights(),
+                    &preceding_tokens,
+                    token,
+                    embedding,
+                );
+                ngram.shape.extend_context(&mut preceding_tokens, token);
+            }
             self.device
                 .write_buffer(&buffers.embedding, &self.ngram_embedding)?;
         }
-        self.decoder.step(self.position as u32, logits)?;
-        if let Some(ngram) = ngram {
-            ngram
-                .shape
-                .extend_context(&mut self.preceding_tokens, token);
-        }
-        self.position += 1;
+        self.decoder
+            .step_batch(self.position as u32, tokens.len() as u32, logits)?;
+        self.preceding_tokens = preceding_tokens;
+        self.position += tokens.len();
         Ok(())
     }
 }
@@ -1734,7 +1818,7 @@ mod tests {
     #[test]
     fn places_a_mixture_of_experts() {
         let model = load(experts_model()).unwrap();
-        let shape = decoder_shape(&model, 8).unwrap();
+        let shape = decoder_shape(&model, 8, 1).unwrap();
         assert_eq!(shape.feed_forward_length, 0);
         let mixture = shape.mixture.unwrap();
         assert_eq!(
@@ -1786,7 +1870,7 @@ mod tests {
             panic!("the feed-forward network is a mixture of experts");
         };
         mixture.used_count = 1;
-        match decoder_shape(&model, 8) {
+        match decoder_shape(&model, 8, 1) {
             Err(DeviceError::Unsupported(reason)) => {
                 assert!(reason.contains("differ between layers"), "{reason}");
             }
@@ -1861,7 +1945,7 @@ mod tests {
     #[test]
     fn places_a_hybrid_model() {
         let model = load(hybrid_model()).unwrap();
-        let shape = decoder_shape(&model, 20).unwrap();
+        let shape = decoder_shape(&model, 20, 1).unwrap();
         assert_eq!(shape.heads.context, 32);
         assert_eq!(shape.rotated_dimensions, 4);
         let delta_net = shape.delta_net.unwrap();
@@ -1918,7 +2002,7 @@ mod tests {
         // An embedding length of 8.
         let model = load(one_layer_model("qwen2")).unwrap();
         assert!(matches!(
-            decoder_shape(&model, 8),
+            decoder_shape(&model, 8, 1),
             Err(DeviceError::Unsupported(_))
         ));
     }
@@ -1988,9 +2072,9 @@ mod tests {
     #[test]
     fn places_the_indexer_when_it_is_effective() {
         let model = load(qwen4_model(true)).unwrap();
-        let without = decoder_shape(&model, 5).unwrap();
+        let without = decoder_shape(&model, 5, 1).unwrap();
         assert_eq!((without.heads.context, without.indexer), (16, None));
-        let shape = decoder_shape(&model, 6).unwrap();
+        let shape = decoder_shape(&model, 6, 1).unwrap();
         assert_eq!(
             shape.indexer,
             Some(IndexerShape {
@@ -2030,7 +2114,7 @@ mod tests {
     fn places_streams_and_ngram_injection() {
         for joined in [true, false] {
             let model = load(qwen4_model(joined)).unwrap();
-            let shape = decoder_shape(&model, 4).unwrap();
+            let shape = decoder_shape(&model, 4, 1).unwrap();
             let streams = StreamShape { count: 3, rank: 16 };
             assert_eq!(shape.streams, Some(streams));
             assert_eq!(shape.residual_length(), 48);
@@ -2158,7 +2242,8 @@ mod tests {
         for storage in [MatrixStorage::QuantisedWherePossible, MatrixStorage::F16] {
             device.transport().written.borrow_mut().clear();
             let mut on_device =
-                DeviceModel::upload(model, &device, &kernel, n_shires, capacity, storage).unwrap();
+                DeviceModel::upload(model, &device, &kernel, n_shires, capacity, storage, 2)
+                    .unwrap();
             let start = on_device.decoder.weights().rope_table.addr;
             let end = start + on_device.weight_bytes();
             let mut written = device.transport().written.borrow().clone();
@@ -2186,6 +2271,22 @@ mod tests {
                 }
                 assert_eq!(on_device.position(), tokens.len());
             }
+
+            // A batch is one program for each step.
+            on_device.reset();
+            on_device.set_schedule(DecodeSchedule::Program);
+            for (batch, steps) in [(&tokens[..2], 1), (&tokens[..3], 2)] {
+                on_device.reset();
+                let launches = device.transport().launches.get();
+                on_device.evaluate_batch_with_logits(batch).unwrap();
+                assert_eq!(device.transport().launches.get() - launches, steps);
+                assert_eq!(on_device.position(), batch.len());
+            }
+            let too_many = vec![0; capacity - 2];
+            assert!(matches!(
+                on_device.evaluate_batch(&too_many),
+                Err(DeviceError::ContextFull(_))
+            ));
 
             // A restored state is written where it was saved from: over the
             // recurrent state and the open keys, and nowhere else.
@@ -2299,5 +2400,163 @@ mod tests {
             Err(DeviceError::Unsupported(_))
         ));
         assert!(whole_blocks("x", 0).is_err());
+    }
+
+    /// Comparison of the device with the host reference, for small models of
+    /// each architecture with pseudo-random weights, in the emulator of the
+    /// SDK. The environment variable `ET_LLAMA_DECODE_KERNEL` names the
+    /// `decode-rs` image, and `ET_SDK_PREFIX` the SDK if it is not in
+    /// `/opt/et`. The operators run on `ET_LLAMA_EMULATED_SHIRES` shires, one
+    /// if it is absent; only several show whether the shires see what the
+    /// others have written.
+    ///
+    /// A process holds one emulator at a time: the tests run in sequence
+    /// (`--test-threads=1`) or each in a process of its own (`--exact`).
+    #[cfg(feature = "emu")]
+    mod emulator {
+        use super::*;
+        use crate::gguf::tests::parse;
+        use crate::reference::WeightRounding;
+
+        const CAPACITY: usize = 16;
+        const TOKENS: [u32; CAPACITY] = [1, 2, 9, 1, 3, 5, 14, 2, 2, 7, 11, 0, 4, 8, 1, 6];
+        /// Greatest difference of a logit, relative to the largest magnitude
+        /// of the logits of the position.
+        const TOLERANCE: f32 = 1e-5;
+
+        fn randomised_model(builder: GgufBuilder) -> ReferenceModel {
+            let mut bytes = builder.build();
+            let names: Vec<String> = parse(&bytes)
+                .unwrap()
+                .tensors
+                .iter()
+                .map(|tensor| tensor.name.clone())
+                .collect();
+            for (seed, name) in names.iter().enumerate() {
+                randomise_tensor(&mut bytes, name, seed as u64 + 1);
+            }
+            ReferenceModel::load(ModelWeights::from_bytes(&bytes))
+                .unwrap()
+                .with_weight_rounding(WeightRounding::F16)
+        }
+
+        #[track_caller]
+        fn assert_close(description: &str, device: &[f32], host: &[f32]) {
+            let magnitude = host.iter().fold(0.0_f32, |largest, x| largest.max(x.abs()));
+            assert!(magnitude > 0.0 && magnitude.is_finite(), "{description}");
+            let difference = device
+                .iter()
+                .zip(host)
+                .map(|(device, host)| (device - host).abs())
+                .fold(
+                    0.0_f32,
+                    |largest, x| if x.is_nan() { x } else { largest.max(x) },
+                );
+            eprintln!("{description}: difference {difference:.2e} of {magnitude:.2e}");
+            assert!(difference <= TOLERANCE * magnitude, "{description}");
+        }
+
+        /// Evaluation in steps of `batch_length` tokens gives the logits of the
+        /// host reference: from position zero onwards or, if `resumes`, in
+        /// batches at other positions and after a return to a saved state.
+        fn check(name: &str, builder: GgufBuilder, batch_length: usize, resumes: bool) {
+            let kernel_path = std::env::var("ET_LLAMA_DECODE_KERNEL").expect("the decode-rs image");
+            let sdk = std::env::var("ET_SDK_PREFIX").unwrap_or_else(|_| "/opt/et".to_owned());
+            let run_directory = std::env::temp_dir().join(format!("sysemu-{}", std::process::id()));
+            std::fs::create_dir_all(&run_directory).unwrap();
+            let device = Device::open_emulator(sdk, &run_directory).unwrap();
+            let kernel = device
+                .load_kernel(&std::fs::read(kernel_path).unwrap())
+                .unwrap();
+            let model = randomised_model(builder);
+            let mut on_host = model.session(CAPACITY);
+            let expected: Vec<Vec<f32>> = TOKENS
+                .iter()
+                .map(|&token| on_host.evaluate_with_logits(token).unwrap().to_vec())
+                .collect();
+            let n_shires = std::env::var("ET_LLAMA_EMULATED_SHIRES")
+                .map_or(1, |count| count.parse().expect("a number of shires"));
+            let mut on_device = DeviceModel::upload(
+                &model,
+                &device,
+                &kernel,
+                n_shires,
+                CAPACITY,
+                MatrixStorage::F16,
+                batch_length,
+            )
+            .unwrap();
+            if resumes {
+                // Steps of one token follow and precede batches, which do
+                // not begin at a multiple of their length.
+                on_device.evaluate(TOKENS[0]).unwrap();
+                on_device.evaluate_batch(&TOKENS[1..7]).unwrap();
+                on_device.save().unwrap();
+                let mut from_saved = |tokens: &[u32]| {
+                    let logits = on_device.evaluate_batch_with_logits(tokens).unwrap();
+                    let logits = logits.to_vec();
+                    on_device.restore().unwrap();
+                    logits
+                };
+                let first = from_saved(&TOKENS[7..]);
+                assert_close(&format!("{name}, resumed"), &first, &expected[CAPACITY - 1]);
+                assert_eq!(from_saved(&TOKENS[7..]), first);
+                on_device.evaluate_batch(&TOKENS[7..12]).unwrap();
+                let logits = on_device.evaluate_with_logits(TOKENS[12]).unwrap();
+                assert_close(
+                    &format!("{name}, a token after batches"),
+                    logits,
+                    &expected[12],
+                );
+            } else {
+                for (index, batch) in TOKENS.chunks(batch_length).enumerate() {
+                    let logits = on_device.evaluate_batch_with_logits(batch).unwrap();
+                    let position = (index * batch_length + batch.len()) - 1;
+                    assert_close(
+                        &format!("{name}, position {position}"),
+                        logits,
+                        &expected[position],
+                    );
+                }
+            }
+        }
+
+        macro_rules! cases {
+            ($($name:ident: $builder:expr, $batch_length:literal, $resumes:literal;)*) => {
+                $(
+                    #[test]
+                    fn $name() {
+                        check(stringify!($name), $builder, $batch_length, $resumes);
+                    }
+                )*
+            };
+        }
+
+        cases! {
+            hybrid_by_1: hybrid_model(), 1, false;
+            hybrid_resumed_by_1: hybrid_model(), 1, true;
+            hybrid_by_3: hybrid_model(), 3, false;
+            hybrid_resumed_by_3: hybrid_model(), 3, true;
+            hybrid_by_5: hybrid_model(), 5, false;
+            hybrid_resumed_by_5: hybrid_model(), 5, true;
+            hybrid_by_16: hybrid_model(), 16, false;
+            hybrid_resumed_by_16: hybrid_model(), 16, true;
+            experts_by_1: experts_model(), 1, false;
+            experts_resumed_by_1: experts_model(), 1, true;
+            experts_by_3: experts_model(), 3, false;
+            experts_resumed_by_3: experts_model(), 3, true;
+            experts_by_5: experts_model(), 5, false;
+            experts_resumed_by_5: experts_model(), 5, true;
+            experts_by_16: experts_model(), 16, false;
+            experts_resumed_by_16: experts_model(), 16, true;
+            qwen4_by_1: qwen4_model(true), 1, false;
+            qwen4_resumed_by_1: qwen4_model(true), 1, true;
+            qwen4_by_3: qwen4_model(true), 3, false;
+            qwen4_resumed_by_3: qwen4_model(true), 3, true;
+            qwen4_by_5: qwen4_model(true), 5, false;
+            qwen4_resumed_by_5: qwen4_model(true), 5, true;
+            qwen4_by_16: qwen4_model(true), 16, false;
+            qwen4_resumed_by_16: qwen4_model(true), 16, true;
+        }
     }
 }
