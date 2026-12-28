@@ -1309,10 +1309,12 @@ argument from the outset, with one the only value supported at first.
       RMS_NORM 11 % for Qwen3.5; the routed experts 31 %, the delta rule 13 %,
       STREAM_NORM 10 % and the router 8 % for Qwen 4. The matrix-matrix
       products take 25, 22 and 16 %.
-- [ ] Prefill attention with a causal offset: new queries appended after an
+- [x] Attention of a batch with a causal offset: new queries appended after an
       existing cache (`seq_q < seq_kv`), for multi-turn conversations and
-      chunked prompts. The current kernel requires `seq_q == seq_kv` under
-      causal masking.
+      chunked prompts (`ATTENTION_BATCH` of et-llm, unreleased, 2026-12-28).
+      Each token attends to the positions up to its own, and the attentions of
+      a batch are one phase; before, they took one phase per token. The
+      emulator tests above pass with it. Not yet measured on hardware.
 - [x] The recurrence of Gated DeltaNet over a batch, sequential in its state,
       and the normalisations, rotation, router, stream operators, short
       convolution and gates, each in one phase for all the tokens of a batch
@@ -1347,8 +1349,22 @@ argument from the outset, with one the only value supported at first.
       | 128               | 121 to 130       | 8.2          |
 
       Independent uniform selection would give 1.6 uses at 32 tokens. The
-      emulator tests above pass with the operator. Not yet measured on
-      hardware: about 100 tokens/s are expected of Qwen 4 at 32 tokens.
+      emulator tests above pass with the operator, as do the device tests on
+      aifoundry3 (2026-12-28, 44b8d90 with et-rs b6f8c07). Qwen 4 evaluates the
+      same prompt, with the same 16 tokens generated for every batch length,
+      as follows; the phase cycles are per token:
+
+      | Tokens in a batch | Tokens/s | Phase cycles | ROUTED_MATMUL | MATMUL | ATTENTION |
+      |-------------------|----------|--------------|---------------|--------|-----------|
+      | 1                 | 14.5     | -            | -             | -      | -         |
+      | 32                | 92.4     | 9.92 M       | 3.12 M        | 3.01 M | 0.64 M    |
+      | 64                | 106.1    | 8.71 M       | 2.53 M        | 2.51 M | 0.63 M    |
+      | 128               | 116.4    | 8.03 M       | 2.18 M        | 2.24 M | 0.63 M    |
+
+      The clock of the device varies between runs (706 to 786 MHz in these), so
+      that cycles and not rates compare the versions: in the same session
+      Qwen2.5 took 1.53 M phase cycles per token at 64 tokens, 1.58 M before,
+      although its rate was 529.6 tokens/s after 578.6.
 - [ ] Afterwards, speculative decoding with the multi-token prediction module
       of Qwen 4, which verifies several tokens in one such batch and is the
       one means of exceeding the bandwidth ceilings above. A rejected token
