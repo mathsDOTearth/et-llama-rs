@@ -14,8 +14,8 @@
 //! - `ET_LLAMA_QWEN36`: `Qwen3.6-35B-A3B-Q4_K_M.gguf`, whose mixtures of
 //!   experts are then checked (20.2 GB of device memory);
 //! - `ET_LLAMA_QWEN4`: `Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf`, the first
-//!   of three parts, whose residual streams and n-gram embedding are then
-//!   checked (20.9 GB of device memory);
+//!   of three parts, whose residual streams, n-gram embedding and sparse
+//!   attention are then checked (20.9 GB of device memory);
 //! - `ET_LLAMA_DECODE_KERNEL`: the `decode-rs` image of et-llm-k-rs, built
 //!   with `cargo build --release` in `et-llm-k-rs`;
 //! - `ET_LLAMA_DEVICE`: the device index (default 0).
@@ -117,6 +117,9 @@ const EVERY_CONFIGURATION: &[Configuration] = &[
 struct Continuation {
     prompt: &'static str,
     text: &'static str,
+    /// Greatest number of blocks chosen by the indexer of sparse attention,
+    /// in place of that of the model file.
+    attended_blocks: Option<u64>,
 }
 
 #[test]
@@ -126,6 +129,7 @@ fn qwen2_device_agrees_with_reference() {
         &Continuation {
             prompt: "The capital of France is",
             text: " Paris.",
+            attended_blocks: None,
         },
         EVERY_CONFIGURATION,
     );
@@ -138,6 +142,7 @@ fn qwen35_device_agrees_with_reference() {
         &Continuation {
             prompt: "The Fibonacci sequence begins 0, 1, 1, 2, 3, 5,",
             text: " 8, 13, 21",
+            attended_blocks: None,
         },
         EVERY_CONFIGURATION,
     );
@@ -151,6 +156,7 @@ fn qwen35_4b_device_agrees_with_reference() {
         &Continuation {
             prompt: "The Fibonacci sequence begins 0, 1, 1, 2, 3, 5,",
             text: " 8, 13, 21",
+            attended_blocks: None,
         },
         EVERY_CONFIGURATION,
     );
@@ -173,6 +179,7 @@ fn qwen36_device_agrees_with_reference() {
         &Continuation {
             prompt: "The Fibonacci sequence begins 0, 1, 1, 2, 3, 5,",
             text: " 8, 13, 21",
+            attended_blocks: None,
         },
         &[QUANTISED],
     );
@@ -188,6 +195,23 @@ fn qwen4_device_agrees_with_reference() {
         &Continuation {
             prompt: "The Fibonacci sequence begins 0, 1, 1, 2, 3, 5,",
             text: " 8, 13, 21",
+            attended_blocks: None,
+        },
+        &[QUANTISED],
+    );
+}
+
+/// Sparse attention to 4 blocks of 4 positions in place of 512, so that the
+/// indexer determines the result from the twentieth token on. The text is
+/// that of the host reference under the same limit.
+#[test]
+fn qwen4_sparse_attention_agrees_with_reference() {
+    device_agrees_with_reference(
+        "ET_LLAMA_QWEN4",
+        &Continuation {
+            prompt: "The Fibonacci sequence begins 0, 1, 1, 2, 3, 5,",
+            text: " 8, 13, 21, 34, 55, 89",
+            attended_blocks: Some(4),
         },
         &[QUANTISED],
     );
@@ -235,7 +259,10 @@ fn device_agrees_with_reference(
             MatrixStorage::F16 => WeightRounding::F16,
         };
         let (model, tokeniser) = load(&model_path, rounding);
-        let model = model.with_cache_format(cache_format);
+        let mut model = model.with_cache_format(cache_format);
+        if let Some(block_count) = continuation.attended_blocks {
+            model = model.with_attended_blocks(block_count);
+        }
         let prompt = tokeniser.encode(continuation.prompt, true, false);
         let capacity = prompt.len() + generate_count;
         let mut on_device =
@@ -248,6 +275,11 @@ fn device_agrees_with_reference(
             on_device.weight_bytes(),
             on_device.cache_bytes(),
             on_device.recurrent_state_bytes()
+        );
+        assert_eq!(
+            on_device.indexer_state_bytes() > 0,
+            continuation.attended_blocks.is_some(),
+            "the indexers are placed only when they are effective"
         );
         if storage == MatrixStorage::QuantisedWherePossible {
             assert!(
@@ -363,6 +395,10 @@ fn check_agreement<Tr: et_soc1::transport::Transport>(
     let routing_margin = on_host.smallest_routing_margin();
     if routing_margin.is_finite() {
         eprintln!("smallest routing margin: {routing_margin}");
+    }
+    let selection_margin = on_host.smallest_selection_margin();
+    if selection_margin.is_finite() {
+        eprintln!("smallest selection margin: {selection_margin}");
     }
     let profile = on_device.profile().expect("profile reads");
     eprintln!(

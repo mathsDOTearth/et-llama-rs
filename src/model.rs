@@ -322,6 +322,12 @@ impl IndexerShape {
     pub fn attended_positions(&self) -> u64 {
         self.block_count * self.block_length + self.block_length - 1
     }
+
+    /// Whether the indexer affects a sequence of `context_length` tokens:
+    /// whether more blocks can be complete than are chosen for a token.
+    pub fn is_effective(&self, context_length: u64) -> bool {
+        context_length > self.attended_positions()
+    }
 }
 
 /// The non-negative integer stored under `suffix` of `architecture`.
@@ -490,18 +496,6 @@ impl ModelConfig {
         DEVICE_ARCHITECTURES.contains(&self.architecture.as_str())
     }
 
-    /// Greatest number of tokens in a sequence evaluated on the device: the
-    /// context of the model or, with sparse attention, the number of tokens
-    /// that the indexer chooses. Up to that length the attention of a token
-    /// reads every earlier one, whereas beyond it the indexer, which the
-    /// device does not evaluate, would determine the result.
-    pub fn device_context_length(&self) -> u64 {
-        self.indexer.map_or(self.context_length, |indexer| {
-            self.context_length
-                .min(indexer.block_count * indexer.block_length)
-        })
-    }
-
     /// Dimensions of layer `layer` if it is recurrent, or `None` if it is an
     /// attention layer.
     pub fn recurrent_layer(&self, layer: u64) -> Option<&DeltaNetShape> {
@@ -597,6 +591,9 @@ pub struct ModelFootprint {
     pub weight_bytes_per_token: u64,
     /// Bytes of key/value cache per token position, in f16.
     pub kv_cache_bytes_per_position: u64,
+    /// The indexer of sparse attention, if any, with the number of attention
+    /// layers, each of which has one.
+    indexers: Option<(IndexerShape, u64)>,
     /// Greatest number of positions whose keys and values the attention of a
     /// token reads; `None` when it reads all.
     pub attended_positions: Option<u64>,
@@ -642,6 +639,12 @@ impl ModelFootprint {
             ngram_table_bytes,
             weight_bytes_per_token,
             kv_cache_bytes_per_position: config.kv_cache_bytes_per_position(KV_CACHE_ELEMENT_BYTES),
+            indexers: config.indexer.map(|indexer| {
+                let attention_layers = (0..config.layer_count)
+                    .filter(|&layer| config.recurrent_layer(layer).is_none())
+                    .count() as u64;
+                (indexer, attention_layers)
+            }),
             attended_positions: config.indexer.map(|indexer| indexer.attended_positions()),
             recurrent_state_bytes: config.recurrent_state_bytes(),
             recurrent_state_traffic_per_token: config.recurrent_state_traffic_per_token(),
@@ -653,14 +656,25 @@ impl ModelFootprint {
         self.kv_cache_bytes_per_position * context_length
     }
 
-    /// Device memory required for the weights, the recurrent state and a
-    /// key/value cache of `context_length` tokens; the table of the n-gram
-    /// embedding, the keys of the indexer of sparse attention, activations and
-    /// scratch space are excluded.
+    /// Bytes of the f32 keys that the indexers of sparse attention retain of
+    /// `context_length` tokens; zero while the indexers have no effect.
+    pub fn indexer_key_bytes(&self, context_length: u64) -> u64 {
+        self.indexers
+            .filter(|(indexer, _)| indexer.is_effective(context_length))
+            .map_or(0, |(indexer, attention_layers)| {
+                let keys = context_length.div_ceil(indexer.block_length) + indexer.block_length - 1;
+                attention_layers * keys * indexer.key_length * 4
+            })
+    }
+
+    /// Device memory required for the weights, the recurrent state, and the
+    /// key/value cache and indexer keys of `context_length` tokens; the table
+    /// of the n-gram embedding, activations and scratch space are excluded.
     pub fn resident_bytes(&self, context_length: u64) -> u64 {
         self.weight_bytes - self.ngram_table_bytes
             + self.recurrent_state_bytes
             + self.kv_cache_bytes(context_length)
+            + self.indexer_key_bytes(context_length)
     }
 
     /// Upper bound on the generation rate, in tokens per second, at
@@ -932,8 +946,6 @@ mod tests {
         let file = parse(&qwen4_model(true).build()).unwrap();
         let config = ModelConfig::from_gguf(&file).unwrap();
         assert!(config.is_host_architecture() && config.is_device_architecture());
-        // Two blocks of two tokens, of a context of 16.
-        assert_eq!(config.device_context_length(), 4);
         assert_eq!(config.stream_count(), 3);
         assert_eq!(
             config.hyper_connections,
@@ -946,11 +958,15 @@ mod tests {
             config.indexer,
             Some(IndexerShape {
                 head_count: 3,
-                key_length: 8,
+                key_length: 16,
                 block_length: 2,
                 block_count: 2
             })
         );
+        // Of 5 tokens at most two blocks of two are complete, and both are
+        // chosen.
+        let indexer = config.indexer.unwrap();
+        assert!(!indexer.is_effective(5) && indexer.is_effective(6));
         let ngram = config.ngram.as_ref().unwrap();
         assert_eq!(
             (ngram.layer, ngram.heads.len(), ngram.row_length),
@@ -973,6 +989,9 @@ mod tests {
             footprint.resident_bytes(0),
             footprint.weight_bytes - 768 + footprint.recurrent_state_bytes
         );
+        // Of 16 tokens 8 block keys and one open key, of 16 f32.
+        assert_eq!(footprint.indexer_key_bytes(5), 0);
+        assert_eq!(footprint.indexer_key_bytes(16), 9 * 64);
         let ceiling = |context| footprint.generation_ceiling(1.0e9, context);
         assert!(ceiling(4) > ceiling(5));
         assert_eq!(ceiling(5), ceiling(16));

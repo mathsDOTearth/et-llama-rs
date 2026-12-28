@@ -817,12 +817,7 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
     if options.show_tokens {
         eprintln!("prompt tokens {prompt_tokens:?}");
     }
-    let config = model.config();
-    let model_context = if options.on_host {
-        config.context_length
-    } else {
-        config.device_context_length()
-    } as usize;
+    let model_context = model.config().context_length as usize;
     let capacity = options.context_length.unwrap_or_else(|| {
         let requested = prompt_tokens.len() + options.token_count;
         if requested > model_context {
@@ -903,6 +898,12 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         device_model.matvec_prefetch_lead_bytes(),
         device_model.attention_prefetch_lead_bytes()
     );
+    if device_model.indexer_state_bytes() > 0 {
+        eprintln!(
+            "sparse attention: {:.1} MB of indexer keys",
+            device_model.indexer_state_bytes() as f64 / 1.0e6
+        );
+    }
     for &(rows, cols, policy) in &options.matvec_splits {
         device_model.set_matvec_split_override(rows, cols, Some(policy));
         eprintln!("matrix-vector products of {rows} x {cols}: split {policy:?}");
@@ -926,6 +927,13 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
             eprintln!(
                 "compare: smallest margin between a chosen and an unchosen expert {margin:.2e} \
                  (router logits)"
+            );
+        }
+        let margin = lockstep.host.smallest_selection_margin();
+        if margin.is_finite() {
+            eprintln!(
+                "compare: smallest margin between a chosen and an unchosen block {margin:.2e} \
+                 (indexer scores)"
             );
         }
     } else {

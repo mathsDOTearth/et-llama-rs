@@ -31,7 +31,8 @@
 //! ```
 
 use super::{
-    ReferenceError, ReferenceModel, add_in_place, rms_norm, rms_norm_heads, sigmoid, silu,
+    ReferenceError, ReferenceModel, add_in_place, rms_norm, rms_norm_heads, routing_margin,
+    sigmoid, silu,
 };
 use crate::delta_net::ConvolutionHistory;
 use crate::model::{HyperConnectionShape, IndexerShape, ModelConfig, NGRAM_TABLE_TENSOR};
@@ -304,13 +305,18 @@ impl ReferenceModel {
     ///
     /// A block may be chosen from its last token on. Of blocks of equal score
     /// the earlier is preferred.
+    ///
+    /// The second value is the [`routing_margin`] of the scores: the
+    /// difference between the smallest score chosen and the largest of the
+    /// others. It is infinite when every block is chosen, or when the two are
+    /// zero: every head then rejects both blocks, and their order decides.
     pub(super) fn choose_positions(
         &self,
         indexer: &Indexer,
         state: &mut IndexerState,
         position: usize,
         input: &[f32],
-    ) -> Vec<usize> {
+    ) -> (Vec<usize>, f32) {
         let key_length = indexer.key_norm.len();
         let block_length = indexer.shape.block_length as usize;
         state.open_keys.extend(self.project(&indexer.key, input));
@@ -333,6 +339,7 @@ impl ReferenceModel {
         let complete_blocks = state.block_keys.len() / key_length;
         let block_count = indexer.shape.block_count as usize;
         let mut chosen: Vec<usize> = (0..complete_blocks).collect();
+        let mut margin = f32::INFINITY;
         if complete_blocks > block_count {
             let mut query = self.project(&indexer.query, input);
             rms_norm_heads(&mut query, &indexer.query_norm, self.rms_norm_epsilon);
@@ -352,14 +359,18 @@ impl ReferenceModel {
                 })
                 .collect();
             chosen.sort_by(|&left, &right| scores[right].total_cmp(&scores[left]));
+            if scores[chosen[block_count - 1]] > 0.0 {
+                margin = routing_margin(&scores, block_count);
+            }
             chosen.truncate(block_count);
             chosen.sort_unstable();
         }
-        chosen
+        let positions = chosen
             .into_iter()
             .flat_map(|block| block * block_length..(block + 1) * block_length)
             .chain(complete_blocks * block_length..position + 1)
-            .collect()
+            .collect();
+        (positions, margin)
     }
 
     /// Adds the n-gram embedding of `token`, whose predecessors are
@@ -453,7 +464,7 @@ pub(crate) mod tests {
             ("hyper_connection.count", STREAMS as u32),
             ("hyper_connection.low_rank", RANK as u32),
             ("attention.indexer.head_count", 3),
-            ("attention.indexer.key_length", 8),
+            ("attention.indexer.key_length", 16),
             ("attention.indexer.top_k", 4),
             ("ple.ngram_size", 3),
             ("ple.heads_per_ngram", 2),
@@ -519,10 +530,10 @@ pub(crate) mod tests {
             ("attn_q_norm.weight", &[16]),
             ("attn_k_norm.weight", &[16]),
             ("attn_output.weight", &[32, 16]),
-            ("indexer.q_proj.weight", &[16, 24]),
-            ("indexer.k_proj.weight", &[16, 8]),
-            ("indexer.q_norm.weight", &[8]),
-            ("indexer.k_norm.weight", &[8]),
+            ("indexer.q_proj.weight", &[16, 48]),
+            ("indexer.k_proj.weight", &[16, 16]),
+            ("indexer.q_norm.weight", &[16]),
+            ("indexer.k_norm.weight", &[16]),
         ];
         for (layer, mixer) in [&recurrent[..], &attention[..]].into_iter().enumerate() {
             for (suffix, dimensions) in both.iter().chain(mixer) {
@@ -719,7 +730,7 @@ pub(crate) mod tests {
         // Dimensions i and i + 2 are rotated by position / 10000^(i / 2).
         let rotated = |vector: &[f64], position: usize| -> Vec<f64> {
             let mut result = vector.to_vec();
-            for head in result.as_chunks_mut::<8>().0 {
+            for head in result.as_chunks_mut::<16>().0 {
                 for (pair, frequency) in [(0, 1.0), (1, 0.01)] {
                     let (sine, cosine) = (position as f64 * frequency).sin_cos();
                     let (x0, x1) = (head[pair], head[pair + 2]);
@@ -739,7 +750,7 @@ pub(crate) mod tests {
             let query = normalised(
                 &product(tensor("q_proj"), &inputs[position]),
                 tensor("q_norm"),
-                8,
+                16,
             );
             let query = rotated(&query, position);
             let mut scored: Vec<(f64, usize)> = (0..complete)
@@ -751,9 +762,9 @@ pub(crate) mod tests {
                         .zip(&keys[1])
                         .map(|(first, second)| (first + second) / 2.0)
                         .collect();
-                    let key = rotated(&normalised(&mean, tensor("k_norm"), 8), 2 * block);
+                    let key = rotated(&normalised(&mean, tensor("k_norm"), 16), 2 * block);
                     let score = query
-                        .as_chunks::<8>()
+                        .as_chunks::<16>()
                         .0
                         .iter()
                         .map(|head| dot(head, &key).max(0.0))
@@ -770,9 +781,15 @@ pub(crate) mod tests {
             expected.extend(2 * complete..position + 1);
             expected.sort_unstable();
 
-            let positions =
+            let (positions, margin) =
                 model.choose_positions(indexer, &mut state, position, &narrow(&inputs[position]));
             assert_eq!(positions, expected, "position {position}");
+            if complete > 2 && scored[1].0 > 0.0 {
+                let expected = scored[1].0 - scored[2].0;
+                assert!((f64::from(margin) - expected).abs() < 1e-3);
+            } else {
+                assert_eq!(margin, f32::INFINITY);
+            }
             if position < 5 {
                 assert_eq!(positions.len(), position + 1);
             } else if !positions.contains(&(2 * complete - 1)) {
@@ -781,6 +798,28 @@ pub(crate) mod tests {
         }
         // The choice is not merely that of the most recent blocks.
         assert!(dropped_blocks > 0);
+    }
+
+    /// Until more blocks are complete than are chosen, their number has no
+    /// effect on the logits.
+    #[test]
+    fn limits_the_attended_blocks() {
+        let logits = |block_count| {
+            let model = random_model().0.with_attended_blocks(block_count);
+            assert_eq!(model.config().indexer.unwrap().block_count, block_count);
+            let mut session = model.session(16);
+            let logits: Vec<Vec<f32>> = [1, 5, 2, 7, 4, 9]
+                .iter()
+                .map(|&token| session.evaluate_with_logits(token).unwrap().to_vec())
+                .collect();
+            (logits, session.smallest_selection_margin())
+        };
+        let (every, margin) = logits(8);
+        assert_eq!(margin, f32::INFINITY);
+        let (one, _) = logits(1);
+        // The second block is complete at the fourth token.
+        assert_eq!(every[..3], one[..3]);
+        assert_ne!(every[3..], one[3..]);
     }
 
     #[test]

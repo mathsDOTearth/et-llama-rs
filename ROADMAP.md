@@ -1177,12 +1177,20 @@ Beyond milestones 5 and 6:
       et-llm-rs on 2026-12-26, and is connected here.
 - [x] Sparse attention, first as dense attention, which is exact while no
       more than 512 complete blocks of 4 positions exist (2048 tokens);
-      longer contexts are refused until the next item.
+      longer contexts require the next item.
 - [ ] The indexer: keys averaged over blocks of 4 positions, normalised and
       rotated; the score of a block, the sum over 4 query heads of the
       positive parts of the products; the 512 best blocks and the incomplete
       last block; and attention over the selected positions. Required for
       practical use, since the model reasons at length before answering.
+      Implemented in et-llm-rs (0.12.0, not yet published) and connected here
+      (2026-12-28), to be verified on hardware. The indexer is placed on the
+      device only when the context exceeds the 2051 tokens of which attention
+      reads every one, so that shorter contexts keep their 940 operators.
+      The device test lowers the number of blocks from 512 to 4, so that the
+      choice takes effect from the twentieth token; the smallest difference
+      between the score of a block chosen and that of one left out is then
+      2.4e-3 on the host.
 - [x] Tokeniser: the `qwen35` splitting expression, with a word that is
       itself a token taken whole before any merge (`qwen4`; 2026-12-26). The
       tokens equal those of llama.cpp for source code, documentation, chat

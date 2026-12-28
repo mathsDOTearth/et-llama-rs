@@ -66,10 +66,11 @@
 //!
 //! # Context
 //!
-//! The indexer of sparse attention is not evaluated. A model that has one is
-//! limited to the context in which its attention reads every earlier token
-//! ([`ModelConfig::device_context_length`](crate::model::ModelConfig::device_context_length)),
-//! where the result does not depend on the indexer.
+//! The indexer of sparse attention is evaluated only when the capacity
+//! exceeds the context in which attention reads every earlier token
+//! ([`IndexerShape::is_effective`](crate::model::IndexerShape::is_effective)).
+//! Within it the result does not depend on the indexer, whose weights are then
+//! not placed on the device. The projections of the indexer form one product.
 //!
 //! # Memory
 //!
@@ -78,8 +79,8 @@
 //! invalidating them. The caches, the activations and the attention workspace
 //! are allocated after it, and the recurrent state of the Gated DeltaNet
 //! layers (the latest projections and the state matrices) and of the n-gram
-//! injection (its latest gated values), in one region that is likewise
-//! evicted once. The table of the n-gram embedding remains in the mapped file
+//! injection (its latest gated values), and the keys of the indexers, in one
+//! region that is likewise evicted once. The table of the n-gram embedding remains in the mapped file
 //! on the host. The allocator of [`Device`] does not free, so a
 //! model occupies its memory for the lifetime of the device handle.
 
@@ -87,14 +88,16 @@ use std::fmt;
 
 use et_llm::abi::DECODE_BLOCK;
 use et_llm::decode::{
-    DecodeLauncher, DeltaRuleShape, DeviceMatrix, GateActivation, HeadShape, LaunchProfile,
-    MatrixArray, MatrixFormat, MatvecSplitPolicy, RopeStyle, pack_convolution_kernel,
-    pack_f16_matrix, pack_q4_k_matrix, pack_q6_k_matrix, pack_q8_0_matrix, rope_table,
+    DecodeLauncher, DeltaRuleShape, DeviceMatrix, GateActivation, HeadShape, IndexerShape,
+    LaunchProfile, MatrixArray, MatrixFormat, MatvecSplitPolicy, RopeStyle,
+    pack_convolution_kernel, pack_f16_matrix, pack_q4_k_matrix, pack_q6_k_matrix, pack_q8_0_matrix,
+    rope_table,
 };
 use et_llm::decoder::{
     AttentionLayer, DecodeSchedule, Decoder, DecoderLayer, DecoderShape, DecoderWeights,
-    DeltaNetLayer, DeltaNetShape, FeedForward, MixtureLayer, MixtureShape, NgramInjection,
-    NgramShape, ResidualInput, SharedExpert, StepPhaseTotal, StreamMixer, StreamShape, TokenMixer,
+    DeltaNetLayer, DeltaNetShape, FeedForward, IndexerLayer, MixtureLayer, MixtureShape,
+    NgramInjection, NgramShape, ResidualInput, SharedExpert, StepPhaseTotal, StreamMixer,
+    StreamShape, TokenMixer,
 };
 use et_soc1::transport::Transport;
 use et_soc1::{Device, DeviceRegion, LoadedKernel};
@@ -295,6 +298,9 @@ type LayerState = [u64; 2];
 struct SequenceState {
     /// The state of each layer.
     layers: Vec<LayerState>,
+    /// The open keys and the block keys of the indexer of each layer, unused
+    /// in a recurrent layer; `None` when no indexer is evaluated.
+    indexers: Option<Vec<[u64; 2]>>,
     /// The ring of the n-gram injection; unused in a model without one.
     ngram_ring: u64,
 }
@@ -410,6 +416,27 @@ impl WeightLayout {
         }
     }
 
+    /// Reserves the weights of `indexer`, the state of which is at
+    /// `[open_keys, block_keys]`.
+    fn reserve_indexer(
+        &mut self,
+        storage: MatrixStorage,
+        indexer: &qwen4::Indexer,
+        [open_keys, block_keys]: [u64; 2],
+    ) -> IndexerLayer {
+        let projections = [&indexer.key, &indexer.query]
+            .map(|matrix| (storage.format(&[matrix]), matrix.output_length));
+        let placed = self.reserve_runs(&projections, indexer.key.input_length);
+        IndexerLayer {
+            key: placed[0],
+            query: placed[1],
+            key_norm: self.reserve_vector(indexer.key_norm.len()),
+            query_norm: self.reserve_vector(indexer.query_norm.len()),
+            open_keys,
+            block_keys,
+        }
+    }
+
     /// Reserves the weights of layer `index` of `reference`, whose sequence
     /// state is that of the layer in `state`.
     fn reserve_layer(
@@ -462,6 +489,9 @@ impl WeightLayout {
                     output: self.reserve_product(storage, &[&attention.output]),
                     key_cache,
                     value_cache,
+                    indexer: attention.indexer.as_ref().zip(state.indexers.as_ref()).map(
+                        |(indexer, states)| self.reserve_indexer(storage, indexer, states[index]),
+                    ),
                 })
             }
             reference::TokenMixer::DeltaNet(delta_net) => {
@@ -611,6 +641,7 @@ pub struct DeviceModel<'a, Tr: Transport> {
     weight_bytes: u64,
     quantised_bytes: u64,
     recurrent_state_bytes: u64,
+    indexer_state_bytes: u64,
     capacity: usize,
     position: usize,
     /// The most recent tokens, the latest last, as far as the n-gram embedding
@@ -731,13 +762,6 @@ fn decoder_shape(reference: &ReferenceModel, capacity: usize) -> Result<DecoderS
             config.head_count, config.kv_head_count
         )));
     }
-    let greatest_context = config.device_context_length();
-    if config.indexer.is_some() && capacity as u64 > greatest_context {
-        return Err(DeviceError::Unsupported(format!(
-            "a context of {capacity} tokens, since sparse attention over more than \
-             {greatest_context} requires the indexer"
-        )));
-    }
     let embedding_length = whole_blocks("embedding length", config.embedding_length as usize)?;
     let head_dim = whole_blocks("head dimension", config.key_length as usize)?;
     let (feed_forward_length, mixture) = feed_forward_shape(reference.layers())?;
@@ -793,6 +817,23 @@ fn decoder_shape(reference: &ReferenceModel, capacity: usize) -> Result<DecoderS
             dilation: shape.ngram_length() as u32,
         }),
     };
+    let indexer = config
+        .indexer
+        .filter(|indexer| indexer.is_effective(capacity as u64))
+        .map(|indexer| -> Result<IndexerShape, DeviceError> {
+            let dimension = |name: &str, value: u64| {
+                u32::try_from(value)
+                    .map_err(|_| DeviceError::Unsupported(format!("{name} {value} of the indexer")))
+            };
+            Ok(IndexerShape {
+                query_heads: dimension("head count", indexer.head_count)?,
+                key_length: whole_blocks("indexer key length", indexer.key_length as usize)?,
+                block_length: dimension("block length", indexer.block_length)?,
+                block_count: dimension("block count", indexer.block_count)?,
+                context,
+            })
+        })
+        .transpose()?;
     let shape = DecoderShape {
         heads,
         embedding_length,
@@ -806,6 +847,7 @@ fn decoder_shape(reference: &ReferenceModel, capacity: usize) -> Result<DecoderS
         mixture,
         streams,
         ngram,
+        indexer,
     };
     shape.validate()?;
     Ok(shape)
@@ -1077,6 +1119,20 @@ fn upload_injection<Tr: Transport>(
     Ok(())
 }
 
+/// Writes the weights of `indexer` at the addresses of `placed`.
+fn upload_indexer<Tr: Transport>(
+    device: &Device<Tr>,
+    weights: &ModelWeights,
+    indexer: &qwen4::Indexer,
+    placed: &IndexerLayer,
+) -> Result<(), DeviceError> {
+    upload_product(device, weights, &[&indexer.key], placed.key)?;
+    upload_product(device, weights, &[&indexer.query], placed.query)?;
+    device.upload_slice(&indexer.key_norm, placed.key_norm)?;
+    device.upload_slice(&indexer.query_norm, placed.query_norm)?;
+    Ok(())
+}
+
 /// Writes the weights of layer `index` of `reference` at the addresses of
 /// `placed`.
 fn upload_layer<Tr: Transport>(
@@ -1121,6 +1177,9 @@ fn upload_layer<Tr: Transport>(
                 (&attention.output, placed.output),
             ] {
                 upload_product(device, weights, &[matrix], destination)?;
+            }
+            if let (Some(indexer), Some(placed)) = (&attention.indexer, &placed.indexer) {
+                upload_indexer(device, weights, indexer, placed)?;
             }
         }
         (reference::TokenMixer::DeltaNet(delta_net), TokenMixer::DeltaNet(placed)) => {
@@ -1190,13 +1249,11 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
     ///
     /// # Errors
     ///
-    /// [`DeviceError::Unsupported`] when the key and value lengths differ,
-    /// a dimension of the model is not a multiple of [`DECODE_BLOCK`], or
-    /// `capacity` exceeds the context in which sparse attention reads every
-    /// earlier token;
-    /// [`DeviceError::Device`] for dimensions of the Gated DeltaNet layers
-    /// or of the mixtures of experts that et-llm does not support, and for
-    /// allocation, transfer and launch failures.
+    /// [`DeviceError::Unsupported`] when the key and value lengths differ or
+    /// a dimension of the model is not a multiple of [`DECODE_BLOCK`];
+    /// [`DeviceError::Device`] for dimensions of the Gated DeltaNet layers,
+    /// of the mixtures of experts or of the indexers that et-llm does not
+    /// support, and for allocation, transfer and launch failures.
     pub fn upload(
         reference: &'a ReferenceModel,
         device: &'a Device<Tr>,
@@ -1218,13 +1275,15 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             rope_values.len(),
             &SequenceState {
                 layers: vec![LayerState::default(); layers.len()],
+                indexers: shape.indexer.map(|_| vec![[0; 2]; layers.len()]),
                 ngram_ring: 0,
             },
         );
         let weight_region = device.alloc(layout.bytes)?;
 
         // Evicted once, so that no dirty line left at its addresses by an
-        // earlier process is written back over the recurrent state.
+        // earlier process is written back over the recurrent state or the
+        // keys of the indexers.
         let (ring_bytes, state_bytes) = shape
             .delta_net
             .map_or((0, 0), |delta_net| recurrent_layer_bytes(&delta_net));
@@ -1238,13 +1297,28 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
                 .next_multiple_of(TENSOR_ALIGNMENT)
         });
         let recurrent_bytes = recurrent_layers * (ring_bytes + state_bytes) + ngram_ring_bytes;
+        let (open_key_bytes, block_key_bytes) = shape.indexer.map_or((0, 0), |indexer| {
+            (
+                indexer.open_key_bytes().next_multiple_of(TENSOR_ALIGNMENT),
+                indexer.block_key_bytes().next_multiple_of(TENSOR_ALIGNMENT),
+            )
+        });
+        let attention_layers = layers.len() as u64 - recurrent_layers;
+        let indexer_bytes = attention_layers * (open_key_bytes + block_key_bytes);
+        let evicted_bytes = recurrent_bytes + indexer_bytes;
         let mut next_recurrent = 0;
-        if recurrent_bytes > 0 {
-            next_recurrent = device.alloc(recurrent_bytes)?.addr;
-            launcher.evict(next_recurrent, recurrent_bytes)?;
+        if evicted_bytes > 0 {
+            next_recurrent = device.alloc(evicted_bytes)?.addr;
+            launcher.evict(next_recurrent, evicted_bytes)?;
         }
+        let mut next_indexer = next_recurrent + recurrent_bytes;
+        let mut indexer_states = Vec::with_capacity(layers.len());
         let mut layer_states: Vec<LayerState> = Vec::with_capacity(layers.len());
         for layer in layers {
+            indexer_states.push([next_indexer, next_indexer + open_key_bytes]);
+            if matches!(layer.mixer, reference::TokenMixer::Attention(_)) {
+                next_indexer += open_key_bytes + block_key_bytes;
+            }
             layer_states.push(match layer.mixer {
                 reference::TokenMixer::Attention(_) => [
                     device.alloc(shape.heads.cache_bytes())?.addr,
@@ -1260,6 +1334,7 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
 
         let state = SequenceState {
             layers: layer_states,
+            indexers: shape.indexer.map(|_| indexer_states),
             ngram_ring: next_recurrent,
         };
 
@@ -1291,6 +1366,7 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             weight_bytes: layout.bytes,
             quantised_bytes: layout.quantised_bytes,
             recurrent_state_bytes: recurrent_bytes,
+            indexer_state_bytes: indexer_bytes,
             capacity,
             position: 0,
             preceding_tokens: Vec::new(),
@@ -1331,6 +1407,12 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         self.recurrent_state_bytes
     }
 
+    /// Bytes of device DRAM holding the keys of the indexers of sparse
+    /// attention; zero when none is evaluated.
+    pub fn indexer_state_bytes(&self) -> u64 {
+        self.indexer_state_bytes
+    }
+
     /// Number of shires on which each operator runs.
     pub fn n_shires(&self) -> u32 {
         self.decoder.launcher().n_shires()
@@ -1348,8 +1430,8 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
 
     /// Starts a new sequence. Neither the cache nor the recurrent state is
     /// cleared: attention reads only the positions written since, and the
-    /// operators of a Gated DeltaNet and of the n-gram injection disregard the
-    /// earlier state at position zero.
+    /// operators of a Gated DeltaNet, of the n-gram injection and of an indexer
+    /// disregard the earlier state at position zero.
     pub fn reset(&mut self) {
         self.position = 0;
         self.preceding_tokens.clear();
@@ -1534,6 +1616,7 @@ mod tests {
     fn two_layer_state() -> SequenceState {
         SequenceState {
             layers: vec![[0x100, 0x200], [0x300, 0x400]],
+            indexers: None,
             ngram_ring: 0x500,
         }
     }
@@ -1821,18 +1904,47 @@ mod tests {
         assert_eq!(layout.bytes, 1536);
     }
 
-    /// Beyond the tokens that the indexer chooses, attention would no longer
-    /// read every earlier one.
+    /// Two blocks of two tokens are chosen, so that attention reads every
+    /// earlier token of a context of 5, but not of one of 6.
     #[test]
-    fn refuses_a_context_that_requires_the_indexer() {
+    fn places_the_indexer_when_it_is_effective() {
         let model = load(qwen4_model(true)).unwrap();
-        assert_eq!(decoder_shape(&model, 4).unwrap().heads.context, 16);
-        match decoder_shape(&model, 5) {
-            Err(DeviceError::Unsupported(reason)) => {
-                assert!(reason.contains("indexer"), "{reason}");
-            }
-            _ => panic!("the context is refused"),
-        }
+        let without = decoder_shape(&model, 5).unwrap();
+        assert_eq!((without.heads.context, without.indexer), (16, None));
+        let shape = decoder_shape(&model, 6).unwrap();
+        assert_eq!(
+            shape.indexer,
+            Some(IndexerShape {
+                query_heads: 3,
+                key_length: 16,
+                block_length: 2,
+                block_count: 2,
+                context: 16,
+            })
+        );
+
+        let place = |indexers| {
+            let state = SequenceState {
+                indexers,
+                ..two_layer_state()
+            };
+            let mut layout = WeightLayout::new(0x1000);
+            let placed = layout.reserve_model(MatrixStorage::default(), &model, 8, &state);
+            let TokenMixer::Attention(attention) = placed.layers[1].mixer else {
+                panic!("layer 1 is an attention layer");
+            };
+            (attention.indexer, layout.bytes)
+        };
+        let (absent, bytes_without) = place(None);
+        assert_eq!(absent, None);
+        let (indexer, bytes) = place(Some(vec![[0; 2], [0x600, 0x700]]));
+        let indexer = indexer.unwrap();
+        assert_eq!([indexer.open_keys, indexer.block_keys], [0x600, 0x700]);
+        // 16 + 48 rows of 16 f16 in one product, and two norms of 16 f32.
+        let products = adjacent_products(&[(indexer.key, 16), (indexer.query, 48)], 16);
+        assert_eq!((products.len(), products[0].rows), (1, 64));
+        assert_eq!(indexer.query_norm, indexer.key_norm + 64);
+        assert_eq!(bytes - bytes_without, 64 * 16 * 2 + 2 * 64);
     }
 
     #[test]
@@ -2001,7 +2113,10 @@ mod tests {
     #[test]
     fn uploads_every_weight_once() {
         for joined in [true, false] {
-            check_upload(&load(qwen4_model(joined)).unwrap(), 2, 4, &[1, 2, 3, 1]);
+            let model = load(qwen4_model(joined)).unwrap();
+            check_upload(&model, 2, 4, &[1, 2, 3, 1]);
+            // A context in which the indexer is effective.
+            check_upload(&model, 2, 16, &[1, 2, 3, 1, 5, 4, 7]);
         }
         check_upload(&load(experts_model()).unwrap(), 2, 8, &[1, 2, 3]);
     }

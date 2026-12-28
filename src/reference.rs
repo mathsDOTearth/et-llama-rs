@@ -769,6 +769,31 @@ impl ReferenceModel {
         self.cache_format
     }
 
+    /// Sets the greatest number of complete blocks that the indexer of sparse
+    /// attention chooses for a token, in place of that of the model file, so
+    /// that the choice takes effect within a short sequence. A model without
+    /// an indexer is unchanged.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `block_count` is zero.
+    pub fn with_attended_blocks(mut self, block_count: u64) -> Self {
+        assert!(block_count > 0, "a token attends to at least one block");
+        if let Some(indexer) = &mut self.config.indexer {
+            indexer.block_count = block_count;
+        }
+        for layer in &mut self.layers {
+            if let TokenMixer::Attention(Attention {
+                indexer: Some(indexer),
+                ..
+            }) = &mut layer.mixer
+            {
+                indexer.shape.block_count = block_count;
+            }
+        }
+        self
+    }
+
     /// The model with the rotary embedding derived without the frequency
     /// factors of `rope_freqs.weight` (every factor 1), or with them again.
     /// A diagnostic: it shows whether a comparison with another
@@ -1071,6 +1096,7 @@ pub struct ReferenceSession<'model> {
     projected: Vec<f32>,
     logits: Vec<f32>,
     smallest_routing_margin: f32,
+    smallest_selection_margin: f32,
 }
 
 impl<'model> ReferenceSession<'model> {
@@ -1091,6 +1117,7 @@ impl<'model> ReferenceSession<'model> {
             projected: vec![0.0; model.embedding_length],
             logits: vec![0.0; model.vocabulary_size()],
             smallest_routing_margin: f32::INFINITY,
+            smallest_selection_margin: f32::INFINITY,
         }
     }
 
@@ -1111,6 +1138,17 @@ impl<'model> ReferenceSession<'model> {
     /// other by more than rounding.
     pub fn smallest_routing_margin(&self) -> f32 {
         self.smallest_routing_margin
+    }
+
+    /// The smallest difference, over the layers and the positions evaluated so
+    /// far, between the score of a block that the indexer of sparse attention
+    /// chose and that of one it did not; infinite when every block was chosen
+    /// or the model has no indexer. It bounds the agreement of another
+    /// implementation as [`smallest_routing_margin`] does.
+    ///
+    /// [`smallest_routing_margin`]: Self::smallest_routing_margin
+    pub fn smallest_selection_margin(&self) -> f32 {
+        self.smallest_selection_margin
     }
 
     /// Evaluates `token` at the next position, extending the state, without
@@ -1178,12 +1216,17 @@ impl<'model> ReferenceSession<'model> {
                 ) => {
                     let positions = match &attention.indexer {
                         None => (0..self.position + 1).collect(),
-                        Some(weights) => model.choose_positions(
-                            weights,
-                            indexer,
-                            self.position,
-                            &self.normalised,
-                        ),
+                        Some(weights) => {
+                            let (positions, margin) = model.choose_positions(
+                                weights,
+                                indexer,
+                                self.position,
+                                &self.normalised,
+                            );
+                            self.smallest_selection_margin =
+                                self.smallest_selection_margin.min(margin);
+                            positions
+                        }
                     };
                     model.attend(
                         attention,

@@ -31,9 +31,9 @@ agreement with the host reference and through it with llama.cpp. So does
 Qwen3.6 35B-A3B Q4_K_M, a mixture of 256 experts whose weights occupy 20.2 GB
 of device memory, at 17.4 tokens/s. Qwen4-35B-A3B Q4_K_M, with
 four residual streams and an n-gram embedding read from the host, runs at
-13.2 tokens/s in agreement with the host reference; its context on the device
-is limited to 2048 tokens until the indexer of its sparse attention is
-implemented.
+13.2 tokens/s in agreement with the host reference within 2048 tokens of
+context. The indexer of its sparse attention, which longer contexts require,
+is implemented but not yet verified on the device.
 
 `et-llama info` assesses a GGUF model against the device; `et-llama tokenise`
 runs the tokeniser; `et-llama generate` runs the model on the device, with its
@@ -44,9 +44,9 @@ models of the Llama, Qwen2, Qwen3.5 (`qwen35`), Qwen3.6 mixture-of-experts
 Q8_0, Q4_K or Q6_K. The device path requires every model dimension (width,
 head dimension, feed-forward length, that of an expert included, vocabulary,
 the value heads of recurrent layers, and the rank of the stream mixers) to be
-a multiple of 16. The sparse attention of Qwen 4 is evaluated on the device
-only while it reads every earlier token, that is, within 2048 tokens; a longer
-`--context` is refused there but not with `--cpu`. A model stored in several
+a multiple of 16, as must the key length of the indexer of sparse attention.
+That indexer is evaluated only for a `--context` in which attention does not
+read every earlier token, more than 2051 tokens for Qwen 4. A model stored in several
 files is named by the first, `NAME-00001-of-0000M.gguf`; the others are read
 from the same directory.
 
