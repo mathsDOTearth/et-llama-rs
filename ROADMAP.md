@@ -1275,9 +1275,12 @@ correct run of Qwen 4, since it changes the rate and not the result, but the
 operators of milestones 5 to 7 should take the number of tokens as an
 argument from the outset, with one the only value supported at first.
 
-- [ ] Matrix-matrix products on the tensor unit: FMA16A32 for f16, IMA8A32
-      for int8 (encodings already in `et_kernel::tensor_encoding`), with the
-      quantised weights dequantised once per batch.
+- [ ] Matrix-matrix products on the tensor unit, with the quantised weights
+      converted once per batch. The operator is in et-llm (unreleased,
+      `DecodeLauncher::matmul`), for up to 128 tokens and every weight format;
+      it uses TensorFMA32 rather than FMA16A32 or IMA8A32, which keeps the
+      activations in f32. Verified in the emulator of the SDK (2026-12-28).
+      To follow: its rate on hardware, and its use by the decoder.
 - [ ] Prefill attention with a causal offset: new queries appended after an
       existing cache (`seq_q < seq_kv`), for multi-turn conversations and
       chunked prompts. The current kernel requires `seq_q == seq_kv` under
