@@ -1504,23 +1504,29 @@ argument from the outset, with one the only value supported at first.
 ### 10. Two cards
 
 aifoundry1 holds two ET-SoC-1 cards (2026-12-29), each on its own root port of
-the processor. Four uses, in the order of work:
+the processor. Card 0 reports 34.27 GB of user DRAM and card 1 17.09 GB; the
+two are otherwise alike. Four uses, in the order of work:
 
 - [ ] One copy of the model on each card. `--device` selects the card, so that
-      two processes serve two conversations; to be tried on aifoundry1.
+      two processes serve two conversations; to be tried on aifoundry1. The
+      20.8 GB that Qwen 4 places on the device exceed the memory of card 1, so
+      that this use is limited to the smaller models there.
 - [ ] A model divided by layers. Each card holds the weights, the caches and
       the recurrent state of its own layers, and the residual passes from one
       to the other through the host.
-      - The memory available to a model doubles to about 68 GB.
+      - The memory available to a model rises from 34 to 51 GB. The number of
+        layers on each card follows from its memory. Qwen 4 can be divided
+        equally: about 10.4 GB on each card, which leaves over 6 GB for the
+        caches on card 1.
       - The cards can evaluate successive batches of a prompt at the same time,
         which bounds the gain in prompt processing at a factor of two.
       - The generation of one conversation is not accelerated, since each token
         passes through the cards in turn. Two conversations can be generated at
         the same time.
-      - The residual of Qwen 4 is 32 KiB per token. At about 30 us for a small
-        transfer, and with one further launch of about 116 us, the handover is
-        estimated at less than 1 % of the 73 ms of a token. The `multi_card`
-        example of et-rs measures it.
+      - The residual of Qwen 4 is 32 KiB per token, whose handover takes 72 to
+        75 us (`multi_card` example of et-rs, 2026-12-29). With one further
+        launch of about 116 us this is about 0.3 % of the 73 ms of a token.
+        The 512 KiB of a batch of 16 tokens take about 0.27 ms.
 - [ ] After version 1: each product divided between the cards, the one means by
       which two cards accelerate a single conversation. It requires exchanges
       within every layer, while the persistent kernel runs. Whether their
