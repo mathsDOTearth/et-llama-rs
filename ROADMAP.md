@@ -1512,8 +1512,10 @@ aifoundry1 holds two ET-SoC-1 cards (2026-12-29), each on its own root port of
 the processor. Card 0 reports 34.27 GB of user DRAM and card 1 17.09 GB; the
 two are otherwise alike. Four uses, in the order of work:
 
-- [ ] One copy of the model on each card. `--device` selects the card, so that
-      two processes serve two conversations; to be tried on aifoundry1. The
+- [x] One copy of the model on each card. `--device` selects the card, so that
+      two processes serve two conversations. On aifoundry1 (2026-12-29), two
+      processes at the same time generate 512 tokens each with Qwen3.5 0.8B at
+      54.0 and 51.7 tokens/s, 105.7 together, against 54.8 and 52.5 alone. The
       20.8 GB that Qwen 4 places on the device exceed the memory of card 1, so
       that this use is limited to the smaller models there.
 - [x] A model divided by layers. Each card holds the weights, the caches and
@@ -1526,9 +1528,13 @@ two are otherwise alike. Four uses, in the order of work:
       - Generation of 128 tokens: 54.8 tokens/s on card 0, 52.5 on card 1 and
         50.9 on both. A token takes about 1 ms more than the mean of the two
         cards, against 0.2 ms estimated from the handover and the further
-        launch. Whether the rest is work of the host or a lower clock after each
-        card has been idle is not known; Qwen 4, with a token of 75 ms,
-        distinguishes a constant from a proportional cost.
+        launch. The same division with both parts on the one card of
+        aifoundry3 (`ET_LLAMA_DEVICES=0,0`, 2026-12-29) costs nothing: 51.79
+        tokens/s against 51.77 undivided, with 35 of 35 logit vectors equal.
+        The handover and the further launch are therefore not the cause as
+        such. The cost arises from the use of two cards, of which each is idle
+        while the other computes, or from the host of aifoundry1. Qwen 4, with
+        a token of 75 ms, distinguishes a constant from a proportional cost.
       - Prompt of 397 tokens in batches of 64: 606.5 tokens/s against 664.2.
       - `divide_layers` chooses the number of layers of each part: the division
         whose heaviest part has the least weight, among those that fit the
