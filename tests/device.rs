@@ -18,7 +18,11 @@
 //!   attention are then checked (20.9 GB of device memory);
 //! - `ET_LLAMA_DECODE_KERNEL`: the `decode-rs` image of et-llm-k-rs, built
 //!   with `cargo build --release` in `et-llm-k-rs`;
-//! - `ET_LLAMA_DEVICE`: the device index (default 0).
+//! - `ET_LLAMA_DEVICE`: the device index (default 0);
+//! - `ET_LLAMA_DIVIDED_MODEL`: any of these models, divided by layers between
+//!   the devices whose indices `ET_LLAMA_DEVICES` lists (default `0,0`, two
+//!   parts on device 0). The first device must have room for the whole model
+//!   besides its part, for the comparison.
 //!
 //! ```text
 //! ET_LLAMA_QWEN2=~/models/qwen2.5-0.5b-instruct-q8_0.gguf \
@@ -28,17 +32,21 @@
 //! ET_LLAMA_QWEN4=~/models/Qwen4-35B-A3B-Q4_K_M/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf \
 //! ET_LLAMA_DECODE_KERNEL=../et-rs/et-llm-k-rs/target/riscv64imac-unknown-none-elf/release/decode-rs \
 //!     cargo test --release --test device -- --nocapture --test-threads 1
+//! ET_LLAMA_DIVIDED_MODEL=~/models/Qwen3.5-0.8B-Q8_0.gguf ET_LLAMA_DEVICES=0,1 \
+//! ET_LLAMA_DECODE_KERNEL=../et-rs/et-llm-k-rs/target/riscv64imac-unknown-none-elf/release/decode-rs \
+//!     cargo test --release --test device divided -- --nocapture
 //! ```
 
 use std::path::PathBuf;
 
-use et_llama::device::{DeviceCapacity, DeviceModel, MatrixStorage};
+use et_llama::device::{DeviceCapacity, DeviceModel, MatrixStorage, PartPlacement, divide_layers};
 use et_llama::reference::{ReferenceModel, WeightRounding, greedy};
 use et_llama::tokeniser::{TokenId, Tokeniser};
 use et_llama::weights::ModelWeights;
 use et_llm::decode::{DecodeOperator, KvCacheFormat};
 use et_llm::decoder::DecodeSchedule;
-use et_soc1::Device;
+use et_soc1::transport::Transport;
+use et_soc1::{Device, LoadedKernel};
 
 /// Value of the environment variable `variable`, if set.
 fn variable(variable: &str) -> Option<PathBuf> {
@@ -220,6 +228,158 @@ fn qwen4_sparse_attention_agrees_with_reference() {
     );
 }
 
+/// An evaluation of the divided model and of the undivided one.
+struct DividedRun {
+    /// The logits after each evaluation that computes them.
+    logits: Vec<Vec<f32>>,
+    /// Time for the prompt in batches.
+    prompt_time: std::time::Duration,
+    /// Time for the tokens generated one by one.
+    generation_time: std::time::Duration,
+}
+
+/// Evaluates `prompt` in batches, generates `generate_count` tokens, and
+/// repeats the last of them from a saved state.
+fn run_divided<Tr: Transport>(
+    on_device: &mut DeviceModel<'_, Tr>,
+    prompt: &[TokenId],
+    generate_count: usize,
+) -> DividedRun {
+    // The first step establishes the pages of the buffers of the host.
+    on_device.evaluate(prompt[0]).unwrap();
+    on_device.reset();
+    let start = std::time::Instant::now();
+    let mut logits = vec![
+        on_device
+            .evaluate_batch_with_logits(prompt)
+            .unwrap()
+            .to_vec(),
+    ];
+    let prompt_time = start.elapsed();
+    let generate = |on_device: &mut DeviceModel<'_, Tr>, logits: &mut Vec<Vec<f32>>, count| {
+        for _ in 0..count {
+            let next = greedy(logits.last().unwrap());
+            logits.push(on_device.evaluate_with_logits(next).unwrap().to_vec());
+        }
+    };
+    let start = std::time::Instant::now();
+    generate(on_device, &mut logits, generate_count);
+    let generation_time = start.elapsed();
+    on_device.save().unwrap();
+    let saved = logits.len();
+    generate(on_device, &mut logits, 2);
+    on_device.restore().unwrap();
+    let mut repeated = vec![logits[saved - 1].clone()];
+    generate(on_device, &mut repeated, 2);
+    assert!(
+        repeated[1..] == logits[saved..],
+        "the logits differ after the restoration"
+    );
+    DividedRun {
+        logits,
+        prompt_time,
+        generation_time,
+    }
+}
+
+/// A model divided by layers between devices computes the logits of the
+/// undivided model exactly.
+#[test]
+fn divided_model_equals_the_undivided() {
+    let (Some(model_path), Some(kernel_path)) = (
+        variable("ET_LLAMA_DIVIDED_MODEL"),
+        variable("ET_LLAMA_DECODE_KERNEL"),
+    ) else {
+        return;
+    };
+    let device_list = std::env::var("ET_LLAMA_DEVICES").unwrap_or_else(|_| "0,0".to_owned());
+    let indices: Vec<u32> = device_list
+        .split(',')
+        .map(|index| index.parse().expect("ET_LLAMA_DEVICES lists indices"))
+        .collect();
+    let image = std::fs::read(&kernel_path).expect("kernel image reads");
+    let mut devices: Vec<(u32, Device<_>, LoadedKernel)> = Vec::new();
+    for &index in &indices {
+        if devices.iter().all(|&(opened, ..)| opened != index) {
+            let device = Device::open(index).expect("device opens");
+            let kernel = device.load_kernel(&image).expect("kernel loads");
+            devices.push((index, device, kernel));
+        }
+    }
+    let n_shires = devices
+        .iter()
+        .map(|(_, device, _)| {
+            let topology = device.topology().expect("topology");
+            topology.shire_mask.trailing_ones().min(63)
+        })
+        .min()
+        .expect("at least one device");
+
+    let (model, tokeniser) = load(&model_path, WeightRounding::F16ExceptQuantised);
+    let prompt = tokeniser.encode(
+        &"The Fibonacci sequence begins 0, 1, 1, 2, 3, 5, 8, 13, 21. ".repeat(12),
+        true,
+        false,
+    );
+    let generate_count = 32;
+    let capacity = DeviceCapacity::new(prompt.len() + generate_count + 2, 64);
+    let storage = MatrixStorage::default();
+    let parts: Vec<_> = indices
+        .iter()
+        .filter_map(|index| devices.iter().find(|(opened, ..)| opened == index))
+        .collect();
+
+    // The undivided model occupies the first device beside its parts.
+    let (_, device, kernel) = parts[0];
+    let mut undivided =
+        DeviceModel::upload(&model, device, kernel, n_shires, capacity, storage).expect("upload");
+    let available: Vec<u64> = parts
+        .iter()
+        .map(|(index, device, _)| {
+            let count = indices.iter().filter(|&other| other == index).count() as u64;
+            device.dram_available() / count
+        })
+        .collect();
+    let layer_counts = divide_layers(&model, capacity, storage, &available).expect("division");
+    let placements: Vec<PartPlacement<'_, _>> = parts
+        .iter()
+        .zip(&layer_counts)
+        .map(|((_, device, kernel), &layer_count)| PartPlacement {
+            device,
+            kernel,
+            n_shires,
+            layer_count,
+        })
+        .collect();
+    let mut divided =
+        DeviceModel::upload_parts(&model, &placements, capacity, storage).expect("upload");
+
+    let whole = run_divided(&mut undivided, &prompt, generate_count);
+    let run = run_divided(&mut divided, &prompt, generate_count);
+    let rate = |tokens: usize, time: std::time::Duration| tokens as f64 / time.as_secs_f64();
+    for (name, run) in [("undivided", &whole), ("divided", &run)] {
+        eprintln!(
+            "{name}: prompt of {} tokens at {:.1} tokens/s, {generate_count} generated at {:.2} \
+             tokens/s",
+            prompt.len(),
+            rate(prompt.len(), run.prompt_time),
+            rate(generate_count, run.generation_time)
+        );
+    }
+    let unequal = whole
+        .logits
+        .iter()
+        .zip(&run.logits)
+        .filter(|(whole, divided)| whole != divided)
+        .count();
+    eprintln!(
+        "layers {layer_counts:?} on devices {indices:?}: {} of {} logit vectors equal exactly",
+        whole.logits.len() - unequal,
+        whole.logits.len()
+    );
+    assert_eq!(unequal, 0, "the divided model computes other logits");
+}
+
 /// The device and the host reference, with the weights and the key/value
 /// cache rounded as the device holds them, evaluate the same tokens in each
 /// of `configurations`; their logits must agree closely and their greedy
@@ -313,7 +473,7 @@ fn device_agrees_with_reference(
 /// Evaluates `prompt` on `on_device` in batches: the logits that follow must
 /// agree with those of the host reference, and be repeated exactly from a
 /// state saved between two batches.
-fn check_batches<Tr: et_soc1::transport::Transport>(
+fn check_batches<Tr: Transport>(
     model: &ReferenceModel,
     on_device: &mut DeviceModel<'_, Tr>,
     prompt: &[TokenId],
@@ -372,10 +532,7 @@ fn check_batches<Tr: et_soc1::transport::Transport>(
 
 /// Evaluates `prompt` on `on_device`, and its latter part again from a state
 /// saved within it; the logits must be the same.
-fn check_saved_state<Tr: et_soc1::transport::Transport>(
-    on_device: &mut DeviceModel<'_, Tr>,
-    prompt: &[TokenId],
-) {
+fn check_saved_state<Tr: Transport>(on_device: &mut DeviceModel<'_, Tr>, prompt: &[TokenId]) {
     // An odd position lies within a block of the indexer.
     let saved_position = (prompt.len() / 2) | 1;
     let (beginning, remainder) = prompt.split_at(saved_position);
@@ -408,7 +565,7 @@ fn check_saved_state<Tr: et_soc1::transport::Transport>(
 
 /// Runs [`check_agreement`] under each of `schedules`, and checks the launch
 /// counts of each.
-fn check_schedules<Tr: et_soc1::transport::Transport>(
+fn check_schedules<Tr: Transport>(
     model: &ReferenceModel,
     tokeniser: &Tokeniser,
     on_device: &mut DeviceModel<'_, Tr>,
@@ -448,7 +605,7 @@ fn check_schedules<Tr: et_soc1::transport::Transport>(
 
 /// Evaluates `prompt` and `generate_count` greedy tokens on `on_device` and
 /// on a new host session, and checks their agreement.
-fn check_agreement<Tr: et_soc1::transport::Transport>(
+fn check_agreement<Tr: Transport>(
     model: &ReferenceModel,
     tokeniser: &Tokeniser,
     on_device: &mut DeviceModel<'_, Tr>,

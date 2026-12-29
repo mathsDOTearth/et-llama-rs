@@ -29,7 +29,8 @@ that describes each:
 - [ ] The corrections of SDK 0.7.1 (roadmap of et-rs), which concern the
       recovery of a long-running server from errors and timeouts.
 - [ ] The comparison with llama.cpp on the same files, Qwen 4 included.
-- [ ] A model divided by layers between two cards (milestone 10).
+- [ ] A model divided by layers between two cards (milestone 10): written, to be
+      verified on aifoundry1.
 - [ ] The release: et-llm 0.13.0 published and required without the local
       patch, a user guide, and et-llama-rs 1.0.0.
 
@@ -1513,13 +1514,19 @@ two are otherwise alike. Four uses, in the order of work:
       that this use is limited to the smaller models there.
 - [ ] A model divided by layers. Each card holds the weights, the caches and
       the recurrent state of its own layers, and the residual passes from one
-      to the other through the host.
+      to the other through the host. Written on 2026-12-29
+      (`DeviceModel::upload_parts`, `--device 0,1`), to be verified on
+      aifoundry1 by the test `divided_model_equals_the_undivided`.
+      - `divide_layers` chooses the number of layers of each part: the division
+        whose heaviest part has the least weight, among those that fit the
+        memory of each card. `--layers` overrides it.
       - The memory available to a model rises from 34 to 51 GB. The number of
         layers on each card follows from its memory. Qwen 4 can be divided
         equally: about 10.4 GB on each card, which leaves over 6 GB for the
         caches on card 1.
-      - The cards can evaluate successive batches of a prompt at the same time,
-        which bounds the gain in prompt processing at a factor of two.
+      - The cards could evaluate successive batches of a prompt at the same
+        time, which bounds the gain in prompt processing at a factor of two.
+        At present the parts run in turn.
       - The generation of one conversation is not accelerated, since each token
         passes through the cards in turn. Two conversations can be generated at
         the same time.

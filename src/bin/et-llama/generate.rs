@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use et_llama::chat::{ChatTemplate, ChatTemplateError, Message, Reasoning, Role};
-use et_llama::device::{DeviceCapacity, DeviceModel, MatrixStorage};
+use et_llama::device::{DeviceCapacity, DeviceModel, MatrixStorage, PartPlacement, divide_layers};
 use et_llama::generation::{
     Conversation, Generation, GenerationError, Progress, Sequence, generate,
 };
@@ -31,8 +31,8 @@ use et_llm::decode::{
     DecodeOperator, KvCacheFormat, LaunchProfile, MatrixShape, MatvecSplitPolicy, PhaseTotal,
 };
 use et_llm::decoder::{DecodeSchedule, StepPhaseTotal};
-use et_soc1::Device;
-use et_soc1::transport::Transport;
+use et_soc1::transport::{IoctlTransport, Transport};
+use et_soc1::{Device, LoadedKernel};
 
 pub const USAGE: &str = "\
 usage: et-llama generate <model.gguf> [options]
@@ -102,9 +102,16 @@ sampling options:
 device options:
   --kernel <path>     the decode-rs image of et-llm-k-rs (default: the
                       environment variable ET_LLAMA_DECODE_KERNEL)
-  --device <index>    device to use (default: 0)
-  --shires <count>    shires on which each operator runs (default: every
-                      shire from 0 upwards)
+  --device <index>[,<index>...]
+                      device to use (default: 0); several devices, such as
+                      0,1, each hold some of the layers of the model, which
+                      need then not fit the memory of one
+  --layers <count>[,<count>...]
+                      number of layers on each device, in the order of
+                      --device (default: a division that fits the memory of
+                      each device and has the least weight on the fullest)
+  --shires <count>    shires of each device on which each operator runs
+                      (default: every shire from 0 upwards)
   --compare           evaluate the host reference, with the weights held as
                       the device holds them, in lock-step and report the
                       agreement of the logits
@@ -217,7 +224,11 @@ pub struct GenerateOptions {
     on_host: bool,
     f16_weights: bool,
     kernel_path: Option<PathBuf>,
-    device_index: u32,
+    /// The device of each part of the model.
+    device_indices: Vec<u32>,
+    /// The number of layers of each part; `None` to derive the division from
+    /// the memory of the devices.
+    layer_counts: Option<Vec<usize>>,
     shire_count: Option<u32>,
     compare: bool,
     launches: bool,
@@ -251,6 +262,20 @@ fn parse_number<T: std::str::FromStr>(
     let value = value.ok_or_else(|| format!("{option} requires a value"))?;
     value
         .parse()
+        .map_err(|_| format!("{option} {value:?} is not {what}"))
+}
+
+/// Parses the comma-separated numbers `value` of `option`, described by `what`.
+fn parse_list<T: std::str::FromStr>(
+    option: &str,
+    value: Option<&String>,
+    what: &str,
+) -> Result<Vec<T>, String> {
+    let value = value.ok_or_else(|| format!("{option} requires a value"))?;
+    value
+        .split(',')
+        .map(|item| item.trim().parse())
+        .collect::<Result<_, _>>()
         .map_err(|_| format!("{option} {value:?} is not {what}"))
 }
 
@@ -294,7 +319,8 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
         on_host: false,
         f16_weights: false,
         kernel_path: None,
-        device_index: 0,
+        device_indices: vec![0],
+        layer_counts: None,
         shire_count: None,
         compare: false,
         launches: false,
@@ -329,8 +355,18 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
                 ));
             }
             "--device" => {
-                options.device_index =
-                    parse_number("--device", remaining.next(), "a device index")?;
+                options.device_indices = parse_list(
+                    "--device",
+                    remaining.next(),
+                    "a device index, or several separated by commas",
+                )?;
+            }
+            "--layers" => {
+                options.layer_counts = Some(parse_list(
+                    "--layers",
+                    remaining.next(),
+                    "a number of layers, or several separated by commas",
+                )?);
             }
             "--shires" => {
                 options.shire_count = Some(parse_number(
@@ -507,15 +543,25 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
             || !options.matvec_splits.is_empty()
             || options.kernel_path.is_some()
             || options.shire_count.is_some()
+            || options.layer_counts.is_some()
         {
             return Err(
                 "--compare, --launches, --prefetch-lead, --attention-prefetch-lead, \
                  --prompt-batch, --prediction-layer, --draft, --phase-profile, --matvec-split, \
-                 --kernel and --shires apply to the device, not --cpu"
+                 --kernel, --shires and --layers apply to the device, not --cpu"
                     .into(),
             );
         }
     } else {
+        if let Some(layer_counts) = &options.layer_counts
+            && layer_counts.len() != options.device_indices.len()
+        {
+            return Err(format!(
+                "--layers gives {} numbers of layers for the {} devices of --device",
+                layer_counts.len(),
+                options.device_indices.len()
+            ));
+        }
         if options.phase_profile && options.launches {
             return Err("--phase-profile records the phases of programs, not --launches".into());
         }
@@ -944,6 +990,37 @@ fn report_timings(generation: &Generation) {
     }
 }
 
+/// An open device on which a part of the model is placed.
+struct Card {
+    index: u32,
+    device: Device<IoctlTransport>,
+    kernel: LoadedKernel,
+    n_shires: u32,
+    /// Number of parts that share the memory of the device.
+    part_count: u64,
+}
+
+impl Card {
+    /// Opens device `index` and loads the kernel `image`, to run on
+    /// `shire_count` shires or, if none is given, on every shire from 0
+    /// upwards.
+    fn open(index: u32, image: &[u8], shire_count: Option<u32>) -> et_soc1::Result<Self> {
+        let device = Device::open(index)?;
+        let kernel = device.load_kernel(image)?;
+        let n_shires = match shire_count {
+            Some(count) => count,
+            None => device.topology()?.shire_mask.trailing_ones().min(63),
+        };
+        Ok(Self {
+            index,
+            device,
+            kernel,
+            n_shires,
+            part_count: 1,
+        })
+    }
+}
+
 /// Reports the device cycles of each operator per evaluated token, as
 /// launches and as program phases, and the clock frequency that the cycles
 /// imply over the wall-clock time `seconds`.
@@ -1261,41 +1338,65 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         .kernel_path
         .as_ref()
         .expect("parse_arguments requires a kernel path on the device");
-    let device = Device::open(options.device_index)
-        .map_err(|error| format!("device {}: {error}", options.device_index))?;
     let image = std::fs::read(kernel_path)
         .map_err(|error| format!("{}: {error}", kernel_path.display()))?;
-    let kernel = device
-        .load_kernel(&image)
-        .map_err(|error| format!("{}: {error}", kernel_path.display()))?;
-    let n_shires = match options.shire_count {
-        Some(count) => count,
-        None => {
-            let topology = device.topology().map_err(|error| error.to_string())?;
-            topology.shire_mask.trailing_ones().min(63)
+    // A device named twice is opened once and holds two parts.
+    let mut cards: Vec<Card> = Vec::new();
+    for &index in &options.device_indices {
+        match cards.iter_mut().find(|card| card.index == index) {
+            Some(card) => card.part_count += 1,
+            None => cards.push(
+                Card::open(index, &image, options.shire_count)
+                    .map_err(|error| format!("device {index}: {error}"))?,
+            ),
         }
-    };
-    let boot_frequency_mhz = device
+    }
+    let part_cards: Vec<&Card> = options
+        .device_indices
+        .iter()
+        .filter_map(|&index| cards.iter().find(|card| card.index == index))
+        .collect();
+    // The clock is derived from cycles and time, to which every card adds.
+    let boot_frequency_mhz = cards[0]
+        .device
         .properties()
         .ok()
         .and_then(|properties| properties.minion_boot_freq);
 
     let upload_start = Instant::now();
-    let mut device_model = DeviceModel::upload(
-        &model,
-        &device,
-        &kernel,
-        n_shires,
-        DeviceCapacity {
-            positions: capacity,
-            batch_length: options.prompt_batch.unwrap_or(DEFAULT_PROMPT_BATCH),
-            draft_length: options
-                .draft_length
-                .unwrap_or(usize::from(options.prediction_path.is_some())),
-        },
-        storage,
-    )
-    .map_err(|error| error.to_string())?;
+    let device_capacity = DeviceCapacity {
+        positions: capacity,
+        batch_length: options.prompt_batch.unwrap_or(DEFAULT_PROMPT_BATCH),
+        draft_length: options
+            .draft_length
+            .unwrap_or(usize::from(options.prediction_path.is_some())),
+    };
+    let layer_counts = match &options.layer_counts {
+        Some(counts) => counts.clone(),
+        // One device is given every layer, and reports itself whether its
+        // memory suffices.
+        None if part_cards.len() == 1 => vec![model.layers().len()],
+        None => {
+            let available_bytes: Vec<u64> = part_cards
+                .iter()
+                .map(|card| card.device.dram_available() / card.part_count)
+                .collect();
+            divide_layers(&model, device_capacity, storage, &available_bytes)
+                .map_err(|error| error.to_string())?
+        }
+    };
+    let placements: Vec<PartPlacement<'_, _>> = part_cards
+        .iter()
+        .zip(&layer_counts)
+        .map(|(card, &layer_count)| PartPlacement {
+            device: &card.device,
+            kernel: &card.kernel,
+            n_shires: card.n_shires,
+            layer_count,
+        })
+        .collect();
+    let mut device_model = DeviceModel::upload_parts(&model, &placements, device_capacity, storage)
+        .map_err(|error| error.to_string())?;
     if options.launches {
         device_model.set_schedule(DecodeSchedule::Launches);
     }
@@ -1312,7 +1413,7 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
     eprintln!(
         "uploaded {:.1} MB of weights ({:.1} MB quantised, the rest in f16 and f32) and \
          allocated {:.1} MB of {:?} cache and {:.1} MB of recurrent state on \
-         device {} ({n_shires} shires) in {:.2} s; {:?} schedule, prefetch \
+         {} in {:.2} s; {:?} schedule, prefetch \
          lead {} bytes (matrix-vector), {} bytes (attention); prompt batches of {} tokens, \
          {} proposed for a step",
         device_model.weight_bytes() as f64 / 1.0e6,
@@ -1320,7 +1421,11 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         device_model.cache_bytes() as f64 / 1.0e6,
         options.cache_format,
         device_model.recurrent_state_bytes() as f64 / 1.0e6,
-        options.device_index,
+        part_cards
+            .iter()
+            .map(|card| format!("device {} ({} shires)", card.index, card.n_shires))
+            .collect::<Vec<_>>()
+            .join(" and "),
         upload_start.elapsed().as_secs_f64(),
         device_model.schedule(),
         device_model.matvec_prefetch_lead_bytes(),
@@ -1328,6 +1433,19 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         device_model.batch_length(),
         device_model.draft_length()
     );
+    if device_model.parts().len() > 1 {
+        for (card, part) in part_cards.iter().zip(device_model.parts()) {
+            let layers = part.layers();
+            eprintln!(
+                "  device {}: layers {} to {}, {:.1} MB of weights and {:.1} MB of state",
+                card.index,
+                layers.start,
+                layers.end - 1,
+                part.weight_bytes() as f64 / 1.0e6,
+                part.state_bytes() as f64 / 1.0e6
+            );
+        }
+    }
     if device_model.indexer_state_bytes() > 0 {
         eprintln!(
             "sparse attention: {:.1} MB of indexer keys",
@@ -1461,6 +1579,34 @@ mod tests {
         assert!(options.chat && options.mode == Mode::Run);
         assert_eq!(options.reasoning, Reasoning::Off);
         for rejected in [&["--prompt", "Hello"][..], &["--parse-special"]] {
+            assert!(parse(rejected).is_err(), "{rejected:?}");
+        }
+    }
+
+    #[test]
+    fn devices_and_layers_parse() {
+        let parse = |arguments: &[&str]| {
+            let arguments: Vec<String> = ["model.gguf", "--prompt", "x", "--kernel", "decode-rs"]
+                .iter()
+                .chain(arguments)
+                .map(|&argument| argument.to_owned())
+                .collect();
+            parse_arguments(&arguments, Mode::Generate)
+        };
+        let options = parse(&[]).unwrap();
+        assert_eq!(
+            (options.device_indices, options.layer_counts),
+            (vec![0], None)
+        );
+        let options = parse(&["--device", "0,1", "--layers", "28,12"]).unwrap();
+        assert_eq!(options.device_indices, [0, 1]);
+        assert_eq!(options.layer_counts, Some(vec![28, 12]));
+        for rejected in [
+            &["--device", "0,"][..],
+            &["--device", "0,1", "--layers", "40"],
+            &["--layers", "20,20"],
+            &["--cpu", "--layers", "40"],
+        ] {
             assert!(parse(rejected).is_err(), "{rejected:?}");
         }
     }

@@ -112,7 +112,9 @@ et-llama generate <model.gguf> [--prompt <text>] [--tokens <count>]
                                [--presence-penalty <amount>]
                                [--penalty-window <tokens>]
                                [--show-tokens]
-                               [--kernel <path>] [--device <index>]
+                               [--kernel <path>]
+                               [--device <index>[,<index>...]]
+                               [--layers <count>[,<count>...]]
                                [--shires <count>] [--compare]
                                [--launches] [--prefetch-lead <bytes>]
                                [--attention-prefetch-lead <bytes>]
@@ -158,6 +160,16 @@ export ET_LLAMA_DECODE_KERNEL=../et-rs/et-llm-k-rs/target/riscv64imac-unknown-no
 et-llama generate qwen2.5-0.5b-instruct-q8_0.gguf --chat \
   --prompt "Write a haiku about memory bandwidth."
 ```
+
+`--device 0,1` divides the model by layers between two cards, so that the
+memory of both is available to it. Each card holds the weights, the caches and
+the recurrent state of its layers, and the residual of each token passes from
+one to the other through the host. The number of layers on each card follows
+from the free memory of the cards, or is given by `--layers`, as in
+`--layers 20,20`. The cards work in turn, so that a division does not raise the
+rate of generation. The logits equal those of one card exactly, provided that
+each card runs the operators on the same number of shires. An index may be
+repeated: `--device 0,0` places both parts on one card, as a test.
 
 The weights are uploaded once: the matrices of a product whose matrices
 share one quantised format in the file are kept in it (Q8_0 at 1.0625 bytes
@@ -321,11 +333,23 @@ ET_LLAMA_DECODE_KERNEL=../et-rs/et-llm-k-rs/target/riscv64imac-unknown-none-elf/
     cargo test --release --test device -- --nocapture --test-threads 1
 ```
 
+`ET_LLAMA_DIVIDED_MODEL` names a model to be divided between the devices that
+`ET_LLAMA_DEVICES` lists (default `0,0`, two parts on one card). The test
+`divided_model_equals_the_undivided` requires its logits to equal those of the
+undivided model on the first device, which must have room for both:
+
+```bash
+ET_LLAMA_DIVIDED_MODEL=~/models/Qwen3.5-0.8B-Q8_0.gguf ET_LLAMA_DEVICES=0,1 \
+ET_LLAMA_DECODE_KERNEL=../et-rs/et-llm-k-rs/target/riscv64imac-unknown-none-elf/release/decode-rs \
+    cargo test --release --test device divided -- --nocapture
+```
+
 With the SDK installed in `/opt/et`, the feature `emu` compares small models of
 the structure of Qwen3.5, Qwen3.6 and Qwen 4, with pseudo-random weights, with
-the host reference in the software emulator, which needs no device. Each test
-takes one to two minutes, and one process holds one emulator, so that the tests
-run in sequence unless each is given a process of its own. The directory of
+the host reference, undivided and in two parts, in the software emulator, which
+needs no device. Each test takes one to three minutes, and one process holds one
+emulator, so that the tests run in sequence unless each is given a process and a
+working directory of its own. The directory of
 `libet_emu_shim.so`, which the build of et-rs produces, must be in
 `LD_LIBRARY_PATH`. `ET_LLAMA_EMULATED_SHIRES` sets the number of shires (default
 1):
