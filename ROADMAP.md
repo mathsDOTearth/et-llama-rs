@@ -5,12 +5,37 @@ manner of Ollama, running on the Esperanto ET-SoC-1: it should load a GGUF
 model, hold a conversation from the command line, and serve an
 Ollama-compatible HTTP API.
 
-This document records the plan as of 2026-12-28, after et-rs 0.7.0 and with
+This document records the plan as of 2026-12-29, after et-rs 0.7.0 and with
 et-llm 0.12.0, both published. Milestones 0 to 6 are complete. The next
 major goal is Qwen 4 (Qwen4-35B-A3B) on the ET-SoC-1, which milestone 7
 addresses: it runs at 13.2 tokens/s after a short prompt and 12.5 after one of
 2328 tokens, which uses its sparse attention. The plans of the SDK and of the
 et-llm crates are in the `ROADMAP.md` of the et-rs repository.
+
+## Version 1
+
+Version 1 is a programme that serves the models already supported to an
+ordinary Ollama client, on one card or two, from published crates. The models,
+the quantisations, the command line, the server, batches of prompt tokens and
+speculative decoding are complete. The following remain, with the milestone
+that describes each:
+
+- [ ] Speculative decoding: proposals withheld when the prediction layer is
+      uncertain, and the choice of the default number (milestone 8).
+- [ ] A cache and a recurrent state for each conversation (milestone 9).
+- [ ] Tools in the chat template and in the answers (milestone 9).
+- [ ] A trial with a client written for Ollama, and the corrections it calls
+      for (milestone 9).
+- [ ] The corrections of SDK 0.7.1 (roadmap of et-rs), which concern the
+      recovery of a long-running server from errors and timeouts.
+- [ ] The comparison with llama.cpp on the same files, Qwen 4 included.
+- [ ] A model divided by layers between two cards (milestone 10).
+- [ ] The release: et-llm 0.13.0 published and required without the local
+      patch, a user guide, and et-llama-rs 1.0.0.
+
+Deferred until after version 1: the division of each product between two
+cards, P2P DMA, the models and formats under "Not scheduled", tokens per second
+per watt, and further reduction of the cycles per token.
 
 ## What bounds performance
 
@@ -1475,6 +1500,38 @@ argument from the outset, with one the only value supported at first.
       alternate evaluate each prompt from its beginning.
 - [ ] Tools: their description in the chat template and the calls in the
       answer, which agents require of a model.
+
+### 10. Two cards
+
+aifoundry1 holds two ET-SoC-1 cards (2026-12-29), each on its own root port of
+the processor. Four uses, in the order of work:
+
+- [ ] One copy of the model on each card. `--device` selects the card, so that
+      two processes serve two conversations; to be tried on aifoundry1.
+- [ ] A model divided by layers. Each card holds the weights, the caches and
+      the recurrent state of its own layers, and the residual passes from one
+      to the other through the host.
+      - The memory available to a model doubles to about 68 GB.
+      - The cards can evaluate successive batches of a prompt at the same time,
+        which bounds the gain in prompt processing at a factor of two.
+      - The generation of one conversation is not accelerated, since each token
+        passes through the cards in turn. Two conversations can be generated at
+        the same time.
+      - The residual of Qwen 4 is 32 KiB per token. At about 30 us for a small
+        transfer, and with one further launch of about 116 us, the handover is
+        estimated at less than 1 % of the 73 ms of a token. The `multi_card`
+        example of et-rs measures it.
+- [ ] After version 1: each product divided between the cards, the one means by
+      which two cards accelerate a single conversation. It requires exchanges
+      within every layer, while the persistent kernel runs. Whether their
+      latency leaves a gain is to be decided from measurements.
+- [ ] After version 1: P2P DMA, if the handover through the host proves to
+      matter (roadmap of et-rs).
+
+The division is to be developed with Qwen3.5 0.8B, whose layers include both
+conventional attention and recurrent state, and then applied to Qwen 4. The
+result must equal that of one card exactly, since both evaluate the same
+operations.
 
 ### Not scheduled
 
