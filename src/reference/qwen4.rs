@@ -903,6 +903,42 @@ pub(crate) mod tests {
         assert!(gate_of_score(-1e-9) < 0.5 && gate_of_score(1e-9) > 0.5);
     }
 
+    /// Sequences in alternation, each with its saved state, compute what each
+    /// computes alone.
+    #[test]
+    fn alternates_between_sequences() {
+        let (model, _) = random_model();
+        let sequences = [[1, 2, 3, 1, 5, 4], [7, 2, 6, 3, 3, 5], [2, 1, 1, 4, 6, 2]];
+        let expected = sequences.map(|tokens| {
+            let mut session = model.session(tokens.len());
+            tokens.map(|token| session.evaluate_with_logits(token).unwrap().to_vec())
+        });
+        let mut session = model.session(6);
+        for position in 0..6 {
+            // The first sequence selected is that of the new session.
+            for index in [0, 2, 1] {
+                session.select_sequence(index);
+                assert_eq!(session.position(), position);
+                if position == 2 + index {
+                    session.save();
+                }
+                let logits = session
+                    .evaluate_with_logits(sequences[index][position])
+                    .unwrap();
+                assert_eq!(logits, expected[index][position]);
+            }
+        }
+        // One of the host, and the present one.
+        session.discard_sequence(2);
+        session.discard_sequence(1);
+        for index in [1, 2] {
+            session.select_sequence(index);
+            assert_eq!((session.position(), session.saved_position()), (0, None));
+        }
+        session.select_sequence(0);
+        assert_eq!((session.position(), session.saved_position()), (6, Some(2)));
+    }
+
     /// A state saved within and between blocks of the indexer, after more
     /// blocks than are attended, repeats the evaluation of later tokens.
     #[test]

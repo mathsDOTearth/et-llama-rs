@@ -248,7 +248,8 @@ departs earlier, as after `/clear`, is it evaluated from its beginning.
 ## `et-llama serve`
 
 ```text
-et-llama serve <model.gguf> [--listen <address>] [options of run]
+et-llama serve <model.gguf> [--listen <address>] [--conversations <count>]
+                            [options of run]
 ```
 
 Answers requests over HTTP by the API of Ollama, so that programmes written for
@@ -302,13 +303,25 @@ curl http://127.0.0.1:11434/api/chat -d '{
 }'
 ```
 
-Requests are served one after another by one sequence, and a prompt is evaluated
-only from where it departs from the one before it, as with `run`.
+Requests are served one after another. The state of the four conversations used
+most recently is retained, or of as many as `--conversations` gives, and a prompt
+that continues one of them is evaluated only from where it departs from it, as
+with `run`. The conversation is recognised by the tokens in common; one that is
+not recognised takes the place of the conversation used least recently.
 `prompt_eval_cached_count` gives the number of tokens thus omitted, and
-`prompt_eval_duration` the time of the others. Clients that alternate between
-conversations evaluate each prompt from its beginning. A client that closes the
-connection ends its generation. The `digest` of the model is not computed and is
-given as zeros.
+`prompt_eval_duration` the time of the others.
+
+The device holds the state of the present conversation, and the memory of the
+host that of the others: the occupied part of the key/value cache and, for models
+with recurrent layers, two copies of the recurrent state. For Qwen 4 these are
+about 126 MB and 21.5 KB per token. A change of conversation takes the time of
+the transfers, which the line that the server logs for each request reports. A
+system prompt that different conversations have in common is evaluated for each.
+`scripts/alternating_conversations.py` holds two conversations with a running
+server and prints the numbers of tokens cached.
+
+A client that closes the connection ends its generation. The `digest` of the
+model is not computed and is given as zeros.
 
 There is no authentication: an address other than the default lets every computer
 that can reach it use the model. Requests that a browser makes for a web page of

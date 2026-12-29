@@ -163,6 +163,11 @@ device options:
 server options:
   --listen <address>  address and port of serve (default: 127.0.0.1:11434,
                       which only programmes on this computer can reach)
+  --conversations <count>
+                      number of conversations whose state is retained, so that
+                      each is continued rather than evaluated again (default:
+                      4); all but the present one are held in the memory of
+                      the host
 
 host options:
   --cpu               run the host reference implementation instead
@@ -179,6 +184,10 @@ const DEFAULT_CHAT_CONTEXT: usize = 4096;
 /// Address of the server when `--listen` is absent: the port of Ollama, on
 /// the loopback interface.
 const DEFAULT_ADDRESS: &str = "127.0.0.1:11434";
+
+/// Number of conversations of which the server retains the state when
+/// `--conversations` is absent.
+const DEFAULT_CONVERSATION_COUNT: usize = 4;
 
 /// Lead, in bytes, of the rolling L2 prefetch of the matrix-vector weights
 /// when `--prefetch-lead` is absent. On aifoundry3, with Qwen2.5 1.5B
@@ -221,6 +230,7 @@ pub enum Mode {
 pub struct GenerateOptions {
     mode: Mode,
     listen_address: Option<String>,
+    conversation_count: Option<usize>,
     model_path: PathBuf,
     on_host: bool,
     f16_weights: bool,
@@ -316,6 +326,7 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
     let mut options = GenerateOptions {
         mode,
         listen_address: None,
+        conversation_count: None,
         model_path: PathBuf::new(),
         on_host: false,
         f16_weights: false,
@@ -443,6 +454,17 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
                 options.listen_address =
                     Some(remaining.next().ok_or("--listen requires a value")?.clone());
             }
+            "--conversations" => {
+                let count = parse_number(
+                    "--conversations",
+                    remaining.next(),
+                    "a number of conversations",
+                )?;
+                if count == 0 {
+                    return Err("--conversations must be at least 1".into());
+                }
+                options.conversation_count = Some(count);
+            }
             "--parse-special" => options.parse_special = true,
             "--chat" => options.chat = true,
             "--system" => {
@@ -531,6 +553,9 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
     }
     if options.listen_address.is_some() && mode != Mode::Serve {
         return Err("--listen applies to serve".into());
+    }
+    if options.conversation_count.is_some() && mode != Mode::Serve {
+        return Err("--conversations applies to serve".into());
     }
     if options.on_host {
         if options.compare
@@ -765,6 +790,16 @@ impl<Tr: Transport> Sequence for Lockstep<'_, Tr> {
         self.host.restore();
         Ok(self.device.restore()?)
     }
+
+    fn select_sequence(&mut self, index: usize) -> Result<(), GenerationError> {
+        self.host.select_sequence(index);
+        Ok(self.device.select_sequence(index)?)
+    }
+
+    fn discard_sequence(&mut self, index: usize) {
+        self.host.discard_sequence(index);
+        self.device.discard_sequence(index);
+    }
 }
 
 /// Progress of the prompt evaluation, due for report once per
@@ -954,6 +989,9 @@ fn serve(
             system: options.system.clone(),
             reasoning: options.reasoning.clone(),
         },
+        conversation_count: options
+            .conversation_count
+            .unwrap_or(DEFAULT_CONVERSATION_COUNT),
     };
     server
         .serve(listener, sequence, &mut |line| eprintln!("{line}"))
@@ -1626,7 +1664,12 @@ mod tests {
         let options = parse(&arguments, Mode::Serve).unwrap();
         assert_eq!(options.listen_address.as_deref(), Some("127.0.0.1:0"));
         assert_eq!(options.sampler_settings.top_k, 20);
+        assert_eq!(options.conversation_count, None);
         assert!(parse(&["--listen", "127.0.0.1:0"], Mode::Run).is_err());
+        let options = parse(&["--conversations", "2"], Mode::Serve).unwrap();
+        assert_eq!(options.conversation_count, Some(2));
+        assert!(parse(&["--conversations", "0"], Mode::Serve).is_err());
+        assert!(parse(&["--conversations", "2"], Mode::Run).is_err());
         assert!(parse(&["--prompt", "Hello"], Mode::Serve).is_err());
     }
 

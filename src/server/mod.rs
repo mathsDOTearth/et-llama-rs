@@ -5,11 +5,12 @@
 //! the model, `/api/show` describes it, and `/api/version` gives the version
 //! of this crate.
 //!
-//! There is one sequence, so that requests to the model are served one after
-//! another, in the order of their arrival; the others are answered meanwhile.
-//! The tokens that a prompt has in common with the one before it are not
-//! evaluated again, as far as [`PromptCache`] permits. A client that closes
-//! the connection ends its generation.
+//! Requests to the model are served one after another, in the order of their
+//! arrival; the others are answered meanwhile. The state of each of the
+//! conversations used most recently is retained
+//! ([`Server::conversation_count`]), so that a prompt that continues one of them
+//! is evaluated only from where it departs, as far as [`PromptCaches`] permits.
+//! A client that closes the connection ends its generation.
 //!
 //! Tools may be offered to a model whose template sets them out; its calls of
 //! them are returned apart from the text. Images, output formats and the
@@ -36,7 +37,7 @@ use crate::chat::{
     AnswerPart, AnswerSplitter, ChatTemplate, Message, Reasoning, Role, overlap_length,
     sets_out_tools,
 };
-use crate::generation::{ChatPrompt, Generation, Progress, PromptCache, Sequence, StopReason};
+use crate::generation::{ChatPrompt, Generation, Progress, PromptCaches, Sequence, StopReason};
 use crate::gguf::{GgufFile, MetadataValue};
 use crate::sampler::{Sampler, SamplerSettings};
 use crate::tokeniser::{TokenId, Tokeniser};
@@ -257,6 +258,8 @@ pub struct Server<'a> {
     pub template: Option<&'a ChatTemplate>,
     /// What applies where a request does not state otherwise.
     pub defaults: Defaults,
+    /// The number of conversations, at least one, whose state is retained.
+    pub conversation_count: usize,
 }
 
 /// The path that a request to the model names.
@@ -307,13 +310,17 @@ impl Server<'_> {
     ///
     /// A listener that cannot be shared with the thread that accepts the
     /// connections.
+    ///
+    /// # Panics
+    ///
+    /// If [`conversation_count`](Self::conversation_count) is zero.
     pub fn serve(
         &self,
         listener: &TcpListener,
         sequence: &mut dyn Sequence,
         log: &mut dyn FnMut(&str),
     ) -> io::Result<()> {
-        let mut cache = PromptCache::default();
+        let mut caches = PromptCaches::new(self.conversation_count);
         let connection_count = Arc::new(AtomicUsize::new(0));
         let (sender, receiver) = mpsc::channel();
         // Not a scoped thread, which would keep the programme from ending if
@@ -325,7 +332,7 @@ impl Server<'_> {
             move || accept_connections(&listener, &description, &connection_count, &sender)
         });
         for job in receiver {
-            self.serve_job(job, sequence, &mut cache, log);
+            self.serve_job(job, sequence, &mut caches, log);
             connection_count.fetch_sub(1, Ordering::Relaxed);
         }
         Ok(())
@@ -337,7 +344,7 @@ impl Server<'_> {
         &self,
         job: Job,
         sequence: &mut dyn Sequence,
-        cache: &mut PromptCache,
+        caches: &mut PromptCaches,
         log: &mut dyn FnMut(&str),
     ) {
         let Job {
@@ -376,7 +383,14 @@ impl Server<'_> {
             calls: Vec::new(),
             call_count: 0,
         };
-        match answer(&task, sequence, cache, self.tokeniser, &mut reply, received) {
+        match answer(
+            &task,
+            sequence,
+            caches,
+            self.tokeniser,
+            &mut reply,
+            received,
+        ) {
             Ok(Some(generation)) => log(&summary(&generation)),
             Ok(None) => {}
             Err(error) => {
@@ -946,7 +960,7 @@ impl Reply<'_> {
 fn answer(
     task: &Task,
     sequence: &mut dyn Sequence,
-    cache: &mut PromptCache,
+    caches: &mut PromptCaches,
     tokeniser: &Tokeniser,
     reply: &mut Reply<'_>,
     received: Instant,
@@ -975,7 +989,7 @@ fn answer(
     let mut is_connected = true;
     let mut last_check = Instant::now();
     let mut sampler = task.sampler.clone();
-    let generation = cache.generate(
+    let generation = caches.generate(
         sequence,
         tokeniser,
         tokens,
@@ -1128,10 +1142,12 @@ fn summary(generation: &Generation) -> String {
         tokens as f64 / duration.as_secs_f64().max(f64::MIN_POSITIVE)
     };
     format!(
-        "prompt: {} tokens, {} from the cache ({:.1} tokens/s); generation: {} tokens \
+        "prompt: {} tokens, {} from the cache, selected in {:.0} ms ({:.1} tokens/s); \
+         generation: {} tokens \
          ({:.1} tokens/s); stopped at {}",
         generation.cached_tokens + generation.prompt_tokens,
         generation.cached_tokens,
+        generation.selection_time.as_secs_f64() * 1.0e3,
         rate(generation.prompt_tokens, generation.prompt_time),
         generation.tokens.len(),
         rate(generation.evaluated, generation.generation_time),

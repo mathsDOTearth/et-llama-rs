@@ -1194,7 +1194,8 @@ struct SavedSession {
     smallest_selection_margin: f32,
 }
 
-/// State and working buffers of one sequence.
+/// State and working buffers of a sequence, and those of the others that
+/// [`select_sequence`](ReferenceSession::select_sequence) has left.
 pub struct ReferenceSession<'model> {
     model: &'model ReferenceModel,
     capacity: usize,
@@ -1213,6 +1214,10 @@ pub struct ReferenceSession<'model> {
     smallest_routing_margin: f32,
     smallest_selection_margin: f32,
     saved: Option<SavedSession>,
+    /// The index of the present sequence.
+    selected: usize,
+    /// The other sequences by index; `None` for one that has not begun.
+    detached: Vec<Option<Box<ReferenceSession<'model>>>>,
 }
 
 impl<'model> ReferenceSession<'model> {
@@ -1235,13 +1240,50 @@ impl<'model> ReferenceSession<'model> {
             smallest_routing_margin: f32::INFINITY,
             smallest_selection_margin: f32::INFINITY,
             saved: None,
+            selected: 0,
+            detached: Vec::new(),
         }
     }
 
     /// Starts a new sequence, as a new session of the same capacity. A saved
     /// state is discarded.
     pub fn reset(&mut self) {
-        *self = Self::new(self.model, self.capacity);
+        *self = Self {
+            selected: self.selected,
+            detached: std::mem::take(&mut self.detached),
+            ..Self::new(self.model, self.capacity)
+        };
+    }
+
+    /// Passes to the sequence `index`, from zero, the first being that of a new
+    /// session. The present one is retained with its saved state; one that has
+    /// not been selected before is at position zero.
+    pub fn select_sequence(&mut self, index: usize) {
+        if index == self.selected {
+            return;
+        }
+        let mut detached = std::mem::take(&mut self.detached);
+        if detached.len() <= index.max(self.selected) {
+            detached.resize_with(index.max(self.selected) + 1, || None);
+        }
+        let selected = detached[index]
+            .take()
+            .map_or_else(|| Self::new(self.model, self.capacity), |session| *session);
+        let present = std::mem::replace(self, selected);
+        let present_index = present.selected;
+        detached[present_index] = Some(Box::new(present));
+        self.selected = index;
+        self.detached = detached;
+    }
+
+    /// Discards the tokens and the saved state of the sequence `index`, which
+    /// is then at position zero.
+    pub fn discard_sequence(&mut self, index: usize) {
+        if index == self.selected {
+            self.reset();
+        } else if let Some(detached) = self.detached.get_mut(index) {
+            *detached = None;
+        }
     }
 
     /// Saves the state at the present position, in place of any saved

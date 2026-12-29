@@ -1,8 +1,8 @@
 //! Generation of text from a sequence evaluated on the device or on the host.
 //!
 //! [`generate`] continues a prompt; [`PromptCache`] does so without evaluating
-//! again what successive prompts have in common; [`Conversation`] holds the
-//! messages of a chat and answers them one after another. Each reports its
+//! again what successive prompts have in common, and [`PromptCaches`] for several
+//! conversations in alternation; [`Conversation`] holds the messages of a chat and answers them one after another. Each reports its
 //! progress and the text through a callback as it becomes available, by which
 //! the caller can also end the generation.
 
@@ -109,6 +109,16 @@ pub trait Sequence {
     /// Returns to the saved state, which remains saved. Panics if there is
     /// none.
     fn restore(&mut self) -> Result<(), GenerationError>;
+
+    /// Passes to the sequence `index`, from zero, the first being the one
+    /// selected at the beginning. The present one is retained with its saved
+    /// state; one that has not been selected before is at position zero. If it
+    /// fails, `index` is selected, and both sequences are at position zero.
+    fn select_sequence(&mut self, index: usize) -> Result<(), GenerationError>;
+
+    /// Discards the tokens and the saved state of the sequence `index`, which
+    /// is then at position zero.
+    fn discard_sequence(&mut self, index: usize);
 }
 
 impl Sequence for ReferenceSession<'_> {
@@ -144,6 +154,15 @@ impl Sequence for ReferenceSession<'_> {
     fn restore(&mut self) -> Result<(), GenerationError> {
         ReferenceSession::restore(self);
         Ok(())
+    }
+
+    fn select_sequence(&mut self, index: usize) -> Result<(), GenerationError> {
+        ReferenceSession::select_sequence(self, index);
+        Ok(())
+    }
+
+    fn discard_sequence(&mut self, index: usize) {
+        ReferenceSession::discard_sequence(self, index);
     }
 }
 
@@ -216,6 +235,14 @@ impl<Tr: Transport> Sequence for DeviceModel<'_, Tr> {
     fn restore(&mut self) -> Result<(), GenerationError> {
         Ok(DeviceModel::restore(self)?)
     }
+
+    fn select_sequence(&mut self, index: usize) -> Result<(), GenerationError> {
+        Ok(DeviceModel::select_sequence(self, index)?)
+    }
+
+    fn discard_sequence(&mut self, index: usize) {
+        DeviceModel::discard_sequence(self, index);
+    }
 }
 
 /// What a generation reports while it runs.
@@ -271,6 +298,9 @@ pub struct Generation {
     /// Number of prompt tokens that preceded these and had been evaluated for
     /// an earlier prompt.
     pub cached_tokens: usize,
+    /// Time taken to pass to the sequence that holds these, before the prompt
+    /// ([`PromptCaches`]).
+    pub selection_time: Duration,
     /// Time taken by the prompt, and the choice of the first token.
     pub prompt_time: Duration,
     /// The tokens generated, without the end-of-generation token.
@@ -408,6 +438,7 @@ fn generate_and_save(
     let interrupted_after = |prompt_tokens| Generation {
         prompt_tokens,
         cached_tokens: 0,
+        selection_time: Duration::ZERO,
         prompt_time: prompt_start.elapsed(),
         tokens: Vec::new(),
         evaluated: 0,
@@ -501,6 +532,7 @@ fn generate_and_save(
     Ok(Generation {
         prompt_tokens: prompt_tokens.len(),
         cached_tokens: 0,
+        selection_time: Duration::ZERO,
         prompt_time,
         tokens,
         evaluated,
@@ -521,6 +553,8 @@ fn generate_and_save(
 #[derive(Clone, Debug, Default)]
 pub struct PromptCache {
     evaluated: Vec<TokenId>,
+    /// The position of the saved state of the sequence, if any.
+    saved_position: Option<usize>,
 }
 
 impl PromptCache {
@@ -547,33 +581,20 @@ impl PromptCache {
         sampler: &mut Sampler,
         report: &mut Report<'_>,
     ) -> Result<Generation, GenerationError> {
-        if prompt_tokens.is_empty() {
-            return Err("the prompt contains no tokens".into());
-        }
-        if prompt_tokens.len() >= sequence.capacity() {
-            return Err(format!(
-                "the prompt of {} tokens leaves no room for an answer in the context of {}",
-                prompt_tokens.len(),
-                sequence.capacity()
-            )
-            .into());
-        }
+        check_length(prompt_tokens, sequence.capacity())?;
         // Left empty if the evaluation fails, so that the next one begins
         // again.
-        let mut evaluated = std::mem::take(&mut self.evaluated);
-        let common = common_length(&evaluated, prompt_tokens).min(prompt_tokens.len() - 1);
-        if evaluated.len() != sequence.position() || common < evaluated.len() {
-            match sequence.saved_position() {
-                Some(saved) if saved <= common => {
-                    sequence.restore()?;
-                    evaluated.truncate(saved);
-                }
-                _ => {
-                    sequence.reset();
-                    evaluated.clear();
-                }
-            }
+        let Self {
+            mut evaluated,
+            saved_position,
+        } = std::mem::take(self);
+        let retained = retained_length(&evaluated, saved_position, prompt_tokens);
+        if retained == 0 {
+            sequence.reset();
+        } else if retained < evaluated.len() {
+            sequence.restore()?;
         }
+        evaluated.truncate(retained);
         let cached_tokens = evaluated.len();
         // The penalties regard the whole prompt, and no abandoned answer.
         sampler.forget();
@@ -594,6 +615,136 @@ impl PromptCache {
         evaluated.extend(&prompt_tokens[cached_tokens..][..generation.prompt_tokens]);
         evaluated.extend(&generation.tokens[..generation.evaluated]);
         self.evaluated = evaluated;
+        self.saved_position = sequence.saved_position();
+        Ok(generation)
+    }
+
+    /// Number of leading tokens of `prompt_tokens`, of which there must be at
+    /// least one, that need not be evaluated again.
+    fn retained_length(&self, prompt_tokens: &[TokenId]) -> usize {
+        retained_length(&self.evaluated, self.saved_position, prompt_tokens)
+    }
+}
+
+/// Number of leading tokens of `prompt` that need not be evaluated again in a
+/// sequence of the tokens `evaluated` with a state saved at `saved_position`:
+/// all of `evaluated` or those before the saved state, but not the last token of
+/// the prompt, whose logits are needed.
+fn retained_length(
+    evaluated: &[TokenId],
+    saved_position: Option<usize>,
+    prompt: &[TokenId],
+) -> usize {
+    let common = common_length(evaluated, prompt).min(prompt.len() - 1);
+    if common == evaluated.len() {
+        common
+    } else {
+        saved_position
+            .filter(|&position| position <= common)
+            .unwrap_or(0)
+    }
+}
+
+/// Refuses a prompt that is empty or leaves no room in a context of `capacity`
+/// tokens.
+fn check_length(prompt: &[TokenId], capacity: usize) -> Result<(), GenerationError> {
+    if prompt.is_empty() {
+        return Err("the prompt contains no tokens".into());
+    }
+    if prompt.len() >= capacity {
+        return Err(format!(
+            "the prompt of {} tokens leaves no room for an answer in the context of {capacity}",
+            prompt.len(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// A [`PromptCache`] for each of several sequences, so that conversations that
+/// alternate need not be evaluated again.
+///
+/// A prompt does not state its conversation. It continues the sequence that
+/// spares it the most tokens. One that no sequence spares any, as the first of a
+/// conversation, takes the place of the sequence used least recently.
+#[derive(Clone, Debug)]
+pub struct PromptCaches {
+    /// By the index of the sequence.
+    caches: Vec<PromptCache>,
+    /// The indices of the sequences, the one used most recently last.
+    by_use: Vec<usize>,
+}
+
+impl PromptCaches {
+    /// Caches for `count` sequences, at least one.
+    ///
+    /// # Panics
+    ///
+    /// If `count` is zero.
+    pub fn new(count: usize) -> Self {
+        assert!(count > 0, "a prompt requires a sequence");
+        Self {
+            caches: vec![PromptCache::default(); count],
+            // The first sequence, which is selected, is the first to be used.
+            by_use: (0..count).collect(),
+        }
+    }
+
+    /// As [`PromptCache::generate`], after selecting among the sequences of
+    /// `sequence`, which must be used for these caches alone.
+    ///
+    /// # Errors
+    ///
+    /// As [`PromptCache::generate`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate(
+        &mut self,
+        sequence: &mut dyn Sequence,
+        tokeniser: &Tokeniser,
+        prompt_tokens: &[TokenId],
+        expected_departure: Option<usize>,
+        token_limit: usize,
+        sampler: &mut Sampler,
+        report: &mut Report<'_>,
+    ) -> Result<Generation, GenerationError> {
+        check_length(prompt_tokens, sequence.capacity())?;
+        let present = self.by_use[self.by_use.len() - 1];
+        let (index, retained) = self
+            .by_use
+            .iter()
+            .map(|&index| (index, self.caches[index].retained_length(prompt_tokens)))
+            // The least recently used of several equals.
+            .rev()
+            .max_by_key(|&(_, retained)| retained)
+            .expect("there is at least one sequence");
+        self.by_use.retain(|&other| other != index);
+        self.by_use.push(index);
+
+        let start = Instant::now();
+        // What a failure has left need not be retained.
+        if self.caches[present].evaluated.is_empty() {
+            sequence.discard_sequence(present);
+        }
+        if retained == 0 {
+            self.caches[index] = PromptCache::default();
+            sequence.discard_sequence(index);
+        }
+        if let Err(error) = sequence.select_sequence(index) {
+            self.caches[present] = PromptCache::default();
+            self.caches[index] = PromptCache::default();
+            return Err(error);
+        }
+        let selection_time = start.elapsed();
+        let mut generation = self.caches[index].generate(
+            sequence,
+            tokeniser,
+            prompt_tokens,
+            expected_departure,
+            token_limit,
+            sampler,
+            report,
+        )?;
+        generation.selection_time = selection_time;
         Ok(generation)
     }
 }
@@ -792,6 +943,10 @@ pub(crate) mod tests {
         capacity: usize,
         resets: usize,
         saved: Option<usize>,
+        /// The index of the present sequence.
+        selected: usize,
+        /// The tokens and the saved positions of the others.
+        detached: std::collections::HashMap<usize, (Vec<TokenId>, Option<usize>)>,
         fails: bool,
         batch_length: usize,
         /// The number of tokens of each batch evaluated.
@@ -817,6 +972,8 @@ pub(crate) mod tests {
                 capacity,
                 resets: 0,
                 saved: None,
+                selected: 0,
+                detached: Default::default(),
                 fails: false,
                 batch_length: 1,
                 batches: Vec::new(),
@@ -919,6 +1076,36 @@ pub(crate) mod tests {
         fn restore(&mut self) -> Result<(), GenerationError> {
             self.evaluated.truncate(self.saved.unwrap());
             Ok(())
+        }
+
+        fn select_sequence(&mut self, index: usize) -> Result<(), GenerationError> {
+            let selected = self.detached.remove(&index);
+            if index == self.selected {
+                return Ok(());
+            }
+            let (evaluated, saved) = if self.fails {
+                self.detached.remove(&self.selected);
+                Default::default()
+            } else {
+                let present = (std::mem::take(&mut self.evaluated), self.saved);
+                self.detached.insert(self.selected, present);
+                selected.unwrap_or_default()
+            };
+            self.evaluated = evaluated;
+            self.saved = saved;
+            self.selected = index;
+            if self.fails {
+                return Err("failure".into());
+            }
+            Ok(())
+        }
+
+        fn discard_sequence(&mut self, index: usize) {
+            if index == self.selected {
+                self.reset();
+            } else {
+                self.detached.remove(&index);
+            }
         }
     }
 
@@ -1189,6 +1376,86 @@ pub(crate) mod tests {
         assert_eq!(retried.prompt_tokens, 7);
         conversation.clear();
         assert_eq!(conversation.messages(), &messages[..1]);
+    }
+
+    /// Continues `prompt` by one token; returns the numbers of tokens cached
+    /// and evaluated.
+    fn continue_prompt(
+        caches: &mut PromptCaches,
+        sequence: &mut Scripted,
+        prompt: &[TokenId],
+        expected_departure: Option<usize>,
+    ) -> Result<(usize, usize), GenerationError> {
+        let generation = caches.generate(
+            sequence,
+            &tokeniser(),
+            prompt,
+            expected_departure,
+            1,
+            &mut greedy(),
+            &mut |_| ControlFlow::Continue(()),
+        )?;
+        assert_eq!(sequence.evaluated, prompt);
+        Ok((generation.cached_tokens, generation.prompt_tokens))
+    }
+
+    #[test]
+    fn alternating_prompts_continue_their_sequences() {
+        let mut sequence = Scripted::new(&[4; 20], 16);
+        let mut caches = PromptCaches::new(2);
+        let mut run = |prompt: &[TokenId], departure| {
+            continue_prompt(&mut caches, &mut sequence, prompt, departure).unwrap()
+        };
+        assert_eq!(run(&[0, 1, 2], None), (0, 3));
+        // The beginning in common does not suffice without a saved state.
+        assert_eq!(run(&[0, 1, 3, 3], Some(3)), (0, 4));
+        assert_eq!(run(&[0, 1, 2, 4], None), (3, 1));
+        // From the saved state, and with it retained by the other sequence.
+        assert_eq!(run(&[0, 1, 3, 2, 2], None), (3, 2));
+        assert_eq!(run(&[0, 1, 2, 4, 4], None), (4, 1));
+        assert_eq!(run(&[0, 1, 3, 4], None), (3, 1));
+        // A third conversation takes the place of that used least recently.
+        assert_eq!(run(&[2, 2], None), (0, 2));
+        assert_eq!(run(&[0, 1, 3, 4, 0], None), (4, 1));
+        assert_eq!(run(&[0, 1, 2, 4, 4, 0], None), (0, 6));
+        assert_eq!(run(&[2, 2, 2], None), (0, 3));
+    }
+
+    #[test]
+    fn one_sequence_serves_one_conversation() {
+        let mut sequence = Scripted::new(&[4; 20], 16);
+        let mut caches = PromptCaches::new(1);
+        let mut run =
+            |prompt: &[TokenId]| continue_prompt(&mut caches, &mut sequence, prompt, None).unwrap();
+        assert_eq!(run(&[0, 1]), (0, 2));
+        assert_eq!(run(&[0, 1, 2]), (2, 1));
+        assert_eq!(run(&[1, 1]), (0, 2));
+        assert_eq!(run(&[0, 1, 2, 3]), (0, 4));
+    }
+
+    #[test]
+    fn a_failure_leaves_the_other_sequences() {
+        let mut sequence = Scripted::new(&[4; 20], 16);
+        let mut caches = PromptCaches::new(3);
+        let mut run = |sequence: &mut Scripted, prompt: &[TokenId]| {
+            continue_prompt(&mut caches, sequence, prompt, None)
+        };
+        run(&mut sequence, &[0, 1]).unwrap();
+        run(&mut sequence, &[1, 1]).unwrap();
+        // A prompt refused, which selects no sequence.
+        assert!(run(&mut sequence, &[2; 16]).is_err());
+        assert!(run(&mut sequence, &[]).is_err());
+        assert_eq!(sequence.selected, 1);
+        // In the evaluation, then in the selection, by which the present
+        // sequence and that selected are lost.
+        sequence.fails = true;
+        assert!(run(&mut sequence, &[1, 1, 1]).is_err());
+        assert!(run(&mut sequence, &[2, 2]).is_err());
+        sequence.fails = false;
+        assert_eq!(run(&mut sequence, &[0, 1, 1]).unwrap(), (2, 1));
+        assert_eq!(run(&mut sequence, &[1, 1, 1]).unwrap(), (0, 3));
+        assert_eq!(run(&mut sequence, &[2, 2]).unwrap(), (0, 2));
+        assert_eq!(run(&mut sequence, &[0, 1, 1, 1]).unwrap(), (3, 1));
     }
 
     #[test]

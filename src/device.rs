@@ -99,6 +99,15 @@
 //! on the last card. [`divide_layers`] chooses the division from the memory of
 //! each card. Two parts may be placed on one card, which serves for tests.
 //!
+//! # Several sequences
+//!
+//! The device holds the state of one sequence. [`DeviceModel::select_sequence`]
+//! exchanges it for that of another, which the host keeps meanwhile: the
+//! recurrent state, and the caches as far as they are occupied. The time of an
+//! exchange is that of the transfers, small against the evaluation of a long
+//! prompt, and neither the programs nor the device memory depend on the number
+//! of sequences.
+//!
 //! # Memory
 //!
 //! Every weight of a part is placed in one region of device DRAM, which is
@@ -868,10 +877,45 @@ pub struct ModelPart<'a, Tr: Transport> {
     /// The regions `(address, bytes)` of the state that a later token
     /// overwrites: the recurrent state and the open keys of the indexers.
     overwritten_regions: Vec<(u64, usize)>,
+    /// The regions of the state to which each position adds: the keys and the
+    /// values of each head, and the block keys of the indexers.
+    appended_regions: Vec<AppendedRegion>,
+}
+
+/// A region of the state of a sequence of which the first `n` positions occupy
+/// the beginning, in units of several positions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AppendedRegion {
+    address: u64,
+    /// Positions of one unit.
+    unit_positions: usize,
+    /// Bytes of one unit.
+    unit_bytes: usize,
+}
+
+impl AppendedRegion {
+    /// Bytes that hold the first `positions` positions.
+    fn occupied_bytes(&self, positions: usize) -> usize {
+        positions.div_ceil(self.unit_positions) * self.unit_bytes
+    }
+}
+
+/// The regions of a key or value cache at `address`, one for each head: both
+/// layouts keep the positions of a head in blocks of [`DECODE_BLOCK`].
+fn head_cache_regions(shape: &HeadShape, address: u64) -> impl Iterator<Item = AppendedRegion> {
+    let head_bytes = shape.cache_bytes() / u64::from(shape.kv_heads);
+    let unit_bytes = head_bytes / u64::from(shape.context / DECODE_BLOCK);
+    (0..u64::from(shape.kv_heads)).map(move |head| AppendedRegion {
+        address: address + head * head_bytes,
+        unit_positions: DECODE_BLOCK as usize,
+        unit_bytes: unit_bytes as usize,
+    })
 }
 
 /// A model placed on one card or divided by layers between several, together
-/// with the key/value cache and the recurrent state of one sequence.
+/// with the key/value cache and the recurrent state of one sequence. Those of
+/// other sequences are held on the host
+/// ([`select_sequence`](DeviceModel::select_sequence)).
 pub struct DeviceModel<'a, Tr: Transport> {
     reference: &'a ReferenceModel,
     /// The parts in the order of their layers, at least one.
@@ -898,9 +942,25 @@ pub struct DeviceModel<'a, Tr: Transport> {
     /// The tokens of the last step that remain and may be withdrawn.
     trial: TrialStep,
     saved: Option<SavedState>,
+    /// The index of the sequence on the device.
+    selected: usize,
+    /// The other sequences by index; `None` for one without evaluated tokens.
+    detached: Vec<Option<DetachedSequence>>,
 }
 
-/// A copy of the state of a sequence, made by [`DeviceModel::save`].
+/// A sequence that [`DeviceModel::select_sequence`] has moved to the host.
+struct DetachedSequence {
+    /// The state at its last position.
+    present: SavedState,
+    /// The state to which [`DeviceModel::restore`] returns.
+    saved: Option<SavedState>,
+    /// The contents of the appended regions up to the last position, those of
+    /// the first part first.
+    appended: Vec<Vec<u8>>,
+}
+
+/// A copy of the state of a sequence but for the regions to which later tokens
+/// only append, made by [`DeviceModel::save`].
 struct SavedState {
     position: usize,
     preceding_tokens: Vec<u32>,
@@ -1808,24 +1868,41 @@ impl<'a, Tr: Transport> ModelPart<'a, Tr> {
             launcher.evict(next_recurrent, evicted_bytes)?;
         }
         let mut overwritten_regions = Vec::new();
+        let mut appended_regions = Vec::new();
         if recurrent_bytes > 0 {
             overwritten_regions.push((next_recurrent, recurrent_bytes as usize));
         }
         let mut next_indexer = next_recurrent + recurrent_bytes;
         let mut place_state = |layer: &reference::Layer| -> Result<LayerState, DeviceError> {
             Ok(match layer.mixer {
-                reference::TokenMixer::Attention(_) => LayerState {
-                    mixer: [
+                reference::TokenMixer::Attention(_) => {
+                    let mixer = [
                         device.alloc(shape.heads.cache_bytes())?.addr,
                         device.alloc(shape.heads.cache_bytes())?.addr,
-                    ],
-                    indexer: shape.indexer.map(|_| {
+                    ];
+                    for cache in mixer {
+                        appended_regions.extend(head_cache_regions(&shape.heads, cache));
+                    }
+                    let indexer = shape.indexer.map(|indexer| {
                         let open_keys = next_indexer;
+                        let block_keys = open_keys + open_key_bytes;
                         next_indexer += open_key_bytes + block_key_bytes;
                         overwritten_regions.push((open_keys, open_key_bytes as usize));
-                        [open_keys, open_keys + open_key_bytes]
-                    }),
-                },
+                        // The keys of 16 consecutive blocks are interleaved.
+                        let unit_positions = DECODE_BLOCK * indexer.block_length;
+                        appended_regions.push(AppendedRegion {
+                            address: block_keys,
+                            unit_positions: unit_positions as usize,
+                            unit_bytes: et_llm::abi::block_key_bytes(
+                                unit_positions,
+                                indexer.block_length,
+                                indexer.key_length,
+                            ) as usize,
+                        });
+                        [open_keys, block_keys]
+                    });
+                    LayerState { mixer, indexer }
+                }
                 reference::TokenMixer::DeltaNet(_) => {
                     let ring = next_recurrent;
                     next_recurrent += ring_bytes + state_bytes;
@@ -1897,6 +1974,7 @@ impl<'a, Tr: Transport> ModelPart<'a, Tr> {
             recurrent_state_bytes: recurrent_bytes,
             indexer_state_bytes: indexer_bytes,
             overwritten_regions,
+            appended_regions,
         })
     }
 
@@ -2026,6 +2104,8 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             prediction: (capacity.draft_length > 0).then(PredictionProgress::default),
             trial: TrialStep::default(),
             saved: None,
+            selected: 0,
+            detached: Vec::new(),
         })
     }
 
@@ -2051,6 +2131,24 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             part.overwritten_regions
                 .iter()
                 .map(|&(address, bytes)| (part.device, address, bytes))
+        })
+    }
+
+    /// The device, the address and the occupied size at `positions` positions of
+    /// each region of the state to which positions are added, those of the first
+    /// part first.
+    fn appended_regions(
+        &self,
+        positions: usize,
+    ) -> impl Iterator<Item = (&'a Device<Tr>, u64, usize)> {
+        self.parts.iter().flat_map(move |part| {
+            part.appended_regions.iter().map(move |region| {
+                (
+                    part.device,
+                    region.address,
+                    region.occupied_bytes(positions),
+                )
+            })
         })
     }
 
@@ -2138,10 +2236,16 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
     /// [`DeviceError::Device`] for transfer and launch failures, after which no
     /// state is saved.
     pub fn save(&mut self) -> Result<(), DeviceError> {
-        let (mut regions, mut residual) = self
-            .saved
-            .take()
-            .map_or_else(Default::default, |saved| (saved.regions, saved.residual));
+        let replaced = self.saved.take();
+        self.saved = Some(self.copy_state(replaced)?);
+        Ok(())
+    }
+
+    /// Copies the state at the present position to the host, as
+    /// [`save`](Self::save) describes, in the memory of `replaced`.
+    fn copy_state(&mut self, replaced: Option<SavedState>) -> Result<SavedState, DeviceError> {
+        let (mut regions, mut residual) =
+            replaced.map_or_else(Default::default, |state| (state.regions, state.residual));
         for part in &self.parts {
             part.decoder.settle(self.position as u32)?;
         }
@@ -2167,13 +2271,12 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             contents.resize(bytes, 0);
             device.memcpy_d2h(address, contents)?;
         }
-        self.saved = Some(SavedState {
+        Ok(SavedState {
             position: self.position,
             preceding_tokens: self.preceding_tokens.clone(),
             residual,
             regions,
-        });
-        Ok(())
+        })
     }
 
     /// The position of the saved state, if any.
@@ -2192,7 +2295,15 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
     ///
     /// If no state is saved.
     pub fn restore(&mut self) -> Result<(), DeviceError> {
-        let saved = self.saved.as_ref().expect("a state is saved");
+        let saved = self.saved.take().expect("a state is saved");
+        let restored = self.write_state(&saved);
+        self.saved = Some(saved);
+        restored
+    }
+
+    /// Returns to `saved`, a state of the sequence whose appended regions the
+    /// device holds.
+    fn write_state(&mut self, saved: &SavedState) -> Result<(), DeviceError> {
         for (contents, (device, address, _)) in saved.regions.iter().zip(self.overwritten_regions())
         {
             device.memcpy_h2d(contents, address)?;
@@ -2214,6 +2325,91 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         self.trial.tokens.clear();
         self.position = saved.position;
         self.preceding_tokens.clone_from(&saved.preceding_tokens);
+        Ok(())
+    }
+
+    /// Passes to the sequence `index`, from zero, the first being that of a new
+    /// model. The state of the present sequence, with its saved state, is moved
+    /// to the host, and that of the other to the device; one without evaluated
+    /// tokens is at position zero without a saved state.
+    ///
+    /// The host holds, for each sequence but the present, the occupied part of
+    /// the caches and two copies of the recurrent state. The device memory does
+    /// not depend on the number of sequences. The caches are coherent with DMA
+    /// between steps, as [`save`](Self::save) describes for the recurrent state.
+    ///
+    /// # Errors
+    ///
+    /// [`DeviceError::Device`] for transfer and launch failures, after which
+    /// both sequences are lost: `index` is selected, at position zero.
+    pub fn select_sequence(&mut self, index: usize) -> Result<(), DeviceError> {
+        if index == self.selected {
+            return Ok(());
+        }
+        if self.detached.len() <= index.max(self.selected) {
+            self.detached
+                .resize_with(index.max(self.selected) + 1, || None);
+        }
+        let selected = self.detached[index].take();
+        let present = std::mem::replace(&mut self.selected, index);
+        let detached = self.detach();
+        self.reset();
+        self.detached[present] = detached?;
+        let Some(selected) = selected else {
+            return Ok(());
+        };
+        let attached = self.attach(selected);
+        if attached.is_err() {
+            self.reset();
+            self.detached[present] = None;
+        }
+        attached
+    }
+
+    /// Discards the tokens and the saved state of the sequence `index`, which
+    /// is then at position zero. The present sequence is [`reset`](Self::reset).
+    pub fn discard_sequence(&mut self, index: usize) {
+        if index == self.selected {
+            self.reset();
+        } else if let Some(detached) = self.detached.get_mut(index) {
+            *detached = None;
+        }
+    }
+
+    /// Copies the present sequence to the host; `None` if it has no tokens. Its
+    /// saved state is moved.
+    fn detach(&mut self) -> Result<Option<DetachedSequence>, DeviceError> {
+        if self.position == 0 {
+            return Ok(None);
+        }
+        let present = self.copy_state(None)?;
+        let appended = self
+            .appended_regions(present.position)
+            .map(|(device, address, bytes)| {
+                let mut contents = vec![0; bytes];
+                device.memcpy_d2h(address, &mut contents)?;
+                Ok(contents)
+            })
+            .collect::<Result<_, DeviceError>>()?;
+        Ok(Some(DetachedSequence {
+            present,
+            saved: self.saved.take(),
+            appended,
+        }))
+    }
+
+    /// Writes `sequence` to the device in place of the present one.
+    fn attach(&mut self, sequence: DetachedSequence) -> Result<(), DeviceError> {
+        let position = sequence.present.position;
+        for (contents, (device, address, _)) in sequence
+            .appended
+            .iter()
+            .zip(self.appended_regions(position))
+        {
+            device.memcpy_h2d(contents, address)?;
+        }
+        self.write_state(&sequence.present)?;
+        self.saved = sequence.saved;
         Ok(())
     }
 
@@ -3671,6 +3867,109 @@ mod tests {
             draft(on_device, TOKENS[0], 1);
             trial(on_device, 1);
             computed.into_inner()
+        }
+
+        /// Sequences evaluated in alternation compute the logits of the same
+        /// sequences evaluated one after the other, exactly.
+        fn check_alternation(model: &ReferenceModel, draft_length: usize) {
+            const SEQUENCES: usize = 3;
+            let (device, kernel, n_shires) = open_emulator();
+            let capacity = DeviceCapacity {
+                positions: CAPACITY,
+                batch_length: 5,
+                draft_length,
+            };
+            // The first evaluation of a sequence retains one token of its trial.
+            let saved_position = |sequence| 2 + sequence + usize::from(draft_length > 0);
+            // The tokens of each sequence differ from the first onwards.
+            let token = |sequence: usize, position: usize| {
+                TOKENS[(position + 5 * sequence) % CAPACITY] ^ sequence as u32
+            };
+            // One of four evaluations of a sequence, of different lengths in
+            // different sequences; the last begins from the saved state.
+            let evaluate = |on_device: &mut DeviceModel<'_, _>, sequence: usize, stage: usize| {
+                let mut computed = Vec::new();
+                if stage == 1 {
+                    on_device.save().unwrap();
+                } else if stage == 3 {
+                    assert_eq!(on_device.saved_position(), Some(saved_position(sequence)));
+                    on_device.restore().unwrap();
+                }
+                let first = on_device.position();
+                let length = if stage == 0 { 2 + sequence } else { 3 };
+                let tokens: Vec<u32> = (first..first + length)
+                    .map(|position| token(sequence, position))
+                    .collect();
+                computed.extend_from_slice(on_device.evaluate_batch_with_logits(&tokens).unwrap());
+                if draft_length > 0 {
+                    // The next sequence is selected with a token withdrawn and
+                    // the updates of a trial pending.
+                    let next = token(sequence, first + length);
+                    let proposals = on_device.draft(next, draft_length).unwrap();
+                    computed.extend_from_slice(&on_device.logits);
+                    let trial = [&[next], &proposals[..]].concat();
+                    computed.extend_from_slice(on_device.evaluate_trial(&trial).unwrap());
+                    on_device.withdraw(proposals.len());
+                }
+                computed
+            };
+            let [successive, alternating, divided] =
+                [(&[2][..], false), (&[2], true), (&[1, 1], true)].map(
+                    |(layer_counts, alternates)| {
+                        let mut on_device = upload_divided(
+                            model,
+                            &device,
+                            &kernel,
+                            n_shires,
+                            layer_counts,
+                            capacity,
+                            MatrixStorage::F16,
+                        );
+                        let mut computed = vec![Vec::new(); SEQUENCES];
+                        for step in 0..4 * SEQUENCES {
+                            let (sequence, stage) = if alternates {
+                                (step % SEQUENCES, step / SEQUENCES)
+                            } else {
+                                (step / 4, step % 4)
+                            };
+                            if alternates {
+                                on_device.select_sequence(sequence).unwrap();
+                            } else if stage == 0 {
+                                on_device.reset();
+                            }
+                            computed[sequence].push(evaluate(&mut on_device, sequence, stage));
+                        }
+                        if alternates {
+                            on_device.discard_sequence(0);
+                            on_device.select_sequence(0).unwrap();
+                            assert_eq!(
+                                (on_device.position(), on_device.saved_position()),
+                                (0, None)
+                            );
+                            on_device.select_sequence(1).unwrap();
+                            assert_eq!(on_device.saved_position(), Some(saved_position(1)));
+                        }
+                        computed
+                    },
+                );
+            assert!(successive == alternating, "sequences in alternation");
+            assert!(successive == divided, "sequences of the divided model");
+        }
+
+        #[test]
+        fn alternates_hybrid() {
+            check_alternation(&randomised_model(hybrid_model()), 0);
+        }
+
+        #[test]
+        fn alternates_qwen4() {
+            check_alternation(&randomised_model(qwen4_model(true)), 0);
+        }
+
+        #[test]
+        fn alternates_speculating() {
+            let model = predicting_model().with_weight_rounding(WeightRounding::F16);
+            check_alternation(&model, 2);
         }
 
         #[test]

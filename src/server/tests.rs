@@ -28,7 +28,12 @@ fn start(script: &[TokenId], capacity: usize) -> SocketAddr {
 }
 
 /// Serves a model evaluated by `sequence`, as [`start`] does.
-fn serve(mut sequence: Scripted) -> SocketAddr {
+fn serve(sequence: Scripted) -> SocketAddr {
+    serve_conversations(sequence, 1)
+}
+
+/// [`serve`], with the state of `conversation_count` conversations retained.
+fn serve_conversations(mut sequence: Scripted, conversation_count: usize) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     std::thread::spawn(move || {
@@ -39,6 +44,7 @@ fn serve(mut sequence: Scripted) -> SocketAddr {
             tokeniser: &tokeniser,
             template: Some(&template),
             defaults: Defaults::default(),
+            conversation_count,
         };
         server.serve(&listener, &mut sequence, &mut |_| {})
     });
@@ -123,6 +129,33 @@ fn chat_is_streamed_and_continued() {
     assert_eq!(lines[0]["message"]["content"], "e");
     assert_eq!(lines[0]["prompt_eval_count"], 8);
     assert_eq!(lines[0]["prompt_eval_cached_count"], 5);
+}
+
+#[test]
+fn conversations_alternate() {
+    // The numbers of prompt tokens taken from the cache by two conversations of
+    // two questions each, in alternation.
+    let cached = |conversation_count| {
+        let sequence = Scripted::new(&[2, 3, END].repeat(4), 20);
+        let address = serve_conversations(sequence, conversation_count);
+        let mut conversations =
+            ["e", "d"].map(|text| vec![json!({"role": "user", "content": text})]);
+        let mut counts = Vec::new();
+        for _ in 0..2 {
+            for messages in &mut conversations {
+                let body = json!({"model": "Model-Q8_0", "stream": false, "messages": messages});
+                let (status, lines) = post(address, "/api/chat", &body);
+                assert_eq!(status, 200);
+                assert_eq!(lines[0]["message"]["content"], "cd");
+                counts.push(lines[0]["prompt_eval_cached_count"].as_u64().unwrap());
+                messages.push(lines[0]["message"].clone());
+                messages.push(json!({"role": "user", "content": "c"}));
+            }
+        }
+        counts
+    };
+    assert_eq!(cached(1), [0, 0, 0, 0]);
+    assert_eq!(cached(2), [0, 0, 5, 5]);
 }
 
 #[test]

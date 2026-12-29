@@ -22,7 +22,8 @@ that describes each:
 
 - [ ] Speculative decoding: proposals withheld when the prediction layer is
       uncertain, and the choice of the default number (milestone 8).
-- [ ] A cache and a recurrent state for each conversation (milestone 9).
+- [x] A cache and a recurrent state for each conversation (milestone 9); the
+      time of a change on hardware remains to be measured.
 - [x] Tools in the chat template and in the answers (milestone 9).
 - [ ] A trial with a client written for Ollama, and the corrections it calls
       for (milestone 9).
@@ -30,7 +31,7 @@ that describes each:
       recovery of a long-running server from errors and timeouts.
 - [ ] The comparison with llama.cpp on the same files, Qwen 4 included.
 - [x] A model divided by layers between two cards (milestone 10): verified on
-      aifoundry1 with Qwen3.5 0.8B (2026-12-29); Qwen 4 is to follow.
+      aifoundry1 with Qwen3.5 0.8B and Qwen 4 (2026-12-29).
 - [ ] The release: et-llm 0.13.0 published and required without the local
       patch, a user guide, and et-llama-rs 1.0.0.
 
@@ -1495,9 +1496,21 @@ argument from the outset, with one the only value supported at first.
       Qwen 4 showed that its file holds `<think>` and `</think>` as control
       tokens, which were lost from the text, so that the reasoning was not
       separated from the answer; these two tags are now kept.
-- [ ] A key/value cache and a recurrent state (63 MB for Qwen 4) for each of
-      several conversations. The server has one sequence, so that clients that
-      alternate evaluate each prompt from its beginning.
+- [x] A key/value cache and a recurrent state (63 MB for Qwen 4) for each of
+      several conversations (`DeviceModel::select_sequence`,
+      `generation::PromptCaches`, `serve --conversations`, 2026-12-29). The
+      device holds the state of one sequence, since the addresses of the state
+      are part of the decoder's programs, and the host that of the others. A
+      request does not name its conversation: a prompt continues the sequence
+      that spares it the most tokens, or replaces that used least recently. In
+      the emulator three sequences in alternation, with saved states, drafts and
+      a divided model, give exactly the logits of each alone. From the times
+      measured for the saved state, a change is estimated at 50 ms for Qwen 4,
+      besides its caches of 21.5 KB per position; the time on hardware remains
+      to be measured (`check_alternation` in `tests/device.rs`).
+- [ ] A system prompt that several conversations have in common evaluated once.
+      Each evaluates it from its beginning; a state saved after the system
+      prompt would have to be copied between sequences.
 - [x] Tools: their description in the chat template and the calls in the
       answer, which agents require of a model (`tools`, 2026-12-29). The forms
       of Qwen3.5 to Qwen 4 and of Qwen2.5 are read. The bare JSON of Llama 3.1
@@ -1509,8 +1522,11 @@ argument from the outset, with one the only value supported at first.
 ### 10. Two cards
 
 aifoundry1 holds two ET-SoC-1 cards (2026-12-29), each on its own root port of
-the processor. Card 0 reports 34.27 GB of user DRAM and card 1 17.09 GB; the
-two are otherwise alike. Four uses, in the order of work:
+the processor. Card 0 reports 34.27 GB of user DRAM and card 1 17.09 GB. They
+are different boards: card 0 has 32 GB from Micron and card 1 16 GB from
+SK Hynix, with different part numbers and power management firmware (1.6.1 and
+1.3.0), and otherwise the same firmware (release 1.4.0). Four uses, in the order
+of work:
 
 - [x] One copy of the model on each card. `--device` selects the card, so that
       two processes serve two conversations. On aifoundry1 (2026-12-29), two
@@ -1533,8 +1549,18 @@ two are otherwise alike. Four uses, in the order of work:
         tokens/s against 51.77 undivided, with 35 of 35 logit vectors equal.
         The handover and the further launch are therefore not the cause as
         such. The cost arises from the use of two cards, of which each is idle
-        while the other computes, or from the host of aifoundry1. Qwen 4, with
-        a token of 75 ms, distinguishes a constant from a proportional cost.
+        while the other computes, or from the host of aifoundry1.
+      - Qwen 4 (2026-12-29), layers 0 to 20 on card 0 (10.63 GB of
+        weights) and 21 to 39 on card 1 (10.14 GB): 13.0 tokens/s against 13.7
+        on card 0 alone, with the same text of 128 tokens. A token takes 77.2 ms
+        against 72.8. If card 1 is slower by 4 %, as with Qwen3.5, that
+        accounts for about 1.5 of the 4.4 ms. The remainder, about 3 ms,
+        exceeds the 1 ms of Qwen3.5, so that the cost grows with the
+        computation and is not a constant of the handover. The cycles per token
+        fall by 16 % (45.8 M against 54.6 M) although the time rises, which
+        indicates a lower clock on the two cards: the cycles spent waiting for
+        memory fall with the clock. That a card which is idle half of the time
+        lowers its clock would explain this, but has not been measured.
       - Prompt of 397 tokens in batches of 64: 606.5 tokens/s against 664.2.
       - `divide_layers` chooses the number of layers of each part: the division
         whose heaviest part has the least weight, among those that fit the

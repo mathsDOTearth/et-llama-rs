@@ -466,6 +466,7 @@ fn device_agrees_with_reference(
             schedules,
         );
         check_saved_state(&mut on_device, &prompt);
+        check_alternation(&mut on_device, &prompt);
         check_batches(&model, &mut on_device, &prompt);
     }
 }
@@ -560,6 +561,47 @@ fn check_saved_state<Tr: Transport>(on_device: &mut DeviceModel<'_, Tr>, prompt:
         "state saved in {save_time:?} and restored in {restore_time:?} at position \
          {saved_position}; {} evaluations repeated exactly",
         remainder.len()
+    );
+}
+
+/// Evaluates `prompt`, and in alternation with it a second sequence that begins
+/// at its second token; the logits must be those of each sequence alone.
+fn check_alternation<Tr: Transport>(on_device: &mut DeviceModel<'_, Tr>, prompt: &[TokenId]) {
+    let sequences = [prompt, &prompt[1..]];
+    let expected = sequences.map(|tokens| {
+        on_device.reset();
+        tokens
+            .iter()
+            .map(|&token| on_device.evaluate_with_logits(token).unwrap().to_vec())
+            .collect::<Vec<_>>()
+    });
+    on_device.reset();
+    let mut selection_time = std::time::Duration::ZERO;
+    let mut selections = 0;
+    for position in 0..prompt.len() {
+        for (index, (tokens, expected)) in sequences.iter().zip(&expected).enumerate() {
+            let Some(&token) = tokens.get(position) else {
+                continue;
+            };
+            let start = std::time::Instant::now();
+            on_device.select_sequence(index).unwrap();
+            selection_time += start.elapsed();
+            selections += 1;
+            assert_eq!(on_device.position(), position);
+            let logits = on_device.evaluate_with_logits(token).unwrap();
+            assert!(
+                logits == expected[position],
+                "sequence {index} at position {position} differs in alternation"
+            );
+        }
+    }
+    on_device.select_sequence(0).unwrap();
+    on_device.discard_sequence(1);
+    eprintln!(
+        "two sequences in alternation repeated exactly; mean selection time {:?} over \
+         {selections} selections at positions up to {}",
+        selection_time / selections,
+        prompt.len()
     );
 }
 
