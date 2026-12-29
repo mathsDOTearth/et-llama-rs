@@ -156,6 +156,94 @@ fn generation_applies_the_options() {
     assert_eq!(load["done_reason"], "load");
 }
 
+/// Passes `pieces` of an answer in which tools are offered to a reply on a
+/// connection; returns the objects that the client receives.
+fn reply_with_calls(pieces: &[&str], is_streamed: bool) -> Vec<Value> {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut connection, _) = listener.accept().unwrap();
+    let tools = Tools::new(&[json!({"function": {
+        "name": "f",
+        "parameters": {"properties": {"n": {"type": "integer"}}},
+    }})])
+    .unwrap();
+    let mut reply = Reply {
+        connection: &mut connection,
+        origin: None,
+        endpoint: Endpoint::Chat,
+        model: "m",
+        is_streamed,
+        is_begun: false,
+        reasoning: String::new(),
+        content: String::new(),
+        calls: Vec::new(),
+        call_count: 0,
+    };
+    let mut writer = AnswerWriter {
+        splitter: Some(AnswerSplitter::new("<think>")),
+        calls: Some(CallReader::new(&tools)),
+    };
+    for piece in pieces {
+        writer.push(&mut reply, piece).unwrap();
+    }
+    writer.finish(&mut reply).unwrap();
+    reply.finish("stop", Map::new()).unwrap();
+    drop(connection);
+    let mut response = String::new();
+    client.read_to_string(&mut response).unwrap();
+    response
+        .lines()
+        .filter(|line| line.starts_with('{'))
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn calls_of_tools_are_returned_apart_from_the_text() {
+    let call = "<tool_call>\n<function=f>\n<parameter=n>\n2\n</parameter>\n</function>\n";
+    let pieces = [
+        "why <tool_call>",
+        "\n</think>\n\nI look.\n\n",
+        call,
+        "</tool_call>",
+        "\n",
+        call,
+        "</tool_call>",
+    ];
+    let check_calls = |calls: &[&Value]| {
+        assert_eq!(calls.len(), 2);
+        for (index, call) in calls.iter().enumerate() {
+            assert_eq!(
+                call["function"],
+                json!({"index": index, "name": "f", "arguments": {"n": 2}})
+            );
+        }
+        assert_ne!(calls[0]["id"], calls[1]["id"]);
+    };
+
+    let whole = reply_with_calls(&pieces, false);
+    assert_eq!(whole.len(), 1);
+    let message = &whole[0]["message"];
+    assert_eq!(message["thinking"], "why <tool_call>");
+    assert_eq!(message["content"], "I look.");
+    let calls = message["tool_calls"].as_array().unwrap();
+    check_calls(&calls.iter().collect::<Vec<_>>());
+
+    let lines = reply_with_calls(&pieces, true);
+    let calls: Vec<&Value> = lines
+        .iter()
+        .filter_map(|line| line["message"]["tool_calls"].as_array())
+        .flatten()
+        .collect();
+    check_calls(&calls);
+    let content: String = lines
+        .iter()
+        .filter_map(|line| line["message"]["content"].as_str())
+        .collect();
+    assert_eq!(content, "I look.");
+    assert_eq!(lines.last().unwrap()["done"], true);
+}
+
 #[test]
 fn requests_not_supported_are_refused() {
     let address = start(&[], 8);
@@ -165,11 +253,24 @@ fn requests_not_supported_are_refused() {
         (json!({"model": "other"}), 404),
         (json!({"model": "Model-Q8_0", "messages": 1}), 400),
         (
-            json!({"model": "Model-Q8_0", "messages": [{"role": "tool"}]}),
+            json!({"model": "Model-Q8_0", "messages": [{"role": "other"}]}),
             400,
         ),
         (
             json!({"model": "Model-Q8_0", "messages": message, "tools": [1]}),
+            400,
+        ),
+        (
+            // The template does not set out tools.
+            json!({"model": "Model-Q8_0", "messages": message, "tools": [
+                {"type": "function", "function": {"name": "f"}},
+            ]}),
+            400,
+        ),
+        (
+            json!({"model": "Model-Q8_0", "messages": [
+                {"role": "assistant", "tool_calls": [{"function": {"arguments": {}}}]},
+            ]}),
             400,
         ),
         (

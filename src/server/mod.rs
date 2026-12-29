@@ -11,9 +11,10 @@
 //! evaluated again, as far as [`PromptCache`] permits. A client that closes
 //! the connection ends its generation.
 //!
-//! Tools, images, output formats and the `context` of `/api/generate` are
-//! refused. The capacity of the context is that of the sequence, whatever
-//! `num_ctx` requests.
+//! Tools may be offered to a model whose template sets them out; its calls of
+//! them are returned apart from the text. Images, output formats and the
+//! `context` of `/api/generate` are refused. The capacity of the context is
+//! that of the sequence, whatever `num_ctx` requests.
 //!
 //! There is no authentication: whoever can reach the address can use the
 //! model. Requests that a browser makes for a web page of another site are
@@ -21,7 +22,6 @@
 
 mod http;
 
-use std::collections::BTreeMap;
 use std::io;
 use std::net::{TcpListener, TcpStream};
 use std::ops::ControlFlow;
@@ -34,11 +34,13 @@ use serde_json::{Map, Value, json};
 
 use crate::chat::{
     AnswerPart, AnswerSplitter, ChatTemplate, Message, Reasoning, Role, overlap_length,
+    sets_out_tools,
 };
 use crate::generation::{ChatPrompt, Generation, Progress, PromptCache, Sequence, StopReason};
 use crate::gguf::{GgufFile, MetadataValue};
 use crate::sampler::{Sampler, SamplerSettings};
 use crate::tokeniser::{TokenId, Tokeniser};
+use crate::tools::{AnswerPiece, CallReader, ToolCall, Tools};
 use http::{Refusal, Request};
 
 /// Largest number of connections served or waiting at one time.
@@ -136,6 +138,9 @@ impl ModelDescription {
         let mut capabilities = vec!["completion"];
         if self.template.contains("enable_thinking") {
             capabilities.push("thinking");
+        }
+        if sets_out_tools(&self.template) {
+            capabilities.push("tools");
         }
         json!({
             "modelfile": "",
@@ -284,6 +289,8 @@ struct Task {
     /// The name of the model as requested.
     model: String,
     prompt: Prompt,
+    /// The tools whose calls are to be read from the answer.
+    tools: Tools,
     sampler: Sampler,
     token_limit: usize,
     stop_sequences: Vec<String>,
@@ -366,6 +373,8 @@ impl Server<'_> {
             is_begun: false,
             reasoning: String::new(),
             content: String::new(),
+            calls: Vec::new(),
+            call_count: 0,
         };
         match answer(&task, sequence, cache, self.tokeniser, &mut reply, received) {
             Ok(Some(generation)) => log(&summary(&generation)),
@@ -388,11 +397,24 @@ impl Server<'_> {
                 .ok_or_else(|| refuse("the body is not an object".to_owned()))?,
         );
         let model = requested_model(&fields, &self.description)?;
-        for unsupported in ["tools", "images", "format", "suffix", "template", "context"] {
+        for unsupported in ["images", "format", "suffix", "template", "context"] {
             if fields.is_given(unsupported) {
                 return Err(refuse(format!("{unsupported} is not supported")));
             }
         }
+
+        let tools = match endpoint {
+            Endpoint::Chat => Tools::new(
+                fields
+                    .read("tools", "a list", Value::as_array)?
+                    .map_or(&[][..], Vec::as_slice),
+            )
+            .map_err(refuse)?,
+            Endpoint::Generate if fields.is_given("tools") => {
+                return Err(refuse("tools are not supported by this path".to_owned()));
+            }
+            Endpoint::Generate => Tools::default(),
+        };
 
         let reasoning = match fields.0.get("think") {
             None | Some(Value::Null) => self.defaults.reasoning.clone(),
@@ -412,7 +434,7 @@ impl Server<'_> {
             {
                 messages.insert(0, Message::new(Role::System, system));
             }
-            ChatPrompt::new(&messages, template, self.tokeniser, &reasoning)
+            ChatPrompt::new(&messages, &tools, template, self.tokeniser, &reasoning)
                 .map(Prompt::Chat)
                 .map_err(|error| refuse(error.to_string()))
         };
@@ -485,7 +507,7 @@ impl Server<'_> {
             .integer("seed")?
             .and_then(|seed| u64::try_from(seed).ok())
             .or(self.defaults.seed)
-            .unwrap_or_else(clock_seed);
+            .unwrap_or_else(clock_nanoseconds);
         let sampler = Sampler::new(settings, seed).map_err(|error| refuse(error.to_string()))?;
         let token_limit = match options.integer("num_predict")? {
             None => self.defaults.token_limit.unwrap_or(usize::MAX),
@@ -505,6 +527,7 @@ impl Server<'_> {
         Ok(Task {
             model,
             prompt,
+            tools,
             sampler,
             token_limit,
             stop_sequences: stop_sequences
@@ -522,8 +545,8 @@ impl Server<'_> {
     }
 }
 
-/// A seed that differs between requests: the nanoseconds of the system clock.
-fn clock_seed() -> u64 {
+/// The nanoseconds of the system clock, which differ between requests.
+fn clock_nanoseconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos() as u64)
@@ -714,18 +737,17 @@ fn read_messages(fields: &Fields<'_>) -> Result<Vec<Message>, Refusal> {
                     .as_object()
                     .ok_or_else(|| refuse("a message is not an object"))?,
             );
-            for unsupported in ["images", "tool_calls"] {
-                if fields.is_given(unsupported) {
-                    return Err(refuse(&format!("{unsupported} is not supported")));
-                }
+            if fields.is_given("images") {
+                return Err(refuse("images is not supported"));
             }
             let role = match fields.text("role")? {
                 Some("system") => Role::System,
                 Some("user") => Role::User,
                 Some("assistant") => Role::Assistant,
+                Some("tool") => Role::Tool,
                 _ => {
                     return Err(refuse(
-                        "the role of a message is not system, user or assistant",
+                        "the role of a message is not system, user, assistant or tool",
                     ));
                 }
             };
@@ -733,9 +755,35 @@ fn read_messages(fields: &Fields<'_>) -> Result<Vec<Message>, Refusal> {
                 role,
                 content: fields.text("content")?.unwrap_or_default().to_owned(),
                 reasoning: fields.text("thinking")?.map(str::to_owned),
+                tool_calls: fields
+                    .read("tool_calls", "a list", Value::as_array)?
+                    .into_iter()
+                    .flatten()
+                    .map(read_call)
+                    .collect::<Result<_, _>>()?,
+                tool_name: fields.text("tool_name")?.map(str::to_owned),
+                tool_call_id: fields.text("tool_call_id")?.map(str::to_owned),
             })
         })
         .collect()
+}
+
+/// A call of a tool in an earlier answer.
+fn read_call(call: &Value) -> Result<ToolCall, Refusal> {
+    let refuse = |reason: &str| Refusal::new(400, reason);
+    let function = &call["function"];
+    Ok(ToolCall {
+        id: call["id"].as_str().map(str::to_owned),
+        name: function["name"]
+            .as_str()
+            .ok_or_else(|| refuse("a tool call has no function with a name"))?
+            .to_owned(),
+        arguments: match &function["arguments"] {
+            Value::Null => Map::new(),
+            Value::Object(arguments) => arguments.clone(),
+            _ => return Err(refuse("the arguments of a tool call are not an object")),
+        },
+    })
 }
 
 /// Ends a text before the first of several sequences, piece by piece.
@@ -782,11 +830,21 @@ struct Reply<'a> {
     /// The whole text so far, if the response is not streamed.
     reasoning: String,
     content: String,
+    calls: Vec<Value>,
+    /// Number of calls so far, streamed or not.
+    call_count: usize,
 }
 
 impl Reply<'_> {
-    /// The object that carries `reasoning` and `content`.
-    fn object(&self, reasoning: &str, content: &str, is_done: bool) -> Map<String, Value> {
+    /// The object that carries `reasoning`, `content` and `calls`, of which the
+    /// last occur in a chat only.
+    fn object(
+        &self,
+        reasoning: &str,
+        content: &str,
+        calls: &[Value],
+        is_done: bool,
+    ) -> Map<String, Value> {
         let mut object = Map::from_iter([
             ("model".to_owned(), Value::from(self.model)),
             (
@@ -795,20 +853,21 @@ impl Reply<'_> {
             ),
             ("done".to_owned(), Value::from(is_done)),
         ]);
-        let mut text = BTreeMap::new();
-        if !reasoning.is_empty() {
-            text.insert("thinking", reasoning);
-        }
         match self.endpoint {
             Endpoint::Chat => {
-                text.insert("role", Role::Assistant.name());
-                text.insert("content", content);
-                object.insert("message".to_owned(), json!(text));
+                let mut message = json!({"role": Role::Assistant.name(), "content": content});
+                if !reasoning.is_empty() {
+                    message["thinking"] = Value::from(reasoning);
+                }
+                if !calls.is_empty() {
+                    message["tool_calls"] = Value::from(calls);
+                }
+                object.insert("message".to_owned(), message);
             }
             Endpoint::Generate => {
-                text.insert("response", content);
-                for (name, text) in text {
-                    object.insert(name.to_owned(), Value::from(text));
+                object.insert("response".to_owned(), Value::from(content));
+                if !reasoning.is_empty() {
+                    object.insert("thinking".to_owned(), Value::from(reasoning));
                 }
             }
         }
@@ -829,8 +888,8 @@ impl Reply<'_> {
     fn push(&mut self, part: AnswerPart, text: &str) -> io::Result<()> {
         if self.is_streamed {
             let object = match part {
-                AnswerPart::Reasoning => self.object(text, "", false),
-                AnswerPart::Content => self.object("", text, false),
+                AnswerPart::Reasoning => self.object(text, "", &[], false),
+                AnswerPart::Content => self.object("", text, &[], false),
             };
             return self.write_line(&object);
         }
@@ -841,9 +900,27 @@ impl Reply<'_> {
         Ok(())
     }
 
+    /// Adds a call of a tool to the answer.
+    fn push_call(&mut self, call: &ToolCall) -> io::Result<()> {
+        let index = self.call_count;
+        self.call_count += 1;
+        // Distinct from the calls of earlier answers in the conversation.
+        let id = format!("call_{:x}_{index}", clock_nanoseconds());
+        let call = json!({
+            "id": id,
+            "function": {"index": index, "name": call.name, "arguments": call.arguments},
+        });
+        if self.is_streamed {
+            let object = self.object("", "", &[call], false);
+            return self.write_line(&object);
+        }
+        self.calls.push(call);
+        Ok(())
+    }
+
     /// Ends the response with `reason` and `statistics`.
     fn finish(&mut self, reason: &str, statistics: Map<String, Value>) -> io::Result<()> {
-        let mut object = self.object(&self.reasoning, &self.content, true);
+        let mut object = self.object(&self.reasoning, &self.content, &self.calls, true);
         object.insert("done_reason".to_owned(), Value::from(reason));
         object.extend(statistics);
         if self.is_streamed {
@@ -874,7 +951,7 @@ fn answer(
     reply: &mut Reply<'_>,
     received: Instant,
 ) -> Result<Option<Generation>, crate::generation::GenerationError> {
-    let (tokens, expected_departure, mut splitter) = match &task.prompt {
+    let (tokens, expected_departure, splitter) = match &task.prompt {
         Prompt::Chat(prompt) => (
             prompt.tokens(),
             prompt.expected_departure(),
@@ -885,6 +962,10 @@ fn answer(
             let _ = reply.finish("load", Map::new());
             return Ok(None);
         }
+    };
+    let mut writer = AnswerWriter {
+        splitter,
+        calls: (!task.tools.is_empty()).then(|| CallReader::new(&task.tools)),
     };
     let mut stop_filter = StopFilter {
         sequences: &task.stop_sequences,
@@ -905,7 +986,7 @@ fn answer(
             if let Progress::Text(text) = progress {
                 let (text, stopped) = stop_filter.push(text);
                 is_stopped = stopped;
-                is_connected = push_text(reply, splitter.as_mut(), &text).is_ok();
+                is_connected = writer.push(reply, &text).is_ok();
             }
             // A streamed response shows by its failure that the client is
             // gone, but only while there is text.
@@ -925,7 +1006,7 @@ fn answer(
         // its purpose.
         let _ = finish_reply(
             reply,
-            splitter,
+            writer,
             &stop_filter.pending,
             &generation,
             is_stopped,
@@ -935,42 +1016,85 @@ fn answer(
     Ok(Some(generation))
 }
 
-/// Adds generated text to `reply`, separated by `splitter`, if any.
-fn push_text(
+/// Separates the parts of a generated text and adds them to a reply.
+struct AnswerWriter {
+    /// Separates the reasoning, in a conversation.
+    splitter: Option<AnswerSplitter>,
+    /// Separates the calls of tools, if any are offered.
+    calls: Option<CallReader>,
+}
+
+impl AnswerWriter {
+    /// Adds generated text to `reply`.
+    fn push(&mut self, reply: &mut Reply<'_>, text: &str) -> io::Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let calls = &mut self.calls;
+        let Some(splitter) = &mut self.splitter else {
+            return push_part(reply, calls.as_mut(), AnswerPart::Content, text);
+        };
+        let mut result = Ok(());
+        splitter.push(text, &mut |part, text| {
+            if result.is_ok() {
+                result = push_part(reply, calls.as_mut(), part, text);
+            }
+        });
+        result
+    }
+
+    /// Adds what was withheld until the end.
+    fn finish(mut self, reply: &mut Reply<'_>) -> io::Result<()> {
+        if let Some(splitter) = self.splitter {
+            let calls = &mut self.calls;
+            let mut result = Ok(());
+            splitter.finish(&mut |part, text| {
+                result = push_part(reply, calls.as_mut(), part, text);
+            });
+            result?;
+        }
+        match self.calls.and_then(CallReader::finish) {
+            Some(piece) => push_piece(reply, &piece),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Adds `text` of one part of the answer to `reply`, the content as `calls`, if
+/// any, separates it.
+fn push_part(
     reply: &mut Reply<'_>,
-    splitter: Option<&mut AnswerSplitter>,
+    calls: Option<&mut CallReader>,
+    part: AnswerPart,
     text: &str,
 ) -> io::Result<()> {
-    if text.is_empty() {
-        return Ok(());
+    match (part, calls) {
+        (AnswerPart::Content, Some(calls)) => calls
+            .push(text)
+            .iter()
+            .try_for_each(|piece| push_piece(reply, piece)),
+        _ => reply.push(part, text),
     }
-    let Some(splitter) = splitter else {
-        return reply.push(AnswerPart::Content, text);
-    };
-    let mut result = Ok(());
-    splitter.push(text, &mut |part, text| {
-        if result.is_ok() {
-            result = reply.push(part, text);
-        }
-    });
-    result
+}
+
+fn push_piece(reply: &mut Reply<'_>, piece: &AnswerPiece) -> io::Result<()> {
+    match piece {
+        AnswerPiece::Text(text) => reply.push(AnswerPart::Content, text),
+        AnswerPiece::Call(call) => reply.push_call(call),
+    }
 }
 
 /// Adds the text withheld until the end, `pending` first, and ends `reply`.
 fn finish_reply(
     reply: &mut Reply<'_>,
-    mut splitter: Option<AnswerSplitter>,
+    mut writer: AnswerWriter,
     pending: &str,
     generation: &Generation,
     is_stopped: bool,
     received: Instant,
 ) -> io::Result<()> {
-    push_text(reply, splitter.as_mut(), pending)?;
-    if let Some(splitter) = splitter {
-        let mut result = Ok(());
-        splitter.finish(&mut |part, text| result = reply.push(part, text));
-        result?;
-    }
+    writer.push(reply, pending)?;
+    writer.finish(reply)?;
     let reason = match generation.stop_reason {
         _ if is_stopped => "stop",
         StopReason::TokenLimit | StopReason::ContextFull => "length",

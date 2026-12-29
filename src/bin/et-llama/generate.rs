@@ -26,6 +26,7 @@ use et_llama::reference::{ReferenceModel, ReferenceSession, WeightRounding, gree
 use et_llama::sampler::{Sampler, SamplerSettings};
 use et_llama::server::{Defaults, ModelDescription, Server};
 use et_llama::tokeniser::Tokeniser;
+use et_llama::tools::Tools;
 use et_llama::weights::ModelWeights;
 use et_llm::decode::{
     DecodeOperator, KvCacheFormat, LaunchProfile, MatrixShape, MatvecSplitPolicy, PhaseTotal,
@@ -1264,7 +1265,7 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
                 .chain([Message::new(Role::User, &options.prompt)])
                 .collect();
             let rendered = template
-                .render(&messages, &options.reasoning)
+                .render(&messages, &Tools::default(), &options.reasoning)
                 .map_err(|error| error.to_string())?;
             template.encode(&rendered, &tokeniser)
         }

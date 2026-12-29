@@ -278,8 +278,29 @@ standard error and disregarded, `num_ctx` among them, since the context is fixed
 when the server starts (`--context`, by default 4096 tokens). The sampling
 options, `--tokens`, `--system` and `--reasoning` give the defaults, so that
 without `--temperature` the most probable token is chosen, unlike in Ollama.
-Tools, images, output formats, templates and the deprecated `context` are
-refused.
+Images, output formats, templates and the deprecated `context` are refused.
+
+`tools` offers functions to the model in `/api/chat`, if its chat template sets
+them out with calls between the tags `<tool_call>` and `</tool_call>`, as do
+those of Qwen3.5, Qwen3.6 and Qwen 4; `/api/show` then lists the capability
+`tools`. The calls are returned as `tool_calls`, apart from the text, and a call
+that is not well formed as text. The client carries out the calls and returns
+their results in messages of the role `tool`, with the `tool_name` or the
+`tool_call_id`, after the message that made the calls:
+
+```bash
+curl http://127.0.0.1:11434/api/chat -d '{
+  "model": "Qwen3.5-0.8B-Q8_0",
+  "stream": false,
+  "messages": [{"role": "user", "content": "What is the weather in Oslo?"}],
+  "tools": [{"type": "function", "function": {
+    "name": "weather",
+    "description": "The current weather in a city",
+    "parameters": {"type": "object", "required": ["city"],
+                   "properties": {"city": {"type": "string"}}}
+  }}]
+}'
+```
 
 Requests are served one after another by one sequence, and a prompt is evaluated
 only from where it departs from the one before it, as with `run`.

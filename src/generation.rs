@@ -14,12 +14,13 @@ use std::time::{Duration, Instant};
 use et_soc1::transport::Transport;
 
 use crate::chat::{
-    AnswerSplitter, ChatTemplate, ChatTemplateError, Message, Reasoning, Role, is_reasoning_tag,
+    AnswerSplitter, ChatTemplate, ChatTemplateError, Message, Reasoning, Role, is_answer_tag,
 };
 use crate::device::DeviceModel;
 use crate::reference::ReferenceSession;
 use crate::sampler::Sampler;
 use crate::tokeniser::{TokenId, Tokeniser, Utf8Stream};
+use crate::tools::Tools;
 
 /// A failure of a sequence, of a template or of a conversation.
 pub type GenerationError = Box<dyn Error>;
@@ -469,7 +470,7 @@ fn generate_and_save(
         if tokeniser.vocabulary().is_end_of_generation(next_token) {
             break StopReason::EndOfGeneration;
         }
-        let is_tag = is_reasoning_tag(tokeniser.vocabulary().text(next_token));
+        let is_tag = is_answer_tag(tokeniser.vocabulary().text(next_token));
         let mut piece = tokeniser.token_bytes(next_token, is_tag);
         if strip_leading_space && !piece.is_empty() {
             if piece[0] == b' ' {
@@ -606,21 +607,22 @@ pub struct ChatPrompt {
 }
 
 impl ChatPrompt {
-    /// Renders and encodes `messages`.
+    /// Renders and encodes `messages`, with `tools` offered to the model.
     ///
     /// # Errors
     ///
-    /// A template that rejects the conversation.
+    /// A template that rejects the conversation or does not set out tools.
     pub fn new(
         messages: &[Message],
+        tools: &Tools,
         template: &ChatTemplate,
         tokeniser: &Tokeniser,
         reasoning: &Reasoning,
     ) -> Result<Self, ChatTemplateError> {
-        let rendered = template.render(messages, reasoning)?;
+        let rendered = template.render(messages, tools, reasoning)?;
         let tokens = template.encode(&rendered, tokeniser);
         let expected_departure = expected_common_length(messages, &rendered, &tokens, |messages| {
-            let rendered = template.render(messages, reasoning).ok()?;
+            let rendered = template.render(messages, tools, reasoning).ok()?;
             Some(template.encode(&rendered, tokeniser))
         });
         Ok(Self {
@@ -705,7 +707,7 @@ impl Conversation {
     ) -> Result<Generation, GenerationError> {
         let mut messages = self.messages.clone();
         messages.push(Message::new(Role::User, text));
-        let prompt = ChatPrompt::new(&messages, template, tokeniser, reasoning)?;
+        let prompt = ChatPrompt::new(&messages, &Tools::default(), template, tokeniser, reasoning)?;
         let mut answer = String::new();
         let generation = self.cache.generate(
             sequence,

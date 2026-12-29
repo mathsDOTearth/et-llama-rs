@@ -23,14 +23,14 @@ that describes each:
 - [ ] Speculative decoding: proposals withheld when the prediction layer is
       uncertain, and the choice of the default number (milestone 8).
 - [ ] A cache and a recurrent state for each conversation (milestone 9).
-- [ ] Tools in the chat template and in the answers (milestone 9).
+- [x] Tools in the chat template and in the answers (milestone 9).
 - [ ] A trial with a client written for Ollama, and the corrections it calls
       for (milestone 9).
 - [ ] The corrections of SDK 0.7.1 (roadmap of et-rs), which concern the
       recovery of a long-running server from errors and timeouts.
 - [ ] The comparison with llama.cpp on the same files, Qwen 4 included.
-- [ ] A model divided by layers between two cards (milestone 10): written, to be
-      verified on aifoundry1.
+- [x] A model divided by layers between two cards (milestone 10): verified on
+      aifoundry1 with Qwen3.5 0.8B (2026-12-29); Qwen 4 is to follow.
 - [ ] The release: et-llm 0.13.0 published and required without the local
       patch, a user guide, and et-llama-rs 1.0.0.
 
@@ -1469,7 +1469,6 @@ argument from the outset, with one the only value supported at first.
       Qwen3.6 and Qwen 4, in 336 combinations of conversation and reasoning
       request, the text equals that of the Python renderer configured as in
       the Transformers library, and the same conversations are rejected.
-      Tools are not supported.
 - [x] Control tokens written within a message encoded as text (2026-12-28),
       which the server requires before it admits messages from others.
       User-defined tokens, such as `<think>`, are recognised in any text, as in
@@ -1499,8 +1498,13 @@ argument from the outset, with one the only value supported at first.
 - [ ] A key/value cache and a recurrent state (63 MB for Qwen 4) for each of
       several conversations. The server has one sequence, so that clients that
       alternate evaluate each prompt from its beginning.
-- [ ] Tools: their description in the chat template and the calls in the
-      answer, which agents require of a model.
+- [x] Tools: their description in the chat template and the calls in the
+      answer, which agents require of a model (`tools`, 2026-12-29). The forms
+      of Qwen3.5 to Qwen 4 and of Qwen2.5 are read. The bare JSON of Llama 3.1
+      is not, and tools are refused for it. In 468 combinations of template,
+      tools, conversation and reasoning request the text equals that of the Python
+      renderer, or both reject the conversation; numbers and constants are
+      written as by Python.
 
 ### 10. Two cards
 
@@ -1512,11 +1516,20 @@ two are otherwise alike. Four uses, in the order of work:
       two processes serve two conversations; to be tried on aifoundry1. The
       20.8 GB that Qwen 4 places on the device exceed the memory of card 1, so
       that this use is limited to the smaller models there.
-- [ ] A model divided by layers. Each card holds the weights, the caches and
+- [x] A model divided by layers. Each card holds the weights, the caches and
       the recurrent state of its own layers, and the residual passes from one
       to the other through the host. Written on 2026-12-29
-      (`DeviceModel::upload_parts`, `--device 0,1`), to be verified on
-      aifoundry1 by the test `divided_model_equals_the_undivided`.
+      (`DeviceModel::upload_parts`, `--device 0,1`) and verified on aifoundry1
+      with Qwen3.5 0.8B (2726296): layers 0 to 17 on card 0 and 18 to 23, with
+      the output matrix, on card 1, about 400 MB of weights on each. All 35
+      logit vectors equal those of the undivided model exactly.
+      - Generation of 128 tokens: 54.8 tokens/s on card 0, 52.5 on card 1 and
+        50.9 on both. A token takes about 1 ms more than the mean of the two
+        cards, against 0.2 ms estimated from the handover and the further
+        launch. Whether the rest is work of the host or a lower clock after each
+        card has been idle is not known; Qwen 4, with a token of 75 ms,
+        distinguishes a constant from a proportional cost.
+      - Prompt of 397 tokens in batches of 64: 606.5 tokens/s against 664.2.
       - `divide_layers` chooses the number of layers of each part: the division
         whose heaviest part has the least weight, among those that fit the
         memory of each card. `--layers` overrides it.

@@ -19,6 +19,7 @@
 //! - [`device`] evaluates the model on the device, with quantised or f16
 //!   weights.
 //! - [`chat`] renders a conversation with the chat template of a model.
+//! - [`tools`] holds the tools offered to a model and reads its calls of them.
 //! - [`sampler`] chooses the next token from the logits.
 //! - [`generation`] continues a prompt and answers a conversation.
 //! - [`server`] answers requests over HTTP, by the API of Ollama.
@@ -36,4 +37,5 @@ pub mod reference;
 pub mod sampler;
 pub mod server;
 pub mod tokeniser;
+pub mod tools;
 pub mod weights;
