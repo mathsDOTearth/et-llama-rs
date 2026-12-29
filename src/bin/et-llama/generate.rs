@@ -130,6 +130,8 @@ device options:
                       have each worker request this many bytes of its weights
                       of a matrix-vector product into L2 during the operators
                       before it (default: 0, none)
+  --spread-items      deal the work of each matrix-vector product to one
+                      Minion of every shire before a second of any
   --prompt-batch <tokens>
                       evaluate the prompt in steps of this many tokens, from
                       1 to 128 (default: 128), which share each reading of
@@ -278,6 +280,7 @@ pub struct GenerateOptions {
     prefetch_lead_bytes: Option<u32>,
     attention_prefetch_lead_bytes: Option<u32>,
     advance_prefetch_bytes: Option<u32>,
+    spread_items: bool,
     prompt_batch: Option<usize>,
     prediction_path: Option<PathBuf>,
     draft_length: Option<usize>,
@@ -374,6 +377,7 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
         prefetch_lead_bytes: None,
         attention_prefetch_lead_bytes: None,
         advance_prefetch_bytes: None,
+        spread_items: false,
         prompt_batch: None,
         prediction_path: None,
         draft_length: None,
@@ -486,6 +490,7 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
                 options.draft_threshold = Some(threshold);
             }
             "--phase-profile" => options.phase_profile = true,
+            "--spread-items" => options.spread_items = true,
             "--matvec-split" => {
                 let split =
                     parse_matvec_split(remaining.next().ok_or("--matvec-split requires a value")?)?;
@@ -624,6 +629,7 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
             || options.prefetch_lead_bytes.is_some()
             || options.attention_prefetch_lead_bytes.is_some()
             || options.advance_prefetch_bytes.is_some()
+            || options.spread_items
             || options.prompt_batch.is_some()
             || options.prediction_path.is_some()
             || options.draft_length.is_some()
@@ -637,7 +643,7 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
         {
             return Err(
                 "--compare, --launches, --prefetch-lead, --attention-prefetch-lead, \
-                 --advance-prefetch, --prompt-batch, --prediction-layer, --draft, --draft-threshold, \
+                 --advance-prefetch, --spread-items, --prompt-batch, --prediction-layer, --draft, --draft-threshold, \
                  --draft-vocabulary, --phase-profile, --matvec-split, --kernel, --shires and --layers apply to the \
                  device, not --cpu"
                     .into(),
@@ -1531,11 +1537,12 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
             .unwrap_or(DEFAULT_ATTENTION_PREFETCH_LEAD_BYTES),
     );
     device_model.set_advance_prefetch_bytes(options.advance_prefetch_bytes.unwrap_or(0));
+    device_model.set_spread_matvec_items(options.spread_items);
     eprintln!(
         "uploaded {:.1} MB of weights ({:.1} MB quantised, the rest in f16 and f32) and \
          allocated {:.1} MB of {:?} cache and {:.1} MB of recurrent state on \
          {} in {:.2} s; {:?} schedule, prefetch \
-         lead {} bytes (matrix-vector), {} bytes (attention), {} bytes in advance; prompt batches of {} tokens, \
+         lead {} bytes (matrix-vector), {} bytes (attention), {} bytes in advance, items {}; prompt batches of {} tokens, \
          {}",
         device_model.weight_bytes() as f64 / 1.0e6,
         device_model.quantised_bytes() as f64 / 1.0e6,
@@ -1552,6 +1559,11 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         device_model.matvec_prefetch_lead_bytes(),
         device_model.attention_prefetch_lead_bytes(),
         device_model.advance_prefetch_bytes(),
+        if device_model.spread_matvec_items() {
+            "over all shires"
+        } else {
+            "on the first shires"
+        },
         device_model.batch_length(),
         match device_model.draft_length() {
             0 => "none proposed".to_string(),

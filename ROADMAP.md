@@ -133,7 +133,7 @@ Rates in tokens/s:
 | Qwen2.5 0.5B Q8_0, llama.cpp, combined kernel off | 16.43 | 139.33 |
 | Qwen2.5 0.5B Q8_0, et-llama                       | 83.0  | 578.6 |
 | Qwen3.5 0.8B Q8_0, llama.cpp, combined kernel off | 9.42  | 98.03  |
-| Qwen3.5 0.8B Q8_0, llama.cpp, combined kernel on  | pending | 81.43 |
+| Qwen3.5 0.8B Q8_0, llama.cpp, combined kernel on  | no result | 81.43 |
 | Qwen3.5 0.8B Q8_0, et-llama                       | 59.5  | 487.1 |
 
 1. Generation is 5.1 times (Qwen2.5 0.5B) and 6.3 times (Qwen3.5 0.8B) as
@@ -145,6 +145,14 @@ Rates in tokens/s:
    for both models.
 3. The prompt rate of llama.cpp on Qwen3.5 0.8B is more than twice the
    published 43.7.
+4. A repetition of the llama.cpp measurements on 2026-12-29, with the same
+   build, gives 18.49 (generation) and 168.85 (prompt) for Qwen2.5 0.5B, and
+   10.58 and 119.91 for Qwen3.5 0.8B, with the combined kernel off; 101.77
+   for the prompt of the latter with it on. The clock was not recorded and
+   may account for the difference from the first measurements.
+5. With the combined kernel on, `llama-bench` printed the prompt rate of
+   Qwen3.5 0.8B and then no generation rate, on 2026-12-23 and again on
+   2026-12-29. That it hangs there is probable; the cause is unknown.
 
 - [ ] Both programmes measured on aifoundry3 with the same GGUF files, with
       the revision of llama.cpp recorded. Outstanding: the combined kernel

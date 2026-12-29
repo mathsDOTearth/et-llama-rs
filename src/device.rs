@@ -2637,6 +2637,22 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         }
     }
 
+    /// Whether the items of the matrix-vector products are dealt to one Minion
+    /// of every shire before a second of any; false by default.
+    pub fn spread_matvec_items(&self) -> bool {
+        self.last_decoder().launcher().spread_matvec_items()
+    }
+
+    /// Sets whether the items of the matrix-vector products of later tokens are
+    /// dealt to one Minion of every shire before a second of any, so that a
+    /// product of few items occupies every shire (see
+    /// `DecodeLauncher::set_spread_matvec_items` of et-llm).
+    pub fn set_spread_matvec_items(&mut self, spread: bool) {
+        for part in &self.parts {
+            part.decoder.launcher().set_spread_matvec_items(spread);
+        }
+    }
+
     /// Sets the column split of the `rows x cols` matrix-vector products of
     /// later tokens, in every format, in place of et-llm's policy; `None`
     /// restores it (see `DecodeLauncher::set_matvec_split_override` of
@@ -4282,8 +4298,9 @@ mod tests {
         /// Evaluation in steps of `batch_length` tokens gives the logits of the
         /// host reference: from position zero onwards or, if `resumes`, in
         /// batches at other positions and after a return to a saved state. A
-        /// divided model, whose weights are requested in advance of the products,
-        /// computes the same logits exactly.
+        /// divided model, whose weights are requested in advance of the products
+        /// and whose products occupy every shire, computes the same logits
+        /// exactly.
         fn check(name: &str, builder: GgufBuilder, batch_length: usize, resumes: bool) {
             let (device, kernel, n_shires) = open_emulator();
             let model = randomised_model(builder);
@@ -4304,6 +4321,7 @@ mod tests {
                 );
                 if layer_counts.len() > 1 {
                     on_device.set_advance_prefetch_bytes(4096);
+                    on_device.set_spread_matvec_items(true);
                 }
                 let name = format!("{name} in {} parts", layer_counts.len());
                 evaluate(&name, &mut on_device, &expected, resumes)
