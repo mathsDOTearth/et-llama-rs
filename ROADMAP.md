@@ -5,8 +5,8 @@ manner of Ollama, running on the Esperanto ET-SoC-1: it should load a GGUF
 model, hold a conversation from the command line, and serve an
 Ollama-compatible HTTP API.
 
-This document records the plan as of 2026-12-29, after et-rs 0.7.0 and with
-et-llm 0.12.0, both published. Milestones 0 to 6 are complete. The next
+This document records the plan as of 2026-12-29, with et-rs 0.7.1 and
+et-llm 0.12.0. Milestones 0 to 6 are complete. The next
 major goal is Qwen 4 (Qwen4-35B-A3B) on the ET-SoC-1, which milestone 7
 addresses: it runs at 13.2 tokens/s after a short prompt and 12.5 after one of
 2328 tokens, which uses its sparse attention. The plans of the SDK and of the
@@ -30,9 +30,8 @@ that describes each:
 - [x] A trial with clients written for Ollama, and the corrections they called
       for, of which structured output is the largest (milestone 9, 2026-12-29).
 - [ ] The corrections of SDK 0.7.1 (roadmap of et-rs), which concern the
-      recovery of a long-running server from errors and timeouts. Written and
-      tested on the emulator (2026-12-29); the run on hardware and the
-      publication remain.
+      recovery of a long-running server from errors and timeouts. Verified on
+      aifoundry3 (2026-12-29); the publication remains.
 - [ ] The comparison with llama.cpp on the same files, Qwen 4 included.
 - [x] A model divided by layers between two cards (milestone 10): verified on
       aifoundry1 with Qwen3.5 0.8B and Qwen 4 (2026-12-29).
@@ -1537,9 +1536,15 @@ argument from the outset, with one the only value supported at first.
         | Chinese               | 56 %      | 30 %      | 2.5 %      |
 
         The French and German samples are message catalogues. The proposals
-        agree with those of the host reference in the emulator tests; the cycles
-        are to be measured on aifoundry3.
-      - Remaining: products of routed experts for 2 to 4 tokens.
+        agree with those of the host reference in the emulator tests. On
+        aifoundry3 (28d1a08 of et-rs) the story of the table before takes
+        9634.6 M cycles with 131072 tokens and 10083.1 M with all 248320,
+        4.4 % fewer, or 2.70 M per proposal. The text is the same, and 94 of
+        166 proposals are accepted in both.
+      - Products of routed experts for 2 to 4 tokens (2026-12-29): a matrix
+        named by one token of the batch is computed as a matrix-vector product,
+        which takes 0.77 to 0.92 of the cycles of the products (roadmap of
+        et-rs). The effect on the story is to be measured.
 
 ### 9. Application
 
@@ -1615,8 +1620,8 @@ argument from the outset, with one the only value supported at first.
       of its bytes are. Without a restriction the choice is unchanged, and with one the
       whole vocabulary is examined only if the eight most probable tokens are
       not admitted. On the host the rate is the same with a schema as without
-      (35.4 against 35.5 tokens/s). Not yet tried on the device, where a token
-      of Qwen2.5 takes 14 ms. Not supported: `pattern`, numeric bounds and `not`.
+      (35.4 against 35.5 tokens/s). On aifoundry3 Qwen 4 gives an object that
+      conforms to its schema, 54 tokens at 12.6 tokens/s. Not supported: `pattern`, numeric bounds and `not`.
 - [ ] Not planned for version 1: embeddings (`/api/embed`), and the API of
       OpenAI (`/v1/chat/completions`), which other clients require.
 - [x] A system prompt, with its tools, that several conversations have in
@@ -1625,8 +1630,11 @@ argument from the outset, with one the only value supported at first.
       sequence of its own on the host (`DeviceModel::copy_sequence_to`), from
       which each new conversation begins (`copy_sequence_from`). With Qwen3.5
       0.8B on the host, of four conversations with a prompt of 596 common
-      tokens the first evaluates 611 tokens and the others 16 to 18 each. The
-      time of the copies on the device is to be measured on aifoundry3.
+      tokens the first evaluates 611 tokens and the others 16 to 18 each. On
+      aifoundry3 with Qwen 4 the first evaluates 622 tokens in 6.1 s, and each
+      of the others takes 609 from the cache and evaluates the rest in 325 to
+      373 ms. The selection of the sequence, which includes the copy, takes 78,
+      78 and 137 ms.
 - [x] Tools: their description in the chat template and the calls in the
       answer, which agents require of a model (`tools`, 2026-12-29). The forms
       of Qwen3.5 to Qwen 4 and of Qwen2.5 are read. The bare JSON of Llama 3.1

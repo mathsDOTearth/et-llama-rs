@@ -2621,6 +2621,22 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         }
     }
 
+    /// Bytes of weights that each worker requests in advance of a
+    /// matrix-vector product, during the operators that precede it; zero (the
+    /// default) for none.
+    pub fn advance_prefetch_bytes(&self) -> u32 {
+        self.last_decoder().launcher().advance_prefetch_bytes()
+    }
+
+    /// Sets the bytes of weights that each worker requests in advance of the
+    /// matrix-vector products of later tokens; zero for none (see
+    /// `DecodeLauncher::set_advance_prefetch_bytes` of et-llm).
+    pub fn set_advance_prefetch_bytes(&mut self, bytes: u32) {
+        for part in &self.parts {
+            part.decoder.launcher().set_advance_prefetch_bytes(bytes);
+        }
+    }
+
     /// Sets the column split of the `rows x cols` matrix-vector products of
     /// later tokens, in every format, in place of et-llm's policy; `None`
     /// restores it (see `DecodeLauncher::set_matvec_split_override` of
@@ -4266,7 +4282,8 @@ mod tests {
         /// Evaluation in steps of `batch_length` tokens gives the logits of the
         /// host reference: from position zero onwards or, if `resumes`, in
         /// batches at other positions and after a return to a saved state. A
-        /// divided model computes the same logits exactly.
+        /// divided model, whose weights are requested in advance of the products,
+        /// computes the same logits exactly.
         fn check(name: &str, builder: GgufBuilder, batch_length: usize, resumes: bool) {
             let (device, kernel, n_shires) = open_emulator();
             let model = randomised_model(builder);
@@ -4285,6 +4302,9 @@ mod tests {
                     DeviceCapacity::new(CAPACITY, batch_length),
                     MatrixStorage::F16,
                 );
+                if layer_counts.len() > 1 {
+                    on_device.set_advance_prefetch_bytes(4096);
+                }
                 let name = format!("{name} in {} parts", layer_counts.len());
                 evaluate(&name, &mut on_device, &expected, resumes)
             });
