@@ -875,8 +875,11 @@ pub struct ModelPart<'a, Tr: Transport> {
     recurrent_state_bytes: u64,
     indexer_state_bytes: u64,
     /// The regions `(address, bytes)` of the state that a later token
-    /// overwrites: the recurrent state and the open keys of the indexers.
+    /// overwrites as a whole: the state matrices, which are contiguous, and the
+    /// open keys of the indexers.
     overwritten_regions: Vec<(u64, usize)>,
+    /// The rings of the convolutions, of which a later token overwrites a row.
+    rings: Vec<HistoryRing>,
     /// The regions of the state to which each position adds: the keys and the
     /// values of each head, and the block keys of the indexers.
     appended_regions: Vec<AppendedRegion>,
@@ -897,6 +900,38 @@ impl AppendedRegion {
     /// Bytes that hold the first `positions` positions.
     fn occupied_bytes(&self, positions: usize) -> usize {
         positions.div_ceil(self.unit_positions) * self.unit_bytes
+    }
+}
+
+/// A ring of the state that holds the row of the token at position `p` in row
+/// `p % row_count`, and of which later tokens read those of the latest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HistoryRing {
+    address: u64,
+    row_count: usize,
+    row_bytes: usize,
+    /// Number of tokens before a token whose rows it reads, below `row_count`.
+    history_length: usize,
+}
+
+impl HistoryRing {
+    /// The regions `(address, bytes)` that hold the rows read by the token at
+    /// `position` and by those after it, except the rows that these write
+    /// themselves: one region, or two about the end of the ring.
+    fn history(&self, position: usize) -> impl Iterator<Item = (u64, usize)> + use<> {
+        let ring = *self;
+        let count = position.min(ring.history_length);
+        let first = (position - count) % ring.row_count;
+        let before_end = count.min(ring.row_count - first);
+        [(first, before_end), (0, count - before_end)]
+            .into_iter()
+            .filter(|&(_, rows)| rows > 0)
+            .map(move |(row, rows)| {
+                (
+                    ring.address + (row * ring.row_bytes) as u64,
+                    rows * ring.row_bytes,
+                )
+            })
     }
 }
 
@@ -1880,17 +1915,22 @@ impl<'a, Tr: Transport> ModelPart<'a, Tr> {
             layers.len() as u64 - recurrent_layers + u64::from(prediction.is_some());
         let indexer_bytes = attention_layers * (open_key_bytes + block_key_bytes);
         let evicted_bytes = recurrent_bytes + indexer_bytes;
-        let mut next_recurrent = 0;
+        let mut evicted = 0;
         if evicted_bytes > 0 {
-            next_recurrent = device.alloc(evicted_bytes)?.addr;
-            launcher.evict(next_recurrent, evicted_bytes)?;
+            evicted = device.alloc(evicted_bytes)?.addr;
+            launcher.evict(evicted, evicted_bytes)?;
         }
+        // The matrices of all layers, then the rings, then the indexers.
+        let matrix_bytes = recurrent_layers * state_bytes;
+        let mut next_matrices = evicted;
+        let mut next_ring = evicted + matrix_bytes;
+        let mut next_indexer = evicted + recurrent_bytes;
         let mut overwritten_regions = Vec::new();
         let mut appended_regions = Vec::new();
-        if recurrent_bytes > 0 {
-            overwritten_regions.push((next_recurrent, recurrent_bytes as usize));
+        let mut rings = Vec::new();
+        if matrix_bytes > 0 {
+            overwritten_regions.push((next_matrices, matrix_bytes as usize));
         }
-        let mut next_indexer = next_recurrent + recurrent_bytes;
         let mut place_state = |layer: &reference::Layer| -> Result<LayerState, DeviceError> {
             Ok(match layer.mixer {
                 reference::TokenMixer::Attention(_) => {
@@ -1922,10 +1962,20 @@ impl<'a, Tr: Transport> ModelPart<'a, Tr> {
                     LayerState { mixer, indexer }
                 }
                 reference::TokenMixer::DeltaNet(_) => {
-                    let ring = next_recurrent;
-                    next_recurrent += ring_bytes + state_bytes;
+                    let mixer = [next_ring, next_matrices];
+                    next_ring += ring_bytes;
+                    next_matrices += state_bytes;
+                    rings.extend(shape.delta_net.map(|delta_net| {
+                        let convolution = delta_net.convolution();
+                        HistoryRing {
+                            address: mixer[0],
+                            row_count: convolution.ring_rows as usize,
+                            row_bytes: convolution.stride as usize * size_of::<f32>(),
+                            history_length: convolution.kernel_length.saturating_sub(1) as usize,
+                        }
+                    }));
                     LayerState {
-                        mixer: [ring, ring + ring_bytes],
+                        mixer,
                         indexer: None,
                     }
                 }
@@ -1938,10 +1988,19 @@ impl<'a, Tr: Transport> ModelPart<'a, Tr> {
         let prediction_state = prediction
             .map(|prediction| place_state(&prediction.layer))
             .transpose()?;
+        rings.extend(shape.ngram.map(|ngram| {
+            let convolution = ngram.convolution();
+            HistoryRing {
+                address: next_ring,
+                row_count: convolution.ring_rows as usize,
+                row_bytes: shape.residual_length() as usize * size_of::<f32>(),
+                history_length: convolution.span() as usize - 1,
+            }
+        }));
         let state = SequenceState {
             layers: layer_states,
             prediction: prediction_state,
-            ngram_ring: next_recurrent,
+            ngram_ring: next_ring,
         };
 
         // Convert and write the weights.
@@ -1992,6 +2051,7 @@ impl<'a, Tr: Transport> ModelPart<'a, Tr> {
             recurrent_state_bytes: recurrent_bytes,
             indexer_state_bytes: indexer_bytes,
             overwritten_regions,
+            rings,
             appended_regions,
         })
     }
@@ -2143,13 +2203,23 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         &self.last_part().decoder
     }
 
-    /// The device and the address and size of each region of the state that a
-    /// later token overwrites, those of the first part first.
-    fn overwritten_regions(&self) -> impl Iterator<Item = (&'a Device<Tr>, u64, usize)> {
-        self.parts.iter().flat_map(|part| {
+    /// The device and the address and size of each region of the state at
+    /// `position` that later tokens both read and overwrite, those of the first
+    /// part first.
+    fn overwritten_regions(
+        &self,
+        position: usize,
+    ) -> impl Iterator<Item = (&'a Device<Tr>, u64, usize)> {
+        self.parts.iter().flat_map(move |part| {
+            let histories = part
+                .rings
+                .iter()
+                .flat_map(move |ring| ring.history(position));
             part.overwritten_regions
                 .iter()
-                .map(|&(address, bytes)| (part.device, address, bytes))
+                .copied()
+                .chain(histories)
+                .map(|(address, bytes)| (part.device, address, bytes))
         })
     }
 
@@ -2242,8 +2312,9 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
     /// Saves the state at the present position, in place of any saved
     /// before, for [`restore`](Self::restore).
     ///
-    /// The recurrent state and the open keys of the indexers are copied to
-    /// the host: the operators write them back to memory in every step, and
+    /// The recurrent state, of whose convolutions only the rows that later
+    /// tokens read, and the open keys of the indexers are copied to the host: the
+    /// operators write them back to memory in every step, and
     /// invalidate them before reading, so that DMA between steps is coherent
     /// with them. The key/value caches and the keys of complete blocks are
     /// not copied, since later tokens write only later positions of them. The
@@ -2283,9 +2354,10 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             let address = part.decoder.activations().residual.addr() + row * row_bytes as u64;
             part.device.memcpy_d2h(address, &mut residual)?;
         }
-        regions.resize_with(self.overwritten_regions().count(), Vec::new);
-        for (contents, (device, address, bytes)) in
-            regions.iter_mut().zip(self.overwritten_regions())
+        regions.resize_with(self.overwritten_regions(self.position).count(), Vec::new);
+        for (contents, (device, address, bytes)) in regions
+            .iter_mut()
+            .zip(self.overwritten_regions(self.position))
         {
             contents.resize(bytes, 0);
             device.memcpy_d2h(address, contents)?;
@@ -2323,7 +2395,10 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
     /// Returns to `saved`, a state of the sequence whose appended regions the
     /// device holds.
     fn write_state(&mut self, saved: &SavedState) -> Result<(), DeviceError> {
-        for (contents, (device, address, _)) in saved.regions.iter().zip(self.overwritten_regions())
+        for (contents, (device, address, _)) in saved
+            .regions
+            .iter()
+            .zip(self.overwritten_regions(saved.position))
         {
             device.memcpy_h2d(contents, address)?;
         }
@@ -3506,7 +3581,8 @@ mod tests {
             ));
 
             // A restored state is written where it was saved from: over the
-            // recurrent state and the open keys, and nowhere else.
+            // state matrices, the latest rows of the convolutions and the open
+            // keys, and nowhere else.
             on_device.reset();
             assert_eq!(on_device.saved_position(), None);
             on_device.evaluate(tokens[0]).unwrap();
@@ -3520,7 +3596,7 @@ mod tests {
             assert_eq!(on_device.preceding_tokens, preceding_tokens);
             let written = device.transport().written.borrow().clone();
             let regions: Vec<(u64, u64)> = on_device
-                .overwritten_regions()
+                .overwritten_regions(1)
                 .map(|(_, address, bytes)| (address, bytes as u64))
                 .collect();
             assert_eq!(written, regions);
@@ -3540,7 +3616,16 @@ mod tests {
                     open_key_bytes.next_multiple_of(TENSOR_ALIGNMENT)
                 })
                 .sum();
-            assert_eq!(bytes, on_device.recurrent_state_bytes() + open_key_bytes);
+            let ring_bytes: u64 = on_device
+                .parts()
+                .iter()
+                .flat_map(|part| &part.rings)
+                .map(|ring| ((ring.row_count - 1) * ring.row_bytes) as u64)
+                .sum();
+            assert_eq!(
+                bytes + ring_bytes,
+                on_device.recurrent_state_bytes() + open_key_bytes
+            );
         }
     }
 
@@ -3660,6 +3745,40 @@ mod tests {
             Err(DeviceError::Unsupported(_))
         ));
         assert!(whole_blocks("x", 0).is_err());
+    }
+
+    #[test]
+    fn history_of_a_ring_is_that_of_the_latest_tokens() {
+        let ring = HistoryRing {
+            address: 0x1000,
+            row_count: 8,
+            row_bytes: 64,
+            history_length: 3,
+        };
+        for position in 0..40 {
+            let regions: Vec<(u64, usize)> = ring.history(position).collect();
+            let rows: Vec<usize> = regions
+                .iter()
+                .flat_map(|&(address, bytes)| {
+                    let first = (address - ring.address) as usize / ring.row_bytes;
+                    first..first + bytes / ring.row_bytes
+                })
+                .collect();
+            let expected: Vec<usize> = (position.saturating_sub(3)..position)
+                .map(|preceding| preceding % ring.row_count)
+                .collect();
+            assert_eq!(rows, expected, "position {position}");
+        }
+        assert_eq!(
+            ring.history(10).collect::<Vec<_>>(),
+            [(0x1000 + 7 * 64, 64), (0x1000, 2 * 64)]
+        );
+        let without_history = HistoryRing {
+            row_count: 1,
+            history_length: 0,
+            ..ring
+        };
+        assert_eq!(without_history.history(5).count(), 0);
     }
 
     #[test]

@@ -20,9 +20,10 @@ the quantisations, the command line, the server, batches of prompt tokens and
 speculative decoding are complete. The following remain, with the milestone
 that describes each:
 
-- [ ] Speculative decoding: proposals withheld when the prediction layer is
+- [x] Speculative decoding: proposals withheld when the prediction layer is
       uncertain, and the choice of the default number (milestone 8);
-      implemented, to be measured on hardware.
+      up to 3 proposals and a threshold of 0.5 measured on aifoundry3 for four
+      prompts (2026-12-29).
 - [x] A cache and a recurrent state for each conversation (milestone 9);
       verified on aifoundry3 with Qwen3.5 0.8B and Qwen 4 (2026-12-29).
 - [x] Tools in the chat template and in the answers (milestone 9).
@@ -1472,11 +1473,42 @@ argument from the outset, with one the only value supported at first.
         | 3                 | 45.7 M       | 43.3 M | 42.7 M | 42.7 M |
         | 4                 | 47.5 M       | 42.6 M | 42.3 M | 42.0 M |
 
-        The row of 4 assumes 130 M cycles for a step of five tokens, which has
-        not been measured. The defaults are therefore up to 3 proposals and 0.5,
-        in place of one proposal always; the largest gain over one proposal is
-        that of code and JSON, whilst prose is unchanged. To be measured on
-        aifoundry3.
+        The row of 4 assumes 130 M cycles for a step of five tokens. The
+        defaults are therefore up to 3 proposals and 0.5, in place of one
+        proposal always.
+      - Measured on aifoundry3 (2026-12-29, cf4c7cb) with the two prompts of the
+        table before, 128 tokens generated. The text is the same for every
+        setting. The clock varied between 627 and 758 MHz, so that the cycles of
+        the launches, the prompt included, are the measure:
+
+        | At most, threshold | Prose: cycles | Accepted | Tokens/s | Code: cycles | Accepted | Tokens/s |
+        |--------------------|---------------|----------|----------|--------------|----------|----------|
+        | none               | 7149 M        | -        | 13.1     | 7382 M       | -        | 12.8     |
+        | 1, 0               | 6478 M        | 70.3 %   | 15.0     | 5810 M       | 89.6 %   | 15.2     |
+        | 3, 0               | 6705 M        | 41.2 %   | 12.0     | 5067 M       | 71.1 %   | 19.0     |
+        | 3, 0.5             | 6624 M        | 56.9 %   | 14.6     | 5127 M       | 85.1 %   | 19.4     |
+        | 4, 0               | 7167 M        | 33.0 %   | 12.4     | 5407 M       | 57.9 %   | 18.2     |
+        | 4, 0.5             | 6670 M        | 54.3 %   | 13.9     | 5225 M       | 77.4 %   | 19.0     |
+
+        On these prompts the threshold changes the cycles of up to 3 proposals
+        by 1 % only, less for prose and more for code; up to 4 is slower for
+        both. A step of five tokens takes 128 to 132 M cycles, as assumed. The
+        default takes 2 % more cycles than one proposal for prose and 12 % fewer
+        for code.
+      - Measured likewise with two texts of fewer accepted proposals, 200 tokens
+        generated, at 708 to 765 MHz:
+
+        | At most, threshold | Story: cycles | Accepted | Tokens/s | French: cycles | Accepted | Tokens/s |
+        |--------------------|---------------|----------|----------|----------------|----------|----------|
+        | none               | 11343 M       | -        | 13.1     | 11622 M        | -        | 13.4     |
+        | 1, 0               | 10758 M       | 60.5 %   | 14.2     | 11779 M        | 45.6 %   | 12.8     |
+        | 3, 0               | 11354 M       | 35.4 %   | 12.8     | 13837 M        | 22.8 %   | 10.7     |
+        | 3, 0.5             | 10594 M       | 56.6 %   | 14.8     | 11466 M        | 56.3 %   | 13.7     |
+
+        The threshold saves 7 % of the cycles of up to 3 proposals for the story
+        and 17 % for French, and the default takes the fewest cycles of the four
+        settings for both. For French it is the only setting with proposals
+        that takes fewer cycles than none (1 %).
       - Remaining: a smaller format of the output matrix for the proposals,
         which affects their acceptance but not the text; and products of routed
         experts for 2 to 4 tokens.
@@ -1519,7 +1551,7 @@ argument from the outset, with one the only value supported at first.
       Qwen 4 showed that its file holds `<think>` and `</think>` as control
       tokens, which were lost from the text, so that the reasoning was not
       separated from the answer; these two tags are now kept.
-- [x] A key/value cache and a recurrent state (158 MB for Qwen 4) for each of
+- [x] A key/value cache and a recurrent state (68 MB for Qwen 4) for each of
       several conversations (`DeviceModel::select_sequence`,
       `generation::PromptCaches`, `serve --conversations`, 2026-12-29). The
       device holds the state of one sequence, since the addresses of the state
@@ -1533,11 +1565,13 @@ argument from the outset, with one the only value supported at first.
       positions), besides its caches of 21.5 KB per position. With `serve` and
       two alternating conversations of Qwen 4 a change takes 102 to 105 ms, and
       all but 17 to 20 tokens of each later prompt are taken from the cache.
-- [ ] Only the rows of the convolution rings that later tokens read copied with
-      the state. The state matrices of Qwen 4 are 63 MB; the other 95 MB are
-      rings, of 64 rows with prompt batches of 32 tokens, of which a later token
-      reads the latest three. If the time is proportional to the bytes, a change
-      would take about 45 ms.
+- [x] Only the rows of the convolution rings that later tokens read copied with
+      the state (`HistoryRing`, 2026-12-29). Of the 158 MB of recurrent state of
+      Qwen 4 the state matrices are 63 MB; the other 95 MB are rings, of 64 rows
+      with prompt batches of 32 tokens, of which a later token reads the latest
+      three. The figures above are those of copies of the whole. If the time is
+      proportional to the bytes, a change takes about 45 ms, for any length of
+      the prompt batches; to be measured on aifoundry3.
 - [ ] A system prompt that several conversations have in common evaluated once.
       Each evaluates it from its beginning; a state saved after the system
       prompt would have to be copied between sequences.

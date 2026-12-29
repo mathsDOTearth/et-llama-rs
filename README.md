@@ -317,10 +317,9 @@ not recognised takes the place of the conversation used least recently.
 
 The device holds the state of the present conversation, and the memory of the
 host that of the others: the occupied part of the key/value cache and, for models
-with recurrent layers, two copies of the recurrent state. For Qwen 4 with prompt
-batches of 32 tokens these are 316 MB and 21.5 KB per token. A change of
-conversation takes the time of the transfers (97 ms for Qwen 4 with short
-conversations), which the line that the server logs for each request reports. A
+with recurrent layers, two copies of the recurrent state. For Qwen 4 these are
+about 136 MB and 21.5 KB per token. A change of conversation takes the time of
+the transfers, which the line that the server logs for each request reports. A
 system prompt that different conversations have in common is evaluated for each.
 `scripts/alternating_conversations.py` holds two conversations with a running
 server and prints the numbers of tokens cached.
