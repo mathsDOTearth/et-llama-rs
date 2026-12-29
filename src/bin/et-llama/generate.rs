@@ -29,7 +29,8 @@ use et_llama::tokeniser::Tokeniser;
 use et_llama::tools::Tools;
 use et_llama::weights::ModelWeights;
 use et_llm::decode::{
-    DecodeOperator, KvCacheFormat, LaunchProfile, MatrixShape, MatvecSplitPolicy, PhaseTotal,
+    DecodeOperator, KvCacheFormat, LaunchProfile, MatrixShape, MatvecPool, MatvecSplitPolicy,
+    PhaseTotal,
 };
 use et_llm::decoder::{DecodeSchedule, StepPhaseTotal};
 use et_soc1::transport::{IoctlTransport, Transport};
@@ -132,6 +133,11 @@ device options:
                       before it (default: 0, none)
   --spread-items      deal the work of each matrix-vector product to one
                       Minion of every shire before a second of any
+  --matvec-pool <percent>[x<chunks>]
+                      leave this percentage of the mean load of a worker, at
+                      most 90, to be claimed during each matrix-vector
+                      product, in 1, 3 or 7 chunks per split (default: 0,
+                      none; 1 chunk)
   --prompt-batch <tokens>
                       evaluate the prompt in steps of this many tokens, from
                       1 to 128 (default: 128), which share each reading of
@@ -281,6 +287,7 @@ pub struct GenerateOptions {
     attention_prefetch_lead_bytes: Option<u32>,
     advance_prefetch_bytes: Option<u32>,
     spread_items: bool,
+    matvec_pool: MatvecPool,
     prompt_batch: Option<usize>,
     prediction_path: Option<PathBuf>,
     draft_length: Option<usize>,
@@ -358,6 +365,18 @@ fn parse_matvec_split(value: &str) -> Result<(u32, u32, MatvecSplitPolicy), Stri
     Ok((rows, cols, policy))
 }
 
+/// Parses the value of `--matvec-pool`, `<percent>` or `<percent>x<chunks>`.
+fn parse_matvec_pool(value: &str) -> Result<MatvecPool, String> {
+    let (percent, chunks) = value.split_once('x').unwrap_or((value, "1"));
+    match (percent.trim().parse(), chunks.trim().parse()) {
+        (Ok(percent @ 0..=90), Ok(chunks @ (1 | 3 | 7))) => Ok(MatvecPool { percent, chunks }),
+        _ => Err(format!(
+            "--matvec-pool {value:?} is not <percent> or <percent>x<chunks>, with a \
+             percentage of at most 90 and 1, 3 or 7 chunks"
+        )),
+    }
+}
+
 /// Parses the arguments that follow the command name, that of `mode`.
 pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptions, String> {
     let mut remaining = arguments.iter();
@@ -378,6 +397,7 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
         attention_prefetch_lead_bytes: None,
         advance_prefetch_bytes: None,
         spread_items: false,
+        matvec_pool: MatvecPool::NONE,
         prompt_batch: None,
         prediction_path: None,
         draft_length: None,
@@ -491,6 +511,10 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
             }
             "--phase-profile" => options.phase_profile = true,
             "--spread-items" => options.spread_items = true,
+            "--matvec-pool" => {
+                options.matvec_pool =
+                    parse_matvec_pool(remaining.next().ok_or("--matvec-pool requires a value")?)?;
+            }
             "--matvec-split" => {
                 let split =
                     parse_matvec_split(remaining.next().ok_or("--matvec-split requires a value")?)?;
@@ -630,6 +654,7 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
             || options.attention_prefetch_lead_bytes.is_some()
             || options.advance_prefetch_bytes.is_some()
             || options.spread_items
+            || options.matvec_pool != MatvecPool::NONE
             || options.prompt_batch.is_some()
             || options.prediction_path.is_some()
             || options.draft_length.is_some()
@@ -643,7 +668,7 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
         {
             return Err(
                 "--compare, --launches, --prefetch-lead, --attention-prefetch-lead, \
-                 --advance-prefetch, --spread-items, --prompt-batch, --prediction-layer, --draft, --draft-threshold, \
+                 --advance-prefetch, --spread-items, --matvec-pool, --prompt-batch, --prediction-layer, --draft, --draft-threshold, \
                  --draft-vocabulary, --phase-profile, --matvec-split, --kernel, --shires and --layers apply to the \
                  device, not --cpu"
                     .into(),
@@ -1538,11 +1563,15 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
     );
     device_model.set_advance_prefetch_bytes(options.advance_prefetch_bytes.unwrap_or(0));
     device_model.set_spread_matvec_items(options.spread_items);
+    device_model
+        .set_matvec_pool(options.matvec_pool)
+        .map_err(|error| error.to_string())?;
     eprintln!(
         "uploaded {:.1} MB of weights ({:.1} MB quantised, the rest in f16 and f32) and \
          allocated {:.1} MB of {:?} cache and {:.1} MB of recurrent state on \
          {} in {:.2} s; {:?} schedule, prefetch \
-         lead {} bytes (matrix-vector), {} bytes (attention), {} bytes in advance, items {}; prompt batches of {} tokens, \
+         lead {} bytes (matrix-vector), {} bytes (attention), {} bytes in advance, items {}, \
+         {} % of a load claimed in {} chunks; prompt batches of {} tokens, \
          {}",
         device_model.weight_bytes() as f64 / 1.0e6,
         device_model.quantised_bytes() as f64 / 1.0e6,
@@ -1564,6 +1593,8 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         } else {
             "on the first shires"
         },
+        device_model.matvec_pool().percent,
+        device_model.matvec_pool().chunks,
         device_model.batch_length(),
         match device_model.draft_length() {
             0 => "none proposed".to_string(),
@@ -1902,6 +1933,17 @@ mod tests {
             "1x1=x",
         ] {
             assert!(parse_matvec_split(malformed).is_err(), "{malformed}");
+        }
+    }
+
+    #[test]
+    fn matvec_pools_are_parsed() {
+        let pool = |percent, chunks| Ok(MatvecPool { percent, chunks });
+        assert_eq!(parse_matvec_pool("25"), pool(25, 1));
+        assert_eq!(parse_matvec_pool("40x3"), pool(40, 3));
+        assert_eq!(parse_matvec_pool("0"), Ok(MatvecPool::NONE));
+        for malformed in ["", "91", "25x2", "25x", "x3", "-1"] {
+            assert!(parse_matvec_pool(malformed).is_err(), "{malformed}");
         }
     }
 }

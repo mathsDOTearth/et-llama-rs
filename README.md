@@ -120,6 +120,7 @@ et-llama generate <model.gguf> [--prompt <text>] [--tokens <count>]
                                [--launches] [--prefetch-lead <bytes>]
                                [--attention-prefetch-lead <bytes>]
                                [--advance-prefetch <bytes>] [--spread-items]
+                               [--matvec-pool <percent>[x<chunks>]]
                                [--prompt-batch <tokens>]
                                [--prediction-layer <path> [--draft <count>]
                                 [--draft-threshold <probability>]
@@ -209,11 +210,15 @@ default reduces attention from 1.56M to 0.82M cycles per token, and the
 token from 12.46M to 11.71M cycles (45.9 tokens/s against 43.0).
 `--advance-prefetch` has each worker request that many bytes of its weights of
 a matrix-vector product during the smaller operators that precede the product
-(default 0, for which nothing is requested; no reduction of the cycles has been
-measured so far).
+(default 0, for which nothing is requested; the settings measured on the device
+increase the cycles of a token).
 `--spread-items` deals the work of each matrix-vector product to one Minion of
 every shire before a second of any, so that a product of few items occupies
-every shire; it is not yet measured on the device either.
+every shire; no product measured on the device gained from it.
+`--matvec-pool` leaves the given percentage of the mean load of a worker to be
+claimed, in 1, 3 or 7 chunks per split, by the workers that complete their own
+part of a matrix-vector product first (default 0, for which everything is dealt
+in advance; not yet measured on the device).
 `--prompt-batch` sets how many tokens of the prompt are evaluated in one step
 (default 128, which is also the greatest), for which each weight is read from
 memory once, those of a routed expert for all the tokens of the batch that
