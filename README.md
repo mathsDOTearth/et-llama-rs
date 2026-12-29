@@ -17,20 +17,21 @@ The project builds on:
   operators of et-llm 0.10.0, and Qwen3.6 those of et-llm 0.11.0. Qwen 4
   requires those of et-llm 0.12.0.
 
+[GUIDE.md](GUIDE.md) leads from the installation to a conversation and a server;
+this document is the reference of the commands.
+
 ## Status
 
-Milestones 0 to 6 are complete: a token is one program on the device, its
-phases separated by a device-wide barrier, and Q8_0, Q4_K and Q6_K matrices
-are used as stored. On aifoundry3, with 32 shires, generation runs at 82.9
-tokens/s for Qwen2.5 0.5B Q8_0, 45.9 for Qwen2.5 1.5B Q4_K_M and 12.1 for
-Llama 3.1 8B Q4_K_M. The next major goal is Qwen 4 (Qwen4-35B-A3B),
-approached through Qwen3.5 and Qwen3.6. Qwen3.5 0.8B Q8_0, with its
-recurrent and gated-attention layers, runs on the device at 59.5 tokens/s, in
-agreement with the host reference and through it with llama.cpp. So does
-Qwen3.6 35B-A3B Q4_K_M, a mixture of 256 experts whose weights occupy 20.2 GB
-of device memory, at 17.4 tokens/s. Qwen4-35B-A3B Q4_K_M, with
-four residual streams and an n-gram embedding read from the host, runs at
-13.2 tokens/s in agreement with the host reference, and at 12.5 tokens/s after
+The device runs every model listed below, in agreement with the host reference
+and through it with llama.cpp. A token is one program on the device, its phases
+separated by a device-wide barrier, and Q8_0, Q4_K and Q6_K matrices are used as
+stored. Generation on aifoundry3, with 32 shires, runs at 82.9 tokens/s for
+Qwen2.5 0.5B Q8_0, 45.9 for Qwen2.5 1.5B Q4_K_M, 12.1 for Llama 3.1 8B Q4_K_M
+and 59.5 for Qwen3.5 0.8B Q8_0, with its recurrent and gated-attention layers.
+Qwen3.6 35B-A3B Q4_K_M, a mixture of 256 experts whose weights occupy 20.2 GB of
+device memory, runs at 17.4 tokens/s. Qwen4-35B-A3B Q4_K_M, with four residual
+streams and an n-gram embedding read from the host, runs at 13.2 tokens/s, at 14
+to 19 with the proposals of its prediction layer, and at 12.5 without them after
 a prompt of 2328 tokens, where its sparse attention selects the blocks that it
 reads. Over such a prompt the greedy choices still agree, while the logits
 differ by up to 1.25, as much as rounding causes by exchanging nearly tied
@@ -120,7 +121,8 @@ et-llama generate <model.gguf> [--prompt <text>] [--tokens <count>]
                                [--attention-prefetch-lead <bytes>]
                                [--prompt-batch <tokens>]
                                [--prediction-layer <path> [--draft <count>]
-                                [--draft-threshold <probability>]]
+                                [--draft-threshold <probability>]
+                                [--draft-vocabulary <count>]]
                                [--kv-cache <f16|f32>] [--f16-weights]
                                [--cpu [--f16-weights]]
 ```
@@ -205,16 +207,19 @@ its key loads (default 512; 0 disables it). With Qwen2.5 1.5B Q4_K_M the
 default reduces attention from 1.56M to 0.82M cycles per token, and the
 token from 12.46M to 11.71M cycles (45.9 tokens/s against 43.0).
 `--prompt-batch` sets how many tokens of the prompt are evaluated in one step
-(default 32, at most 128), for which each weight is read from memory once,
-those of a routed expert for all the tokens of the batch that select it; 1
-evaluates them one at a time. With
+(default 128, which is also the greatest), for which each weight is read from
+memory once, those of a routed expert for all the tokens of the batch that
+select it; 1 evaluates them one at a time. With
 `--compare` the logits of the last step of the prompt are compared.
 `--prediction-layer` reads the multi-token prediction layer of Qwen 4 from a
 file of its own, such as `mtp-Qwen4-35B-A3B-Q4_K.gguf`, and has it propose
 up to `--draft` tokens (default 3) for each step of the generation. The
 proposals of a step end before one that, with those before it, would be accepted
 with a probability below `--draft-threshold` (default 0.5) according to the
-layer, since a token withdrawn costs more than it is likely to save. The model
+layer, since a token withdrawn costs more than it is likely to save. Only the
+first `--draft-vocabulary` tokens of the vocabulary (default 131072 of the
+248320 of Qwen 4) are proposed, so that a proposal reads as many rows of the
+output matrix; the later tokens are rare in English and in source code. The model
 evaluates them together with the token before them, and those that it would not
 have chosen are withdrawn, so that the text is the same as without; the number
 of proposals accepted is reported.
@@ -272,7 +277,9 @@ curl http://127.0.0.1:11434/api/chat -d '{
 | `POST /api/chat` | answer to a conversation, streamed unless `"stream": false` |
 | `POST /api/generate` | answer to a prompt, or its continuation with `"raw": true` |
 | `GET /api/tags` | the model served, whose name is that of its file |
+| `GET /api/ps` | the same model, with the length of its context |
 | `POST /api/show` | its metadata and chat template |
+| `POST /api/pull` | success for the model served; no model is downloaded |
 | `GET /api/version` | the version of et-llama-rs |
 
 `think` requests or suppresses reasoning, or names a level of it, and the
@@ -283,7 +290,37 @@ standard error and disregarded, `num_ctx` among them, since the context is fixed
 when the server starts (`--context`, by default 4096 tokens). The sampling
 options, `--tokens`, `--system` and `--reasoning` give the defaults, so that
 without `--temperature` the most probable token is chosen, unlike in Ollama.
-Images, output formats, templates and the deprecated `context` are refused.
+`keep_alive` has no effect, since the model remains loaded. Images, templates
+and the deprecated `context` are refused.
+
+`format` restricts the answer to a JSON object (`"json"`) or to the values of a
+JSON schema. At each position only a token that continues such a value can be
+chosen, and the generation ends with it; reasoning is not restricted. An answer
+that reaches the limit of tokens is incomplete. Of the schema, `type`,
+`properties`, `required`, `additionalProperties`, `items`, `prefixItems`,
+`minItems`, `maxItems`, `minLength`, `maxLength`, `enum`, `const`, `anyOf`,
+`oneOf`, an `allOf` of one schema and a `$ref` within the schema apply;
+other keywords, such as `pattern` and `minimum`, are reported on standard error
+and disregarded. The properties are generated in the order of the schema. The
+format takes precedence over `tools`, so that a request with both receives no
+calls:
+
+```bash
+curl http://127.0.0.1:11434/api/chat -d '{
+  "model": "Qwen3.5-0.8B-Q8_0",
+  "stream": false,
+  "think": false,
+  "messages": [{"role": "user", "content": "What is the capital of France?"}],
+  "format": {"type": "object", "required": ["capital"],
+             "properties": {"capital": {"type": "string"}}}
+}'
+```
+
+The following clients have been tried: the command line of Ollama 0.40.26
+(`list`, `show`, `ps`, `run`, `stop`) with `OLLAMA_HOST` set to the address of
+the server, the Python library `ollama` 0.6.5, `langchain-ollama` 1.2.0 and
+`llm-ollama` 0.20.0. Embeddings (`/api/embed`), the administration of models
+and the API of OpenAI (`/v1`) are not served.
 
 `tools` offers functions to the model in `/api/chat`, if its chat template sets
 them out with calls between the tags `<tool_call>` and `</tool_call>`, as do
@@ -319,10 +356,16 @@ The device holds the state of the present conversation, and the memory of the
 host that of the others: the occupied part of the key/value cache and, for models
 with recurrent layers, two copies of the recurrent state. For Qwen 4 these are
 about 136 MB and 21.5 KB per token. A change of conversation takes the time of
-the transfers, which the line that the server logs for each request reports. A
-system prompt that different conversations have in common is evaluated for each.
+the transfers, which the line that the server logs for each request reports.
 `scripts/alternating_conversations.py` holds two conversations with a running
 server and prints the numbers of tokens cached.
+
+The system prompt and the tools of a conversation are commonly those of others
+too. The state after them is retained, if they have 32 tokens or more, for the
+two such beginnings used most recently, and a new conversation with the same
+ones begins from a copy of it. Each takes the memory of a conversation with one
+copy of the recurrent state. `scripts/common_preamble.py` begins four
+conversations of one system prompt and prints the times.
 
 A client that closes the connection ends its generation. The `digest` of the
 model is not computed and is given as zeros.

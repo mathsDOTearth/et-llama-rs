@@ -1,20 +1,24 @@
 //! An HTTP server of one model, by the API of Ollama.
 //!
 //! `/api/chat` and `/api/generate` answer a conversation or a prompt, as a
-//! stream of JSON objects, one to a line, or as one object; `/api/tags` lists
-//! the model, `/api/show` describes it, and `/api/version` gives the version
-//! of this crate.
+//! stream of JSON objects, one to a line, or as one object; `/api/tags` and
+//! `/api/ps` list the model, `/api/show` describes it, and `/api/version` gives
+//! the version of this crate. `/api/pull`, by which clients obtain a model that
+//! is not present, succeeds for the one served and downloads none.
 //!
 //! Requests to the model are served one after another, in the order of their
 //! arrival; the others are answered meanwhile. The state of each of the
 //! conversations used most recently is retained
 //! ([`Server::conversation_count`]), so that a prompt that continues one of them
 //! is evaluated only from where it departs, as far as [`PromptCaches`] permits.
+//! The state after a system prompt and tools is retained as well, from which
+//! other conversations of the same ones begin.
 //! A client that closes the connection ends its generation.
 //!
 //! Tools may be offered to a model whose template sets them out; its calls of
-//! them are returned apart from the text. Images, output formats and the
-//! `context` of `/api/generate` are refused. The capacity of the context is
+//! them are returned apart from the text. An answer may be restricted to JSON or
+//! to a schema of it ([`format`](mod@crate::format)). Images and the `context`
+//! of `/api/generate` are refused. The capacity of the context is
 //! that of the sequence, whatever `num_ctx` requests.
 //!
 //! There is no authentication: whoever can reach the address can use the
@@ -23,6 +27,7 @@
 
 mod http;
 
+use std::cell::OnceCell;
 use std::io;
 use std::net::{TcpListener, TcpStream};
 use std::ops::ControlFlow;
@@ -37,6 +42,7 @@ use crate::chat::{
     AnswerPart, AnswerSplitter, ChatTemplate, Message, Reasoning, Role, overlap_length,
     sets_out_tools,
 };
+use crate::format::{AnswerFormat, Constraint, TokenTexts};
 use crate::generation::{ChatPrompt, Generation, Progress, PromptCaches, Sequence, StopReason};
 use crate::gguf::{GgufFile, MetadataValue};
 use crate::sampler::{Sampler, SamplerSettings};
@@ -50,6 +56,13 @@ const CONNECTION_LIMIT: usize = 64;
 /// Interval at which the connection is examined while a prompt is evaluated,
 /// during which nothing is written to it.
 const CONNECTION_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Time until which the model is stated to remain loaded, which it does while
+/// the server runs. Clients show a time so remote as none.
+const LOADED_TIME: Duration = Duration::from_secs(200 * 365 * 86_400);
+
+/// Fields of a request that are disregarded, and reported if given.
+const DISREGARDED_FIELDS: [&str; 2] = ["logprobs", "top_logprobs"];
 
 /// Options of a request that are applied. Others are reported and
 /// disregarded.
@@ -70,6 +83,10 @@ const OPTIONS: [&str; 9] = [
 pub struct ModelDescription {
     /// The name by which requests refer to the model.
     pub name: String,
+    /// Whether the weights are held by the device.
+    pub is_on_device: bool,
+    /// The capacity of the context, known once the model is served.
+    context_length: usize,
     details: Value,
     metadata: Value,
     size: u64,
@@ -109,6 +126,8 @@ impl ModelDescription {
             }),
             metadata: scalar_metadata(file),
             template: text("tokenizer.chat_template").to_owned(),
+            is_on_device: true,
+            context_length: 0,
             name,
             size,
             modified,
@@ -132,6 +151,20 @@ impl ModelDescription {
             // expect 64 digits.
             "digest": "0".repeat(64),
             "details": self.details,
+        }]})
+    }
+
+    /// The models loaded, of which there is one.
+    fn processes(&self) -> Value {
+        json!({"models": [{
+            "name": self.name,
+            "model": self.name,
+            "size": self.size,
+            "digest": "0".repeat(64),
+            "details": self.details,
+            "expires_at": timestamp(SystemTime::now() + LOADED_TIME),
+            "size_vram": if self.is_on_device { self.size } else { 0 },
+            "context_length": self.context_length,
         }]})
     }
 
@@ -298,7 +331,7 @@ struct Task {
     token_limit: usize,
     stop_sequences: Vec<String>,
     is_streamed: bool,
-    /// Options that were disregarded.
+    /// Options, and keywords of the schema, that were disregarded.
     disregarded: Vec<String>,
 }
 
@@ -327,12 +360,17 @@ impl Server<'_> {
         // the evaluation panicked.
         std::thread::spawn({
             let listener = listener.try_clone()?;
-            let description = Arc::new(self.description.clone());
+            let description = Arc::new(ModelDescription {
+                context_length: sequence.capacity(),
+                ..self.description.clone()
+            });
             let connection_count = Arc::clone(&connection_count);
             move || accept_connections(&listener, &description, &connection_count, &sender)
         });
+        // Computed for the first answer that is restricted to a format.
+        let token_texts = OnceCell::new();
         for job in receiver {
-            self.serve_job(job, sequence, &mut caches, log);
+            self.serve_job(job, sequence, &mut caches, &token_texts, log);
             connection_count.fetch_sub(1, Ordering::Relaxed);
         }
         Ok(())
@@ -345,6 +383,7 @@ impl Server<'_> {
         job: Job,
         sequence: &mut dyn Sequence,
         caches: &mut PromptCaches,
+        token_texts: &OnceCell<Arc<TokenTexts>>,
         log: &mut dyn FnMut(&str),
     ) {
         let Job {
@@ -357,7 +396,7 @@ impl Server<'_> {
             return;
         }
         let origin = request.origin.as_deref();
-        let task = match self.examine(endpoint, &request.body, sequence.capacity()) {
+        let task = match self.examine(endpoint, &request.body, sequence.capacity(), token_texts) {
             Ok(task) => task,
             Err(refusal) => {
                 log(&format!("refused: {}", refusal.reason));
@@ -402,7 +441,13 @@ impl Server<'_> {
 
     /// Examines the body of a request to the model, whose context is of
     /// `capacity` tokens.
-    fn examine(&self, endpoint: Endpoint, body: &[u8], capacity: usize) -> Result<Task, Refusal> {
+    fn examine(
+        &self,
+        endpoint: Endpoint,
+        body: &[u8],
+        capacity: usize,
+        token_texts: &OnceCell<Arc<TokenTexts>>,
+    ) -> Result<Task, Refusal> {
         let refuse = |reason: String| Refusal::new(400, reason);
         let body: Value = serde_json::from_slice(body)
             .map_err(|error| refuse(format!("the body is not JSON: {error}")))?;
@@ -411,7 +456,7 @@ impl Server<'_> {
                 .ok_or_else(|| refuse("the body is not an object".to_owned()))?,
         );
         let model = requested_model(&fields, &self.description)?;
-        for unsupported in ["images", "format", "suffix", "template", "context"] {
+        for unsupported in ["images", "suffix", "template", "context"] {
             if fields.is_given(unsupported) {
                 return Err(refuse(format!("{unsupported} is not supported")));
             }
@@ -522,7 +567,36 @@ impl Server<'_> {
             .and_then(|seed| u64::try_from(seed).ok())
             .or(self.defaults.seed)
             .unwrap_or_else(clock_nanoseconds);
-        let sampler = Sampler::new(settings, seed).map_err(|error| refuse(error.to_string()))?;
+        let mut sampler =
+            Sampler::new(settings, seed).map_err(|error| refuse(error.to_string()))?;
+        let mut disregarded: Vec<String> = options
+            .0
+            .keys()
+            .filter(|name| !OPTIONS.contains(&name.as_str()))
+            .cloned()
+            .collect();
+        let given = DISREGARDED_FIELDS.iter().filter(|name| {
+            fields.is_given(name) && fields.0.get(**name) != Some(&Value::Bool(false))
+        });
+        disregarded.extend(given.map(|&name| name.to_owned()));
+        if let Some(format) = read_format(&fields)? {
+            disregarded.extend(
+                format
+                    .disregarded()
+                    .iter()
+                    .map(|name| format!("format.{name}")),
+            );
+            let token_texts = token_texts.get_or_init(|| Arc::new(TokenTexts::new(self.tokeniser)));
+            let is_reasoning = match &prompt {
+                Prompt::Chat(prompt) => prompt.splitter().begins_with_reasoning(),
+                Prompt::Raw(_) | Prompt::Load => false,
+            };
+            sampler.constrain(Constraint::new(
+                format,
+                Arc::clone(token_texts),
+                is_reasoning,
+            ));
+        }
         let token_limit = match options.integer("num_predict")? {
             None => self.defaults.token_limit.unwrap_or(usize::MAX),
             Some(limit) if limit > 0 => usize::try_from(limit).unwrap_or(usize::MAX),
@@ -549,13 +623,21 @@ impl Server<'_> {
                 .filter(|text| !text.is_empty())
                 .collect(),
             is_streamed: fields.flag("stream")?.unwrap_or(true),
-            disregarded: options
-                .0
-                .keys()
-                .filter(|name| !OPTIONS.contains(&name.as_str()))
-                .cloned()
-                .collect(),
+            disregarded,
         })
+    }
+}
+
+/// The format to which a request restricts the answer.
+fn read_format(fields: &Fields<'_>) -> Result<Option<AnswerFormat>, Refusal> {
+    match fields.0.get("format") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(name)) if name.is_empty() => Ok(None),
+        Some(Value::String(name)) if name == "json" => Ok(Some(AnswerFormat::json())),
+        Some(schema @ Value::Object(_)) => AnswerFormat::from_schema(schema)
+            .map(Some)
+            .map_err(|reason| Refusal::new(400, format!("format: {reason}"))),
+        Some(_) => Err(Refusal::new(400, "format is not \"json\" or a JSON schema")),
     }
 }
 
@@ -648,11 +730,19 @@ fn receive(mut connection: TcpStream, description: &ModelDescription) -> Option<
             return None;
         }
         ("GET", "/api/tags") => Ok(description.tags()),
+        ("GET", "/api/ps") => Ok(description.processes()),
         ("GET", "/api/version") => Ok(json!({"version": env!("CARGO_PKG_VERSION")})),
-        ("POST", "/api/show") => show(&request.body, description),
-        (_, "/" | "/api/chat" | "/api/generate" | "/api/tags" | "/api/version" | "/api/show") => {
-            Err(Refusal::new(405, "the path does not admit this method"))
+        ("POST", "/api/show") => {
+            requested_in(&request.body, description).map(|()| description.show())
         }
+        ("POST", "/api/pull") => {
+            requested_in(&request.body, description).map(|()| json!({"status": "success"}))
+        }
+        (
+            _,
+            "/" | "/api/chat" | "/api/generate" | "/api/tags" | "/api/ps" | "/api/version"
+            | "/api/show" | "/api/pull",
+        ) => Err(Refusal::new(405, "the path does not admit this method")),
         (_, path) => Err(Refusal::new(404, format!("{path} is not served"))),
     };
     let _ = match result {
@@ -662,17 +752,18 @@ fn receive(mut connection: TcpStream, description: &ModelDescription) -> Option<
     None
 }
 
-fn show(body: &[u8], description: &ModelDescription) -> Result<Value, Refusal> {
+/// Examines a request that names a model and need not state more.
+fn requested_in(body: &[u8], description: &ModelDescription) -> Result<(), Refusal> {
     let body: Map<String, Value> = serde_json::from_slice(body)
         .map_err(|error| Refusal::new(400, format!("the body is not a JSON object: {error}")))?;
-    requested_model(&Fields(&body), description)?;
-    Ok(description.show())
+    requested_model(&Fields(&body), description).map(|_| ())
 }
 
 /// The name of the model that a request gives, which must be `description`.
 fn requested_model(fields: &Fields<'_>, description: &ModelDescription) -> Result<String, Refusal> {
-    // `name` is the earlier form of the field.
-    let name = match fields.text("model")? {
+    // `name` is the earlier form of the field, beside which some clients leave
+    // `model` empty.
+    let name = match fields.text("model")?.filter(|name| !name.is_empty()) {
         Some(name) => Some(name),
         None => fields.text("name")?,
     }
@@ -965,13 +1056,14 @@ fn answer(
     reply: &mut Reply<'_>,
     received: Instant,
 ) -> Result<Option<Generation>, crate::generation::GenerationError> {
-    let (tokens, expected_departure, splitter) = match &task.prompt {
+    let (tokens, preamble_length, expected_departure, splitter) = match &task.prompt {
         Prompt::Chat(prompt) => (
             prompt.tokens(),
+            prompt.preamble_length(),
             prompt.expected_departure(),
             Some(prompt.splitter()),
         ),
-        Prompt::Raw(tokens) => (tokens.as_slice(), None, None),
+        Prompt::Raw(tokens) => (tokens.as_slice(), None, None, None),
         Prompt::Load => {
             let _ = reply.finish("load", Map::new());
             return Ok(None);
@@ -993,6 +1085,7 @@ fn answer(
         sequence,
         tokeniser,
         tokens,
+        preamble_length,
         expected_departure,
         task.token_limit,
         &mut sampler,

@@ -27,15 +27,19 @@ that describes each:
 - [x] A cache and a recurrent state for each conversation (milestone 9);
       verified on aifoundry3 with Qwen3.5 0.8B and Qwen 4 (2026-12-29).
 - [x] Tools in the chat template and in the answers (milestone 9).
-- [ ] A trial with a client written for Ollama, and the corrections it calls
-      for (milestone 9).
+- [x] A trial with clients written for Ollama, and the corrections they called
+      for, of which structured output is the largest (milestone 9, 2026-12-29).
 - [ ] The corrections of SDK 0.7.1 (roadmap of et-rs), which concern the
-      recovery of a long-running server from errors and timeouts.
+      recovery of a long-running server from errors and timeouts. Written and
+      tested on the emulator (2026-12-29); the run on hardware and the
+      publication remain.
 - [ ] The comparison with llama.cpp on the same files, Qwen 4 included.
 - [x] A model divided by layers between two cards (milestone 10): verified on
       aifoundry1 with Qwen3.5 0.8B and Qwen 4 (2026-12-29).
+- [x] A user guide ([GUIDE.md](GUIDE.md), 2026-12-29).
 - [ ] The release: et-llm 0.13.0 published and required without the local
-      patch, a user guide, and et-llama-rs 1.0.0.
+      patch, and et-llama-rs 1.0.0. The guide is then to name the tag of et-rs
+      from which the kernel image is built.
 
 Deferred until after version 1: the division of each product between two
 cards, P2P DMA, the models and formats under "Not scheduled", tokens per second
@@ -146,6 +150,12 @@ Rates in tokens/s:
 - [ ] Both programmes measured on aifoundry3 with the same GGUF files, with
       the revision of llama.cpp recorded. Outstanding: the combined kernel
       (generation of Qwen3.5 0.8B, and Qwen2.5 0.5B).
+      Qwen 4 is outstanding as well, with a reservation: at b8cf501 the backend
+      multiplies matrices in F32, F16, Q8_0 and Q4_0 only, by its source, so
+      the Q4_K and Q6_K products of the Q4_K_M file fall to the host processor.
+      The figure is then one of the host and the card together, and is to be
+      reported beside one of the host alone. A Q8_0 file of the model exceeds
+      the memory of the card.
 
 ## Where the code lives
 
@@ -1313,9 +1323,9 @@ argument from the outset, with one the only value supported at first.
       products for 32 tokens take 10.1 to 19.5 times fewer cycles per token
       than the matrix-vector products; the roadmap of et-rs has the figures.
 - [x] Evaluation of a prompt in batches (`DeviceModel::evaluate_batch`,
-      `--prompt-batch`, 32 tokens by default). The products of the model and
-      SwiGLU were at first computed for the batch, the other operators once
-      per token. A batch ends where the state is to be
+      `--prompt-batch`, 32 tokens by default until 2026-12-29 and 128 since).
+      The products of the model and SwiGLU were at first computed for the
+      batch, the other operators once per token. A batch ends where the state is to be
       saved. Small models of the structure of Qwen3.5, Qwen3.6 and Qwen 4 with
       pseudo-random weights agree with the host reference in the emulator of
       the SDK, in batches of 1, 3, 5 and 16 tokens and after the restoration of
@@ -1508,10 +1518,28 @@ argument from the outset, with one the only value supported at first.
         The threshold saves 7 % of the cycles of up to 3 proposals for the story
         and 17 % for French, and the default takes the fewest cycles of the four
         settings for both. For French it is the only setting with proposals
-        that takes fewer cycles than none (1 %).
-      - Remaining: a smaller format of the output matrix for the proposals,
-        which affects their acceptance but not the text; and products of routed
-        experts for 2 to 4 tokens.
+        that takes fewer cycles than none (1 %). The text of each is the same
+        for all four settings.
+      - Proposals from a part of the vocabulary (`--draft-vocabulary`,
+        2026-12-29): the prediction layer computes the logits of the first
+        131072 tokens alone, and reads 53 % of the output matrix. The product
+        of the whole matrix takes about 6 M of the estimated 8 M cycles of a
+        proposal, so that about 2.8 M are to be saved for each. A token beyond
+        the part cannot be proposed, which affects the acceptance but not the
+        text. Share of the tokens of samples of text whose index lies beyond
+        the first N:
+
+        | Sample                | N = 65536 | N = 98304 | N = 131072 |
+        |-----------------------|-----------|-----------|------------|
+        | English, Rust, Python | 1.2-1.8 % | 0 %       | 0 %        |
+        | French                | 14.8 %    | 9.2 %     | 9.2 %      |
+        | German                | 18.2 %    | 13.2 %    | 13.2 %     |
+        | Chinese               | 56 %      | 30 %      | 2.5 %      |
+
+        The French and German samples are message catalogues. The proposals
+        agree with those of the host reference in the emulator tests; the cycles
+        are to be measured on aifoundry3.
+      - Remaining: products of routed experts for 2 to 4 tokens.
 
 ### 9. Application
 
@@ -1546,8 +1574,7 @@ argument from the outset, with one the only value supported at first.
 - [x] Ollama-compatible HTTP API: `et-llama serve <model.gguf>` (2026-12-28),
       with `/api/generate`, `/api/chat`, `/api/tags`, `/api/show` and
       `/api/version`, tried with `curl` on the host and, with Qwen 4, on the
-      device, where a second question evaluated 19 of 53 prompt tokens; not
-      yet tried with a client written for Ollama. The trial with
+      device, where a second question evaluated 19 of 53 prompt tokens. The trial with
       Qwen 4 showed that its file holds `<think>` and `</think>` as control
       tokens, which were lost from the text, so that the reasoning was not
       separated from the answer; these two tags are now kept.
@@ -1569,12 +1596,37 @@ argument from the outset, with one the only value supported at first.
       the state (`HistoryRing`, 2026-12-29). Of the 158 MB of recurrent state of
       Qwen 4 the state matrices are 63 MB; the other 95 MB are rings, of 64 rows
       with prompt batches of 32 tokens, of which a later token reads the latest
-      three. The figures above are those of copies of the whole. If the time is
-      proportional to the bytes, a change takes about 45 ms, for any length of
-      the prompt batches; to be measured on aifoundry3.
-- [ ] A system prompt that several conversations have in common evaluated once.
-      Each evaluates it from its beginning; a state saved after the system
-      prompt would have to be copied between sequences.
+      three. The figures above are those of copies of the whole. On aifoundry3
+      with the rows alone a change takes 12 ms for Qwen3.5 0.8B and 45 ms for
+      Qwen 4 (43 changes), and 49 to 50 ms with `serve` and two alternating
+      conversations, with the same tokens taken from the cache. The test of
+      sparse attention with four attended blocks took 99 ms in the same run,
+      which is not explained: `serve` evaluates sparse attention too.
+- [x] A trial with clients written for Ollama (2026-12-29), with Qwen3.5 0.8B
+      on the host: the command line of Ollama 0.40.26, `ollama` 0.6.5 and
+      `langchain-ollama` 1.2.0 for Python, and `llm` 0.38 with `llm-ollama`
+      0.20.0. Listing, conversations, streams, reasoning, tools and concurrent
+      requests succeeded without change. The trial called for `/api/ps`, for
+      `/api/pull` of the model served, for the name of the model in `name` with
+      `model` empty, as `ollama show` sends it, and for `format`.
+- [x] Structured output (`format`, 2026-12-29): JSON, or the values of a
+      schema. The schema is compiled to a grammar over bytes, which a
+      non-deterministic pushdown automaton follows; a token is admitted if all
+      of its bytes are. Without a restriction the choice is unchanged, and with one the
+      whole vocabulary is examined only if the eight most probable tokens are
+      not admitted. On the host the rate is the same with a schema as without
+      (35.4 against 35.5 tokens/s). Not yet tried on the device, where a token
+      of Qwen2.5 takes 14 ms. Not supported: `pattern`, numeric bounds and `not`.
+- [ ] Not planned for version 1: embeddings (`/api/embed`), and the API of
+      OpenAI (`/v1/chat/completions`), which other clients require.
+- [x] A system prompt, with its tools, that several conversations have in
+      common evaluated once (2026-12-29). Its end is found by rendering the
+      conversation with another first message. The state there is copied to a
+      sequence of its own on the host (`DeviceModel::copy_sequence_to`), from
+      which each new conversation begins (`copy_sequence_from`). With Qwen3.5
+      0.8B on the host, of four conversations with a prompt of 596 common
+      tokens the first evaluates 611 tokens and the others 16 to 18 each. The
+      time of the copies on the device is to be measured on aifoundry3.
 - [x] Tools: their description in the chat template and the calls in the
       answer, which agents require of a model (`tools`, 2026-12-29). The forms
       of Qwen3.5 to Qwen 4 and of Qwen2.5 are read. The bare JSON of Llama 3.1

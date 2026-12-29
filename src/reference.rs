@@ -1082,6 +1082,7 @@ fn add_in_place(target: &mut [f32], addend: &[f32]) {
 }
 
 /// What a layer retains of the earlier tokens of a sequence.
+#[derive(Clone)]
 enum LayerState {
     /// Keys and values of every position, position-major: `kv_head_count`
     /// heads for each position.
@@ -1283,6 +1284,57 @@ impl<'model> ReferenceSession<'model> {
             self.reset();
         } else if let Some(detached) = self.detached.get_mut(index) {
             *detached = None;
+        }
+    }
+
+    /// Makes the sequence `index` a copy of the present one, without a saved
+    /// state.
+    ///
+    /// # Panics
+    ///
+    /// If `index` is the present sequence.
+    pub fn copy_sequence_to(&mut self, index: usize) {
+        assert_ne!(index, self.selected, "a copy is another sequence");
+        let copy = self.copy(index);
+        if self.detached.len() <= index {
+            self.detached.resize_with(index + 1, || None);
+        }
+        self.detached[index] = Some(Box::new(copy));
+    }
+
+    /// Makes the present sequence a copy of the sequence `index`, without a
+    /// saved state.
+    ///
+    /// # Panics
+    ///
+    /// If `index` is the present sequence.
+    pub fn copy_sequence_from(&mut self, index: usize) {
+        assert_ne!(index, self.selected, "a copy is another sequence");
+        let copy = match self.detached.get(index) {
+            Some(Some(source)) => source.copy(self.selected),
+            _ => Self {
+                selected: self.selected,
+                ..Self::new(self.model, self.capacity)
+            },
+        };
+        *self = Self {
+            detached: std::mem::take(&mut self.detached),
+            ..copy
+        };
+    }
+
+    /// The present sequence without a saved state, as the sequence `index` of a
+    /// session without others.
+    fn copy(&self, index: usize) -> Self {
+        Self {
+            position: self.position,
+            layer_states: self.layer_states.clone(),
+            preceding_tokens: self.preceding_tokens.clone(),
+            ngram_history: self.ngram_history.clone(),
+            smallest_routing_margin: self.smallest_routing_margin,
+            smallest_selection_margin: self.smallest_selection_margin,
+            selected: index,
+            ..Self::new(self.model, self.capacity)
         }
     }
 

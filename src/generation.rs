@@ -2,9 +2,10 @@
 //!
 //! [`generate`] continues a prompt; [`PromptCache`] does so without evaluating
 //! again what successive prompts have in common, and [`PromptCaches`] for several
-//! conversations in alternation; [`Conversation`] holds the messages of a chat and answers them one after another. Each reports its
-//! progress and the text through a callback as it becomes available, by which
-//! the caller can also end the generation.
+//! conversations in alternation; [`Conversation`] holds the messages of a chat
+//! and answers them one after another. Each reports its progress and the text
+//! through a callback as it becomes available, by which the caller can also end
+//! the generation.
 
 use std::error::Error;
 use std::fmt;
@@ -116,6 +117,16 @@ pub trait Sequence {
     /// fails, `index` is selected, and both sequences are at position zero.
     fn select_sequence(&mut self, index: usize) -> Result<(), GenerationError>;
 
+    /// Makes the sequence `index`, which must not be the present one, a copy of
+    /// the present one without its saved state. If it fails, `index` is at
+    /// position zero.
+    fn copy_sequence_to(&mut self, index: usize) -> Result<(), GenerationError>;
+
+    /// Makes the present sequence a copy of the sequence `index`, which must be
+    /// another, without its saved state. If it fails, the present one is at
+    /// position zero.
+    fn copy_sequence_from(&mut self, index: usize) -> Result<(), GenerationError>;
+
     /// Discards the tokens and the saved state of the sequence `index`, which
     /// is then at position zero.
     fn discard_sequence(&mut self, index: usize);
@@ -158,6 +169,16 @@ impl Sequence for ReferenceSession<'_> {
 
     fn select_sequence(&mut self, index: usize) -> Result<(), GenerationError> {
         ReferenceSession::select_sequence(self, index);
+        Ok(())
+    }
+
+    fn copy_sequence_to(&mut self, index: usize) -> Result<(), GenerationError> {
+        ReferenceSession::copy_sequence_to(self, index);
+        Ok(())
+    }
+
+    fn copy_sequence_from(&mut self, index: usize) -> Result<(), GenerationError> {
+        ReferenceSession::copy_sequence_from(self, index);
         Ok(())
     }
 
@@ -238,6 +259,14 @@ impl<Tr: Transport> Sequence for DeviceModel<'_, Tr> {
 
     fn select_sequence(&mut self, index: usize) -> Result<(), GenerationError> {
         Ok(DeviceModel::select_sequence(self, index)?)
+    }
+
+    fn copy_sequence_to(&mut self, index: usize) -> Result<(), GenerationError> {
+        Ok(DeviceModel::copy_sequence_to(self, index)?)
+    }
+
+    fn copy_sequence_from(&mut self, index: usize) -> Result<(), GenerationError> {
+        Ok(DeviceModel::copy_sequence_from(self, index)?)
     }
 
     fn discard_sequence(&mut self, index: usize) {
@@ -406,11 +435,11 @@ pub fn generate(
     sampler: &mut Sampler,
     report: &mut Report<'_>,
 ) -> Result<Generation, GenerationError> {
-    generate_and_save(
+    generate_with_copies(
         sequence,
         tokeniser,
         prompt_tokens,
-        None,
+        &[],
         token_limit,
         begins_text,
         sampler,
@@ -418,14 +447,23 @@ pub fn generate(
     )
 }
 
-/// [`generate`], which also saves the state of the sequence before the token
-/// of index `save_before` of the prompt.
+/// A copy of the state of a sequence made in the evaluation of a prompt.
+#[derive(Clone, Copy, Debug)]
+enum StateCopy {
+    /// By [`Sequence::save`].
+    Saved,
+    /// To the sequence of this index.
+    Sequence(usize),
+}
+
+/// [`generate`], which also makes each of `copies` before the token of the
+/// prompt whose index precedes it.
 #[allow(clippy::too_many_arguments)]
-fn generate_and_save(
+fn generate_with_copies(
     sequence: &mut dyn Sequence,
     tokeniser: &Tokeniser,
     prompt_tokens: &[TokenId],
-    save_before: Option<usize>,
+    copies: &[(usize, StateCopy)],
     token_limit: usize,
     begins_text: bool,
     sampler: &mut Sampler,
@@ -450,14 +488,18 @@ fn generate_and_save(
     let batch_length = sequence.batch_length();
     let mut start = 0;
     let last_batch = loop {
-        // A batch ends where the state is to be saved.
-        let end = match save_before {
-            Some(index) if index > start => index.min(start + batch_length),
-            _ => start + batch_length,
-        };
-        if save_before == Some(start) {
-            sequence.save()?;
+        for &(_, copy) in copies.iter().filter(|(index, _)| *index == start) {
+            match copy {
+                StateCopy::Saved => sequence.save()?,
+                StateCopy::Sequence(index) => sequence.copy_sequence_to(index)?,
+            }
         }
+        // A batch ends where the state is to be copied.
+        let end = copies
+            .iter()
+            .map(|&(index, _)| index)
+            .filter(|&index| index > start)
+            .fold(start + batch_length, usize::min);
         if end >= prompt_tokens.len() {
             break &prompt_tokens[start..];
         }
@@ -519,7 +561,7 @@ fn generate_and_save(
         if sequence.position() - speculation.unchosen() == sequence.capacity() {
             break StopReason::ContextFull;
         }
-        sampler.accept(next_token);
+        sampler.accept_generated(next_token);
         let remaining = token_limit - tokens.len();
         next_token = sampler.sample(speculation.evaluate(sequence, next_token, remaining)?);
         evaluated += 1;
@@ -581,6 +623,33 @@ impl PromptCache {
         sampler: &mut Sampler,
         report: &mut Report<'_>,
     ) -> Result<Generation, GenerationError> {
+        self.generate_with_copy(
+            sequence,
+            tokeniser,
+            prompt_tokens,
+            expected_departure,
+            None,
+            token_limit,
+            sampler,
+            report,
+        )
+    }
+
+    /// [`generate`](Self::generate), which also copies the state before the
+    /// token of index `copy.0` to the sequence `copy.1`, unless that position is
+    /// already past.
+    #[allow(clippy::too_many_arguments)]
+    fn generate_with_copy(
+        &mut self,
+        sequence: &mut dyn Sequence,
+        tokeniser: &Tokeniser,
+        prompt_tokens: &[TokenId],
+        expected_departure: Option<usize>,
+        copy: Option<(usize, usize)>,
+        token_limit: usize,
+        sampler: &mut Sampler,
+        report: &mut Report<'_>,
+    ) -> Result<Generation, GenerationError> {
         check_length(prompt_tokens, sequence.capacity())?;
         // Left empty if the evaluation fails, so that the next one begins
         // again.
@@ -601,11 +670,19 @@ impl PromptCache {
         for &token in &evaluated {
             sampler.accept(token);
         }
-        let mut generation = generate_and_save(
+        let copies: Vec<(usize, StateCopy)> = [
+            expected_departure.map(|position| (position, StateCopy::Saved)),
+            copy.map(|(position, index)| (position, StateCopy::Sequence(index))),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|(position, copy)| Some((position.checked_sub(cached_tokens)?, copy)))
+        .collect();
+        let mut generation = generate_with_copies(
             sequence,
             tokeniser,
             &prompt_tokens[cached_tokens..],
-            expected_departure.and_then(|position| position.checked_sub(cached_tokens)),
+            &copies,
             token_limit,
             false,
             sampler,
@@ -667,12 +744,39 @@ fn check_length(prompt: &[TokenId], capacity: usize) -> Result<(), GenerationErr
 /// A prompt does not state its conversation. It continues the sequence that
 /// spares it the most tokens. One that no sequence spares any, as the first of a
 /// conversation, takes the place of the sequence used least recently.
+///
+/// The preamble of a prompt, its instructions and tools, is commonly that of
+/// other conversations too. The state after each of the two preambles used most
+/// recently is retained in a further sequence, and a new conversation begins
+/// from a copy of it.
 #[derive(Clone, Debug)]
 pub struct PromptCaches {
     /// By the index of the sequence.
     caches: Vec<PromptCache>,
     /// The indices of the sequences, the one used most recently last.
     by_use: Vec<usize>,
+    /// The one used most recently last.
+    preambles: Vec<Preamble>,
+    /// Number of tokens from which the state after a preamble is retained.
+    shortest_preamble: usize,
+}
+
+/// Number of preambles after which [`PromptCaches`] retains the state. Clients
+/// may send requests of their own between those of the user, such as for the
+/// title of a conversation, with other instructions.
+const PREAMBLE_COUNT: usize = 2;
+
+/// Number of tokens from which the state after a preamble is retained: with
+/// fewer, copying it takes a time comparable to their evaluation.
+const SHORTEST_PREAMBLE: usize = 32;
+
+/// A sequence retained at the end of a preamble.
+#[derive(Clone, Debug)]
+struct Preamble {
+    /// The index of the sequence.
+    sequence: usize,
+    /// The tokens evaluated in it; empty if there are none.
+    tokens: Vec<TokenId>,
 }
 
 impl PromptCaches {
@@ -687,11 +791,20 @@ impl PromptCaches {
             caches: vec![PromptCache::default(); count],
             // The first sequence, which is selected, is the first to be used.
             by_use: (0..count).collect(),
+            preambles: (count..count + PREAMBLE_COUNT)
+                .map(|sequence| Preamble {
+                    sequence,
+                    tokens: Vec::new(),
+                })
+                .collect(),
+            shortest_preamble: SHORTEST_PREAMBLE,
         }
     }
 
     /// As [`PromptCache::generate`], after selecting among the sequences of
-    /// `sequence`, which must be used for these caches alone.
+    /// `sequence`, which must be used for these caches alone. The first
+    /// `preamble_length` tokens are those that other conversations are expected
+    /// to have in common with this one.
     ///
     /// # Errors
     ///
@@ -702,6 +815,7 @@ impl PromptCaches {
         sequence: &mut dyn Sequence,
         tokeniser: &Tokeniser,
         prompt_tokens: &[TokenId],
+        preamble_length: Option<usize>,
         expected_departure: Option<usize>,
         token_limit: usize,
         sampler: &mut Sampler,
@@ -709,7 +823,7 @@ impl PromptCaches {
     ) -> Result<Generation, GenerationError> {
         check_length(prompt_tokens, sequence.capacity())?;
         let present = self.by_use[self.by_use.len() - 1];
-        let (index, retained) = self
+        let (mut index, retained) = self
             .by_use
             .iter()
             .map(|&index| (index, self.caches[index].retained_length(prompt_tokens)))
@@ -717,6 +831,17 @@ impl PromptCaches {
             .rev()
             .max_by_key(|&(_, retained)| retained)
             .expect("there is at least one sequence");
+        // The longest preamble that spares the prompt more than a sequence does.
+        let preamble = (0..self.preambles.len())
+            .filter(|&preamble| {
+                let tokens = &self.preambles[preamble].tokens;
+                (retained + 1..prompt_tokens.len()).contains(&tokens.len())
+                    && prompt_tokens.starts_with(tokens)
+            })
+            .max_by_key(|&preamble| self.preambles[preamble].tokens.len());
+        if preamble.is_some() {
+            index = self.by_use[0];
+        }
         self.by_use.retain(|&other| other != index);
         self.by_use.push(index);
 
@@ -725,7 +850,7 @@ impl PromptCaches {
         if self.caches[present].evaluated.is_empty() {
             sequence.discard_sequence(present);
         }
-        if retained == 0 {
+        if retained == 0 || preamble.is_some() {
             self.caches[index] = PromptCache::default();
             sequence.discard_sequence(index);
         }
@@ -734,16 +859,51 @@ impl PromptCaches {
             self.caches[index] = PromptCache::default();
             return Err(error);
         }
+        let mut cached = retained;
+        if let Some(preamble) = preamble {
+            let preamble = self.preambles.remove(preamble);
+            let copied = sequence.copy_sequence_from(preamble.sequence);
+            if copied.is_ok() {
+                cached = preamble.tokens.len();
+                self.caches[index].evaluated.clone_from(&preamble.tokens);
+            }
+            self.preambles.push(preamble);
+            copied?;
+        }
         let selection_time = start.elapsed();
-        let mut generation = self.caches[index].generate(
+
+        // The preamble of this prompt takes the place of that used least
+        // recently.
+        let shortest = self.shortest_preamble.max(cached + 1);
+        let retained_preamble =
+            preamble_length.filter(|length| (shortest..prompt_tokens.len()).contains(length));
+        let copy = retained_preamble.map(|length| {
+            let replaced = &mut self.preambles[0];
+            replaced.tokens.clear();
+            sequence.discard_sequence(replaced.sequence);
+            (length, replaced.sequence)
+        });
+        let mut generation = self.caches[index].generate_with_copy(
             sequence,
             tokeniser,
             prompt_tokens,
             expected_departure,
+            copy,
             token_limit,
             sampler,
             report,
         )?;
+        // An evaluation interrupted at the end of the preamble has not copied
+        // the state.
+        if let Some((length, sequence)) = copy
+            && generation.cached_tokens + generation.prompt_tokens > length
+        {
+            self.preambles.remove(0);
+            self.preambles.push(Preamble {
+                sequence,
+                tokens: prompt_tokens[..length].to_vec(),
+            });
+        }
         generation.selection_time = selection_time;
         Ok(generation)
     }
@@ -754,6 +914,7 @@ impl PromptCaches {
 pub struct ChatPrompt {
     rendered: String,
     tokens: Vec<TokenId>,
+    preamble_length: Option<usize>,
     expected_departure: Option<usize>,
 }
 
@@ -772,13 +933,22 @@ impl ChatPrompt {
     ) -> Result<Self, ChatTemplateError> {
         let rendered = template.render(messages, tools, reasoning)?;
         let tokens = template.encode(&rendered, tokeniser);
-        let expected_departure = expected_common_length(messages, &rendered, &tokens, |messages| {
+        let encode = |messages: &[Message]| {
             let rendered = template.render(messages, tools, reasoning).ok()?;
             Some(template.encode(&rendered, tokeniser))
-        });
+        };
+        let expected_departure = expected_common_length(messages, &rendered, &tokens, encode);
+        let has_preamble = !tools.is_empty()
+            || messages
+                .first()
+                .is_some_and(|message| message.role == Role::System);
+        let preamble_length = has_preamble
+            .then(|| preamble_length(messages, &tokens, encode))
+            .flatten();
         Ok(Self {
             rendered,
             tokens,
+            preamble_length,
             expected_departure,
         })
     }
@@ -786,6 +956,13 @@ impl ChatPrompt {
     /// The tokens of the prompt.
     pub fn tokens(&self) -> &[TokenId] {
         &self.tokens
+    }
+
+    /// Number of leading tokens that a conversation of the same instructions
+    /// and tools is expected to begin with, for [`PromptCaches::generate`];
+    /// `None` without either.
+    pub fn preamble_length(&self) -> Option<usize> {
+        self.preamble_length
     }
 
     /// Index of the first token in which the prompt after the next message of
@@ -907,6 +1084,30 @@ fn expected_common_length(
     let mut messages = messages.to_vec();
     messages.push(AnswerSplitter::new(rendered).message("x</think>x"));
     messages.push(Message::new(Role::User, "x"));
+    let length = common_length(prompt, &encode(&messages)?).min(prompt.len() - 1);
+    (length > 0).then_some(length)
+}
+
+/// Number of leading tokens of `prompt`, the encoding of `messages`, that a
+/// conversation of the same instructions and tools but another first message is
+/// expected to repeat, less than all of them. It is found by means of a message
+/// that differs from the first in its first character; `None` if `encode` fails
+/// or if there are none.
+fn preamble_length(
+    messages: &[Message],
+    prompt: &[TokenId],
+    encode: impl Fn(&[Message]) -> Option<Vec<TokenId>>,
+) -> Option<usize> {
+    let first = messages
+        .iter()
+        .position(|message| message.role != Role::System)?;
+    let text = if messages[first].content.trim_start().starts_with('x') {
+        "y"
+    } else {
+        "x"
+    };
+    let mut messages = messages[..first].to_vec();
+    messages.push(Message::new(Role::User, text));
     let length = common_length(prompt, &encode(&messages)?).min(prompt.len() - 1);
     (length > 0).then_some(length)
 }
@@ -1100,6 +1301,22 @@ pub(crate) mod tests {
             Ok(())
         }
 
+        fn copy_sequence_to(&mut self, index: usize) -> Result<(), GenerationError> {
+            assert_ne!(index, self.selected);
+            self.detached.insert(index, (self.evaluated.clone(), None));
+            Ok(())
+        }
+
+        fn copy_sequence_from(&mut self, index: usize) -> Result<(), GenerationError> {
+            assert_ne!(index, self.selected);
+            self.reset();
+            if self.fails {
+                return Err("failure".into());
+            }
+            self.evaluated.clone_from(&self.detached[&index].0);
+            Ok(())
+        }
+
         fn discard_sequence(&mut self, index: usize) {
             if index == self.selected {
                 self.reset();
@@ -1188,11 +1405,11 @@ pub(crate) mod tests {
             let mut sequence = Scripted::new(&[END], 9);
             sequence.batch_length = 3;
             let mut evaluated = Vec::new();
-            generate_and_save(
+            generate_with_copies(
                 &mut sequence,
                 &tokeniser(),
                 &prompt,
-                save_before,
+                &save_before.map_or(vec![], |index| vec![(index, StateCopy::Saved)]),
                 4,
                 true,
                 &mut greedy(),
@@ -1390,6 +1607,7 @@ pub(crate) mod tests {
             sequence,
             &tokeniser(),
             prompt,
+            None,
             expected_departure,
             1,
             &mut greedy(),
@@ -1456,6 +1674,121 @@ pub(crate) mod tests {
         assert_eq!(run(&mut sequence, &[1, 1, 1]).unwrap(), (0, 3));
         assert_eq!(run(&mut sequence, &[2, 2]).unwrap(), (0, 2));
         assert_eq!(run(&mut sequence, &[0, 1, 1, 1]).unwrap(), (3, 1));
+    }
+
+    #[test]
+    fn conversations_begin_from_a_common_preamble() {
+        let mut sequence = Scripted::new(&[4; 40], 16);
+        sequence.batch_length = 4;
+        let mut caches = PromptCaches::new(2);
+        caches.shortest_preamble = 2;
+        let mut run = |sequence: &mut Scripted, prompt: &[TokenId], preamble, limit| {
+            let generation = caches.generate(
+                sequence,
+                &tokeniser(),
+                prompt,
+                Some(preamble),
+                Some(prompt.len() - 1),
+                1,
+                &mut greedy(),
+                &mut |progress| match progress {
+                    Progress::Prompt { evaluated, .. } if evaluated >= limit => {
+                        ControlFlow::Break(())
+                    }
+                    _ => ControlFlow::Continue(()),
+                },
+            )?;
+            assert_eq!(
+                sequence.evaluated,
+                prompt[..generation.cached_tokens + generation.prompt_tokens]
+            );
+            Ok::<_, GenerationError>((generation.cached_tokens, generation.prompt_tokens))
+        };
+        let all = usize::MAX;
+        // Interrupted at the end of the preamble, whose state is not copied.
+        assert_eq!(run(&mut sequence, &[3, 3, 3, 0, 1], 3, 3).unwrap(), (0, 3));
+        assert_eq!(run(&mut sequence, &[3, 3, 0, 0], 2, all).unwrap(), (0, 4));
+        // Of two new conversations with a preamble, each in place of the
+        // sequence used least recently.
+        assert_eq!(run(&mut sequence, &[0, 1, 2, 3], 3, all).unwrap(), (0, 4));
+        assert_eq!(
+            run(&mut sequence, &[0, 1, 2, 4, 4], 3, all).unwrap(),
+            (3, 2)
+        );
+        assert_eq!(
+            run(&mut sequence, &[0, 1, 2, 0, 0], 3, all).unwrap(),
+            (3, 2)
+        );
+        // The first continues from its saved state rather than the preamble.
+        assert_eq!(
+            run(&mut sequence, &[0, 1, 2, 4, 1, 1], 3, all).unwrap(),
+            (4, 2)
+        );
+        // A longer preamble begins from the shorter and is retained as well.
+        assert_eq!(
+            run(&mut sequence, &[0, 1, 2, 1, 1, 0], 5, all).unwrap(),
+            (3, 3)
+        );
+        assert_eq!(
+            run(&mut sequence, &[0, 1, 2, 1, 1, 2], 5, all).unwrap(),
+            (5, 1)
+        );
+        // A third takes the place of that used least recently, and one below
+        // the shortest length none.
+        assert_eq!(run(&mut sequence, &[4, 4, 0], 2, all).unwrap(), (0, 3));
+        assert_eq!(run(&mut sequence, &[2, 0], 1, all).unwrap(), (0, 2));
+        assert_eq!(
+            run(&mut sequence, &[0, 1, 2, 1, 1, 3], 5, all).unwrap(),
+            (5, 1)
+        );
+        assert_eq!(run(&mut sequence, &[2, 1], 1, all).unwrap(), (1, 1));
+        assert_eq!(run(&mut sequence, &[1, 1], 1, all).unwrap(), (0, 2));
+        assert_eq!(run(&mut sequence, &[0, 1, 2, 2], 3, all).unwrap(), (0, 4));
+
+        // The state after a preamble survives a failure of another sequence.
+        sequence.fails = true;
+        assert!(run(&mut sequence, &[0, 1, 2, 0], 3, all).is_err());
+        sequence.fails = false;
+        assert_eq!(run(&mut sequence, &[0, 1, 2, 0], 3, all).unwrap(), (3, 1));
+    }
+
+    #[test]
+    fn preamble_ends_before_the_first_message() {
+        let template = ChatTemplate::new(
+            "{% for m in messages %}{% if m.role == 'user' %}a{{ m.content }}b\
+             {% else %}d{{ m.content }}{% endif %}{% endfor %}",
+            "",
+            "",
+        )
+        .unwrap();
+        let preamble_length = |messages: &[(Role, &str)]| {
+            let messages: Vec<Message> = messages
+                .iter()
+                .map(|&(role, text)| Message::new(role, text))
+                .collect();
+            ChatPrompt::new(
+                &messages,
+                &Tools::default(),
+                &template,
+                &tokeniser(),
+                &Reasoning::TemplateDefault,
+            )
+            .unwrap()
+            .preamble_length()
+        };
+        let system = (Role::System, "cc");
+        assert_eq!(preamble_length(&[system, (Role::User, "e")]), Some(4));
+        assert_eq!(
+            preamble_length(&[
+                system,
+                (Role::User, "e"),
+                (Role::Assistant, "e"),
+                (Role::User, "c")
+            ]),
+            Some(4)
+        );
+        assert_eq!(preamble_length(&[(Role::User, "e")]), None);
+        assert_eq!(preamble_length(&[system]), None);
     }
 
     #[test]

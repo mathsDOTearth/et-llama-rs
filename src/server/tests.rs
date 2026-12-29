@@ -13,6 +13,8 @@ const TEMPLATE: &str = "{% for m in messages %}{% if m.role == 'user' %}a{{ m.co
 fn description() -> ModelDescription {
     ModelDescription {
         name: "Model-Q8_0".to_owned(),
+        is_on_device: true,
+        context_length: 0,
         details: json!({}),
         metadata: json!({}),
         size: 5,
@@ -307,6 +309,14 @@ fn requests_not_supported_are_refused() {
             400,
         ),
         (
+            json!({"model": "Model-Q8_0", "messages": message, "format": "xml"}),
+            400,
+        ),
+        (
+            json!({"model": "Model-Q8_0", "messages": message, "format": {"type": "date"}}),
+            400,
+        ),
+        (
             json!({"model": "Model-Q8_0", "messages": message, "options": {"temperature": -1}}),
             400,
         ),
@@ -338,12 +348,23 @@ fn model_is_described() {
         "1970-01-01T00:00:00.000000Z"
     );
     assert_eq!(get("/api/chat", "").0, 405);
-    assert_eq!(get("/api/pull", "").0, 404);
+    assert_eq!(get("/api/push", "").0, 404);
     assert_eq!(get("/", "Origin: http://example.org\r\n").0, 403);
     let (status, head, _) = get("/", "Origin: http://localhost:3000\r\n");
     assert_eq!(status, 200);
     assert!(head.contains("Access-Control-Allow-Origin: http://localhost:3000"));
-    let show = json!({"model": "Model-Q8_0"});
+    let processes: Value = serde_json::from_str(&get("/api/ps", "").2).unwrap();
+    assert_eq!(processes["models"][0]["context_length"], 8);
+    assert_eq!(processes["models"][0]["size_vram"], 5);
+    let pull = json!({"model": "Model-Q8_0"});
+    let (status, lines) = post(address, "/api/pull", &pull);
+    assert_eq!((status, &lines[0]["status"]), (200, &json!("success")));
+    assert_eq!(
+        post(address, "/api/pull", &json!({"model": "other"})).0,
+        404
+    );
+    // As the command line of Ollama writes it.
+    let show = json!({"model": "", "name": "Model-Q8_0"});
     let (status, lines) = post(address, "/api/show", &show);
     assert_eq!(
         (status, &lines[0]["capabilities"]),
@@ -416,4 +437,20 @@ fn names_and_times_are_written() {
     ] {
         assert_eq!(timestamp(UNIX_EPOCH + Duration::from_secs(seconds)), text);
     }
+}
+
+#[test]
+fn answer_is_restricted_to_the_format() {
+    // The vocabulary holds the letters a to e alone, by which no JSON can be
+    // written: the answer to a restricted request ends at once.
+    let address = start(&[0, 1, 0, 1, END], 20);
+    let request = |format: Value| {
+        let body = json!({"model": "Model-Q8_0", "prompt": "e", "stream": false, "format": format});
+        let (status, mut lines) = post(address, "/api/generate", &body);
+        assert_eq!(status, 200);
+        lines.remove(0)["response"].take()
+    };
+    assert_eq!(request(json!("json")), "");
+    assert_eq!(request(json!({"type": "integer"})), "");
+    assert_eq!(request(json!("")), "ab");
 }

@@ -50,8 +50,8 @@ as with --chat. The answers are then limited only by the context, by default
 --compare and --phase-profile do not apply.
 
 With et-llama serve <model.gguf> [options], answers requests over HTTP by the
-API of Ollama (/api/chat, /api/generate, /api/tags, /api/show and
-/api/version). The options for run apply, as defaults for what a request does
+API of Ollama (/api/chat, /api/generate, /api/tags, /api/show, /api/ps,
+/api/pull and /api/version). The options for run apply, as defaults for what a request does
 not state; the context is fixed when the server starts. There is no
 authentication.
 
@@ -128,7 +128,7 @@ device options:
                       512; 0 disables the prefetch)
   --prompt-batch <tokens>
                       evaluate the prompt in steps of this many tokens, from
-                      1 to 128 (default: 32), which share each reading of
+                      1 to 128 (default: 128), which share each reading of
                       the weights; --compare compares the logits of the last
                       step only
   --prediction-layer <path>
@@ -146,6 +146,10 @@ device options:
                       accepted, as the prediction layer computes it, is below
                       this value, from 0 (always propose --draft tokens) to 1
                       (default: 0.5)
+  --draft-vocabulary <count>
+                      propose only the first <count> tokens of the vocabulary,
+                      which reads as many rows of the output projection
+                      (default: 131072)
   --phase-profile     record the cycles of each phase of the token programs
                       and report them by operator and matrix shape, with
                       the bytes per cycle of each matrix-vector product
@@ -210,8 +214,10 @@ const DEFAULT_PREFETCH_LEAD_BYTES: u32 = 512;
 const DEFAULT_ATTENTION_PREFETCH_LEAD_BYTES: u32 = 512;
 
 /// Number of prompt tokens evaluated in one step when `--prompt-batch` is
-/// absent.
-const DEFAULT_PROMPT_BATCH: usize = 32;
+/// absent. On aifoundry3 the prompt takes fewer cycles per token in batches of
+/// 128 than of 64 with Qwen3.5 0.8B (1.17M against 1.43M) and Qwen 4 (7.61M
+/// against 8.32M), and more with Qwen2.5 0.5B (0.85M against 0.79M).
+const DEFAULT_PROMPT_BATCH: usize = 128;
 
 /// Greatest number of tokens proposed for a step when a prediction layer is
 /// given.
@@ -221,6 +227,12 @@ const DEFAULT_DRAFT_LENGTH: usize = 3;
 /// the proposals for eight texts of Qwen 4 and the cycles of its steps, the
 /// cycles per token vary by 2 % between 0.4 and 0.6.
 const DEFAULT_DRAFT_THRESHOLD: f32 = 0.5;
+
+/// Tokens of the vocabulary, from the first, that the prediction layer may
+/// propose. In the vocabulary of Qwen 4, none of the tokens of English, Rust and
+/// Python samples lies beyond them, and 2.5 % of those of a Chinese, 9 % of
+/// a French and 13 % of a German sample.
+const DEFAULT_DRAFT_VOCABULARY: usize = 131_072;
 
 /// Environment variable naming the decode-rs image when `--kernel` is absent.
 const KERNEL_VARIABLE: &str = "ET_LLAMA_DECODE_KERNEL";
@@ -265,6 +277,7 @@ pub struct GenerateOptions {
     prediction_path: Option<PathBuf>,
     draft_length: Option<usize>,
     draft_threshold: Option<f32>,
+    draft_vocabulary: Option<usize>,
     phase_profile: bool,
     matvec_splits: Vec<(u32, u32, MatvecSplitPolicy)>,
     prompt: String,
@@ -359,6 +372,7 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
         prediction_path: None,
         draft_length: None,
         draft_threshold: None,
+        draft_vocabulary: None,
         phase_profile: false,
         matvec_splits: Vec::new(),
         prompt: String::new(),
@@ -441,6 +455,14 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
                     remaining.next(),
                     "a number of tokens",
                 )?);
+            }
+            "--draft-vocabulary" => {
+                let count: usize =
+                    parse_number("--draft-vocabulary", remaining.next(), "a number of tokens")?;
+                if count == 0 {
+                    return Err("--draft-vocabulary must be at least 1".into());
+                }
+                options.draft_vocabulary = Some(count);
             }
             "--draft-threshold" => {
                 let threshold =
@@ -592,6 +614,7 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
             || options.prediction_path.is_some()
             || options.draft_length.is_some()
             || options.draft_threshold.is_some()
+            || options.draft_vocabulary.is_some()
             || options.phase_profile
             || !options.matvec_splits.is_empty()
             || options.kernel_path.is_some()
@@ -601,7 +624,7 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
             return Err(
                 "--compare, --launches, --prefetch-lead, --attention-prefetch-lead, \
                  --prompt-batch, --prediction-layer, --draft, --draft-threshold, \
-                 --phase-profile, --matvec-split, --kernel, --shires and --layers apply to the \
+                 --draft-vocabulary, --phase-profile, --matvec-split, --kernel, --shires and --layers apply to the \
                  device, not --cpu"
                     .into(),
             );
@@ -824,6 +847,16 @@ impl<Tr: Transport> Sequence for Lockstep<'_, Tr> {
         Ok(self.device.select_sequence(index)?)
     }
 
+    fn copy_sequence_to(&mut self, index: usize) -> Result<(), GenerationError> {
+        self.host.copy_sequence_to(index);
+        Ok(self.device.copy_sequence_to(index)?)
+    }
+
+    fn copy_sequence_from(&mut self, index: usize) -> Result<(), GenerationError> {
+        self.host.copy_sequence_from(index);
+        Ok(self.device.copy_sequence_from(index)?)
+    }
+
     fn discard_sequence(&mut self, index: usize) {
         self.host.discard_sequence(index);
         self.device.discard_sequence(index);
@@ -995,8 +1028,9 @@ fn serve(
     template: Option<&ChatTemplate>,
     options: &GenerateOptions,
 ) -> Result<(), String> {
-    let description = ModelDescription::new(&options.model_path, model.weights().gguf())
+    let mut description = ModelDescription::new(&options.model_path, model.weights().gguf())
         .map_err(|error| format!("{}: {error}", options.model_path.display()))?;
+    description.is_on_device = !options.on_host;
     let address = listener.local_addr().map_err(|error| error.to_string())?;
     eprintln!(
         "serving {} at http://{address}, with a context of {} tokens",
@@ -1440,6 +1474,7 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
                 Some(_) => DEFAULT_DRAFT_LENGTH,
                 None => 0,
             }),
+        draft_vocabulary: options.draft_vocabulary.unwrap_or(DEFAULT_DRAFT_VOCABULARY),
     };
     let layer_counts = match &options.layer_counts {
         Some(counts) => counts.clone(),
@@ -1752,6 +1787,10 @@ mod tests {
         let options = parse_device(&["--draft", "2", "--draft-threshold", "0.25"]).unwrap();
         assert_eq!(options.draft_length, Some(2));
         assert_eq!(options.draft_threshold, Some(0.25));
+        assert_eq!(options.draft_vocabulary, None);
+        let options = parse_device(&["--draft-vocabulary", "65536"]).unwrap();
+        assert_eq!(options.draft_vocabulary, Some(65536));
+        assert!(parse_device(&["--draft-vocabulary", "0"]).is_err());
         for refused in ["1.5", "-0.1", "nan", "x"] {
             let error = parse_device(&["--draft-threshold", refused]).err();
             assert!(error.unwrap().contains("--draft-threshold"));

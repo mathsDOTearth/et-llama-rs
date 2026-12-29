@@ -44,7 +44,7 @@ const MARKER: char = '\u{FDD0}';
 const REASONING_START: &str = "<think>";
 
 /// Tag that ends the reasoning of a model.
-const REASONING_END: &str = "</think>";
+pub(crate) const REASONING_END: &str = "</think>";
 
 /// Whether `text` is a tag by which an answer is separated from the reasoning
 /// that precedes it or from the calls of tools within it. Some models, such as
@@ -305,6 +305,12 @@ impl AnswerSplitter {
             reasoned,
             pending: String::new(),
         }
+    }
+
+    /// Whether the text, of which nothing has been added, begins within
+    /// reasoning that the prompt has opened.
+    pub fn begins_with_reasoning(&self) -> bool {
+        self.reasoned
     }
 
     /// Adds `text` and passes to `emit` the pieces, never empty, that are

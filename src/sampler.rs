@@ -8,6 +8,9 @@
 //! and Ollama; llama.cpp applies it after them, which differs only for
 //! temperatures other than one.
 //!
+//! An answer may be restricted to a format ([`Sampler::constrain`]). The tokens
+//! that it does not admit are then not candidates.
+//!
 //! A temperature of zero selects the token of largest logit, as
 //! [`greedy`](crate::reference::greedy) does.
 
@@ -15,9 +18,15 @@ use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::fmt;
 
+use crate::format::Constraint;
+
 /// Number of latest tokens to which the penalties apply by default, as in
 /// llama.cpp and Ollama.
 pub const DEFAULT_PENALTY_WINDOW: usize = 64;
+
+/// Number of choices examined one at a time before every token is examined for
+/// its conformity to the format, which takes longer.
+const EXAMINED_CHOICES: usize = 8;
 
 /// Parameters of a [`Sampler`]. The default is greedy decoding without
 /// penalties.
@@ -120,6 +129,7 @@ pub struct Sampler {
     random: SplitMix64,
     /// The latest tokens, of which there are at most `penalty_window`.
     recent_tokens: VecDeque<u32>,
+    constraint: Option<Constraint>,
 }
 
 impl Sampler {
@@ -142,7 +152,13 @@ impl Sampler {
             settings,
             random: SplitMix64(seed),
             recent_tokens: VecDeque::new(),
+            constraint: None,
         })
+    }
+
+    /// Restricts the tokens of one answer to those that `constraint` admits.
+    pub fn constrain(&mut self, constraint: Constraint) {
+        self.constraint = Some(constraint);
     }
 
     /// Forgets the tokens recorded, for a sequence that begins again. The
@@ -151,8 +167,9 @@ impl Sampler {
         self.recent_tokens.clear();
     }
 
-    /// Records `token`, of the prompt or generated, as the latest of the
-    /// sequence.
+    /// Records `token` as the latest of the sequence. One that belongs to the
+    /// answer is passed to [`accept_generated`](Self::accept_generated)
+    /// instead.
     pub fn accept(&mut self, token: u32) {
         self.recent_tokens.push_back(token);
         while self.recent_tokens.len() > self.settings.penalty_window {
@@ -160,20 +177,68 @@ impl Sampler {
         }
     }
 
+    /// Records `token`, chosen by [`sample`](Self::sample), as the latest of
+    /// the sequence and of the answer.
+    pub fn accept_generated(&mut self, token: u32) {
+        self.accept(token);
+        if let Some(constraint) = &mut self.constraint {
+            constraint.follow(token);
+        }
+    }
+
     /// The next token given `logits`, which is not recorded: the caller
-    /// passes it to [`accept`](Self::accept) if it extends the sequence.
+    /// passes it to [`accept_generated`](Self::accept_generated) if it extends
+    /// the sequence.
     ///
     /// Logits that are NaN are never chosen. Of equal logits the earlier
-    /// token takes precedence. Token 0 is returned if no logit is a number.
+    /// token takes precedence. Token 0 is returned if no logit is a number, but a
+    /// token that ends the generation if the answer is restricted.
     pub fn sample(&mut self, logits: &[f32]) -> u32 {
         let mut candidates: Vec<(u32, f32)> = (0..).zip(logits.iter().copied()).collect();
         self.penalise(&mut candidates);
         candidates.retain(|(_, logit)| !logit.is_nan());
+        // Taken for the duration of the choice, which alters the generator.
+        let Some(constraint) = self.constraint.take() else {
+            return self.choose(candidates).unwrap_or(0);
+        };
+        let token = self.choose_admitted(candidates, &constraint);
+        self.constraint = Some(constraint);
+        token
+    }
+
+    /// The choice among those of `candidates` that `constraint` admits. A
+    /// choice that is not admitted is withdrawn from the candidates and another
+    /// made.
+    fn choose_admitted(&mut self, mut candidates: Vec<(u32, f32)>, constraint: &Constraint) -> u32 {
+        if constraint.is_waiting() {
+            return self.choose(candidates).unwrap_or(0);
+        }
+        for _ in 0..EXAMINED_CHOICES {
+            match self.choose(candidates.clone()) {
+                Some(token) if constraint.admits(token) => return token,
+                Some(token) => candidates.retain(|&(other, _)| other != token),
+                None => break,
+            }
+        }
+        let count = candidates
+            .iter()
+            .map(|&(token, _)| token as usize + 1)
+            .max();
+        let admitted = constraint.admitted(count.unwrap_or(0));
+        candidates.retain(|&(token, _)| admitted[token as usize]);
+        self.choose(candidates)
+            .or_else(|| constraint.end_of_generation())
+            .unwrap_or(0)
+    }
+
+    /// The choice among `candidates`, whose logits are penalised and not NaN;
+    /// `None` if there are none.
+    fn choose(&mut self, mut candidates: Vec<(u32, f32)>) -> Option<u32> {
         if self.settings.temperature == 0.0 {
             return candidates
                 .into_iter()
                 .min_by(by_descending_logit)
-                .map_or(0, |(token, _)| token);
+                .map(|(token, _)| token);
         }
 
         let top_k = self.settings.top_k;
@@ -184,11 +249,9 @@ impl Sampler {
         // The draw visits the candidates in this order, so that it does not
         // depend on the order in which the selection above leaves them.
         candidates.sort_unstable_by(by_descending_logit);
-        let Some(&(first_token, largest)) = candidates.first() else {
-            return 0;
-        };
+        let &(first_token, largest) = candidates.first()?;
         if largest.is_infinite() {
-            return first_token;
+            return Some(first_token);
         }
 
         let temperature = f64::from(self.settings.temperature);
@@ -210,12 +273,12 @@ impl Sampler {
         let mut remainder = self.random.uniform() * retained_weight;
         for (&(token, _), weight) in candidates.iter().zip(&weights).take(retained_count) {
             if remainder < *weight {
-                return token;
+                return Some(token);
             }
             remainder -= weight;
         }
         // Reached only if rounding leaves a remainder after the last weight.
-        first_token
+        Some(first_token)
     }
 
     /// Lowers the logits of the recent tokens, each once.

@@ -20,6 +20,7 @@
 //!   weights.
 //! - [`chat`] renders a conversation with the chat template of a model.
 //! - [`tools`] holds the tools offered to a model and reads its calls of them.
+//! - [`mod@format`] restricts an answer to JSON or to a schema of it.
 //! - [`sampler`] chooses the next token from the logits.
 //! - [`generation`] continues a prompt and answers a conversation.
 //! - [`server`] answers requests over HTTP, by the API of Ollama.
@@ -28,6 +29,7 @@ pub mod chat;
 pub mod delta_net;
 pub mod device;
 pub mod device_budget;
+pub mod format;
 pub mod generation;
 pub mod gguf;
 pub mod model;

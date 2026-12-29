@@ -742,16 +742,24 @@ pub struct DeviceCapacity {
     /// ([`DeviceModel::draft`]), below `batch_length`; zero to evaluate no
     /// prediction layer.
     pub draft_length: usize,
+    /// Tokens of the vocabulary, from the first, that the prediction layer may
+    /// propose, rounded up to a multiple of [`DECODE_BLOCK`] and limited to the
+    /// vocabulary. The output projection of a proposal reads only their rows.
+    /// The tokens that byte-pair encoding adds late, which are the rarer ones,
+    /// have the highest indices.
+    pub draft_vocabulary: usize,
 }
 
 impl DeviceCapacity {
     /// Room for `positions` positions, evaluated in steps of up to
-    /// `batch_length` tokens, none of them proposed.
+    /// `batch_length` tokens, none of them proposed; if a number of proposals
+    /// is set, they are of the whole vocabulary.
     pub const fn new(positions: usize, batch_length: usize) -> Self {
         Self {
             positions,
             batch_length,
             draft_length: 0,
+            draft_vocabulary: usize::MAX,
         }
     }
 
@@ -2038,7 +2046,11 @@ impl<'a, Tr: Transport> ModelPart<'a, Tr> {
         };
         let mut decoder = Decoder::with_capacity(launcher, shape, placed, decoder_capacity)?;
         if let Some(weights) = placed_prediction {
-            decoder = decoder.with_prediction(weights)?;
+            let proposed = capacity
+                .draft_vocabulary
+                .min(shape.vocabulary_size as usize)
+                .next_multiple_of(DECODE_BLOCK as usize);
+            decoder = decoder.with_prediction(weights, proposed as u32)?;
         }
         decoder.set_schedule(DecodeSchedule::Program);
         Ok(Self {
@@ -2449,13 +2461,62 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         let detached = self.detach();
         self.reset();
         self.detached[present] = detached?;
-        let Some(selected) = selected else {
+        let Some(mut selected) = selected else {
             return Ok(());
         };
-        let attached = self.attach(selected);
+        let attached = self.attach(&selected);
         if attached.is_err() {
             self.reset();
             self.detached[present] = None;
+        } else {
+            self.saved = selected.saved.take();
+        }
+        attached
+    }
+
+    /// Makes the sequence `index` a copy of the present one at its position,
+    /// without a saved state. The copy is held on the host, as
+    /// [`select_sequence`](Self::select_sequence) describes.
+    ///
+    /// # Errors
+    ///
+    /// [`DeviceError::Device`] for transfer and launch failures, after which
+    /// the sequence `index` is at position zero.
+    ///
+    /// # Panics
+    ///
+    /// If `index` is the present sequence.
+    pub fn copy_sequence_to(&mut self, index: usize) -> Result<(), DeviceError> {
+        assert_ne!(index, self.selected, "a copy is another sequence");
+        if self.detached.len() <= index {
+            self.detached.resize_with(index + 1, || None);
+        }
+        self.detached[index] = None;
+        self.detached[index] = self.copy_present()?;
+        Ok(())
+    }
+
+    /// Makes the present sequence a copy of the sequence `index` at its
+    /// position, without a saved state.
+    ///
+    /// # Errors
+    ///
+    /// [`DeviceError::Device`] for transfer failures, after which the present
+    /// sequence is at position zero.
+    ///
+    /// # Panics
+    ///
+    /// If `index` is the present sequence.
+    pub fn copy_sequence_from(&mut self, index: usize) -> Result<(), DeviceError> {
+        assert_ne!(index, self.selected, "a copy is another sequence");
+        self.reset();
+        let Some(source) = self.detached.get_mut(index).and_then(Option::take) else {
+            return Ok(());
+        };
+        let attached = self.attach(&source);
+        self.detached[index] = Some(source);
+        if attached.is_err() {
+            self.reset();
         }
         attached
     }
@@ -2473,6 +2534,16 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
     /// Copies the present sequence to the host; `None` if it has no tokens. Its
     /// saved state is moved.
     fn detach(&mut self) -> Result<Option<DetachedSequence>, DeviceError> {
+        let mut detached = self.copy_present()?;
+        if let Some(detached) = &mut detached {
+            detached.saved = self.saved.take();
+        }
+        Ok(detached)
+    }
+
+    /// Copies the present sequence but for its saved state to the host; `None`
+    /// if it has no tokens.
+    fn copy_present(&mut self) -> Result<Option<DetachedSequence>, DeviceError> {
         if self.position == 0 {
             return Ok(None);
         }
@@ -2487,13 +2558,14 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             .collect::<Result<_, DeviceError>>()?;
         Ok(Some(DetachedSequence {
             present,
-            saved: self.saved.take(),
+            saved: None,
             appended,
         }))
     }
 
-    /// Writes `sequence` to the device in place of the present one.
-    fn attach(&mut self, sequence: DetachedSequence) -> Result<(), DeviceError> {
+    /// Writes `sequence` but for its saved state to the device in place of the
+    /// present one.
+    fn attach(&mut self, sequence: &DetachedSequence) -> Result<(), DeviceError> {
         let position = sequence.present.position;
         for (contents, (device, address, _)) in sequence
             .appended
@@ -2502,9 +2574,7 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         {
             device.memcpy_h2d(contents, address)?;
         }
-        self.write_state(&sequence.present)?;
-        self.saved = sequence.saved;
-        Ok(())
+        self.write_state(&sequence.present)
     }
 
     /// The probability below which a proposal is withheld.
@@ -2695,7 +2765,7 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         assert!(!tokens.is_empty(), "logits follow a token");
         self.advance(tokens, true)?;
         let logits = self.last_decoder().activations().logits;
-        self.read_logits(logits, 1)?;
+        self.read_logits(logits, self.reference.vocabulary_size())?;
         Ok(&self.logits)
     }
 
@@ -2725,7 +2795,7 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         let mut probability = 1.0;
         loop {
             let logits = self.prediction_activations().logits;
-            self.read_logits(logits, 1)?;
+            self.read_logits(logits, logits.len())?;
             let proposed = most_probable(&self.logits);
             if self.draft_threshold > 0.0 {
                 probability *= greatest_probability(&self.logits, proposed);
@@ -2773,7 +2843,7 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         }
         self.advance_step(tokens, StepLogits::EveryToken)?;
         let logits = self.last_decoder().activations().logits;
-        self.read_logits(logits, tokens.len())?;
+        self.read_logits(logits, tokens.len() * self.reference.vocabulary_size())?;
         Ok(&self.logits)
     }
 
@@ -2821,10 +2891,9 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         }
     }
 
-    /// Reads the first `tokens` vectors of `buffer` into
+    /// Reads the first `length` logits of `buffer` into
     /// [`logits`](Self::logits).
-    fn read_logits(&mut self, buffer: DeviceBuffer<f32>, tokens: usize) -> Result<(), DeviceError> {
-        let length = tokens * self.last_decoder().shape().vocabulary_size as usize;
+    fn read_logits(&mut self, buffer: DeviceBuffer<f32>, length: usize) -> Result<(), DeviceError> {
         self.logit_bytes.resize(length * size_of::<f32>(), 0);
         let device = self.last_part().device;
         device.memcpy_d2h(buffer.addr(), &mut self.logit_bytes)?;
@@ -3899,14 +3968,16 @@ mod tests {
             (device, kernel, n_shires)
         }
 
-        /// The tokens that the prediction layer of `model` proposes on the host
-        /// after the first `position` tokens of [`TOKENS`] and the token
-        /// `next`, and the logits from which the last of them is chosen.
+        /// The tokens that the prediction layer of `model` proposes on the host,
+        /// of the first `vocabulary` tokens, after the first `position` tokens
+        /// of [`TOKENS`] and the token `next`, and the logits from which the
+        /// last of them is chosen.
         fn proposals_on_host(
             model: &ReferenceModel,
             position: usize,
             next: u32,
             count: usize,
+            vocabulary: usize,
         ) -> (Vec<u32>, Vec<f32>) {
             let mut session = model.session(CAPACITY);
             let mut prediction = model.prediction_session(CAPACITY).unwrap();
@@ -3917,20 +3988,21 @@ mod tests {
                 session.evaluate(token).unwrap();
             }
             prediction.evaluate(Some(session.residual()), next).unwrap();
-            let mut proposals = vec![most_probable(prediction.logits())];
+            let mut proposals = vec![most_probable(&prediction.logits()[..vocabulary])];
             while proposals.len() < count {
                 let token = proposals[proposals.len() - 1];
                 prediction.evaluate(None, token).unwrap();
-                proposals.push(most_probable(prediction.logits()));
+                proposals.push(most_probable(&prediction.logits()[..vocabulary]));
             }
-            (proposals, prediction.logits().to_vec())
+            (proposals, prediction.logits()[..vocabulary].to_vec())
         }
 
         /// The proposals of the device are those of the host, and the logits of
         /// trials those of the tokens evaluated one by one, whatever tokens are
         /// withdrawn between, and after a return to a saved state. A divided
-        /// model computes the same logits exactly.
-        fn check_speculation(draft_length: usize) {
+        /// model computes the same logits exactly. The proposals are of the first
+        /// `draft_vocabulary` tokens.
+        fn check_speculation(draft_length: usize, draft_vocabulary: usize) {
             let (device, kernel, n_shires) = open_emulator();
             let model = predicting_model().with_weight_rounding(WeightRounding::F16);
             let mut on_host = model.session(CAPACITY);
@@ -3942,6 +4014,7 @@ mod tests {
                 positions: CAPACITY,
                 batch_length: 5,
                 draft_length,
+                draft_vocabulary,
             };
             let [undivided, divided] = [&[2][..], &[1, 1]].map(|layer_counts| {
                 let mut on_device = upload_divided(
@@ -3966,11 +4039,12 @@ mod tests {
             expected: &[Vec<f32>],
         ) -> Vec<Vec<f32>> {
             let draft_length = on_device.draft_length();
+            let vocabulary = on_device.prediction_activations().logits.len();
             let computed = RefCell::new(Vec::new());
             let draft = |on_device: &mut DeviceModel<'_, _>, next, count| {
                 let position = on_device.position();
                 let proposals = on_device.draft(next, count).unwrap();
-                let (tokens, logits) = proposals_on_host(model, position, next, count);
+                let (tokens, logits) = proposals_on_host(model, position, next, count, vocabulary);
                 assert_close(
                     &format!("{count} proposals at {position}"),
                     &on_device.logits,
@@ -4041,7 +4115,7 @@ mod tests {
             // Proposals withheld, all and all but the first, before a trial.
             draft(on_device, TOKENS[1], 1);
             let first = greatest_probability(&on_device.logits, most_probable(&on_device.logits));
-            let (proposals, _) = proposals_on_host(model, 1, TOKENS[1], 1);
+            let (proposals, _) = proposals_on_host(model, 1, TOKENS[1], 1, vocabulary);
             for (threshold, count) in [(1.0, 0), (0.999 * first, 1)] {
                 on_device.set_draft_threshold(threshold);
                 assert_eq!(
@@ -4061,11 +4135,11 @@ mod tests {
         /// sequences evaluated one after the other, exactly.
         fn check_alternation(model: &ReferenceModel, draft_length: usize) {
             const SEQUENCES: usize = 3;
+            const COPY: usize = SEQUENCES;
             let (device, kernel, n_shires) = open_emulator();
             let capacity = DeviceCapacity {
-                positions: CAPACITY,
-                batch_length: 5,
                 draft_length,
+                ..DeviceCapacity::new(CAPACITY, 5)
             };
             // The first evaluation of a sequence retains one token of its trial.
             let saved_position = |sequence| 2 + sequence + usize::from(draft_length > 0);
@@ -4125,7 +4199,21 @@ mod tests {
                             } else if stage == 0 {
                                 on_device.reset();
                             }
+                            if alternates && (sequence, stage) == (1, 1) {
+                                on_device.copy_sequence_to(COPY).unwrap();
+                            }
                             computed[sequence].push(evaluate(&mut on_device, sequence, stage));
+                            if alternates && (sequence, stage) == (2, 1) {
+                                // The copy of the second sequence, after which
+                                // the device has evaluated the third, continues
+                                // as the second did.
+                                on_device.select_sequence(COPY + 1).unwrap();
+                                on_device.copy_sequence_from(COPY).unwrap();
+                                assert_eq!(on_device.saved_position(), None);
+                                let copied = evaluate(&mut on_device, 1, stage);
+                                assert!(copied == computed[1][stage], "a copied sequence");
+                                on_device.discard_sequence(COPY);
+                            }
                         }
                         if alternates {
                             on_device.discard_sequence(0);
@@ -4162,17 +4250,17 @@ mod tests {
 
         #[test]
         fn speculates_by_1() {
-            check_speculation(1);
+            check_speculation(1, 16);
         }
 
         #[test]
         fn speculates_by_2() {
-            check_speculation(2);
+            check_speculation(2, usize::MAX);
         }
 
         #[test]
         fn speculates_by_4() {
-            check_speculation(4);
+            check_speculation(4, 20);
         }
 
         /// Evaluation in steps of `batch_length` tokens gives the logits of the

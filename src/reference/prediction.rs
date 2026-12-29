@@ -225,7 +225,7 @@ pub(crate) mod tests {
     use crate::gguf::tests::{GgufBuilder, parse};
     use crate::gguf::{GgmlType, GgufError};
     use crate::model::{QWEN4_ARCHITECTURE, TOKEN_EMBEDDING_TENSOR};
-    use crate::reference::qwen4::tests::qwen4_model;
+    use crate::reference::qwen4::tests::{VOCABULARY, qwen4_model};
     use crate::reference::tests::randomise_tensor;
     use crate::weights::WeightsError;
 
@@ -292,7 +292,7 @@ pub(crate) mod tests {
         // The hyperparameters are taken from a model without its tensors.
         let mut builder = describe_prediction_layer(qwen4_model(true).without_tensors()).tensor(
             TOKEN_EMBEDDING_TENSOR,
-            &[16, 16],
+            &[16, VOCABULARY],
             GgmlType::F32,
         );
         for (name, dimensions) in prediction_tensors(&qwen4_model(true).build()) {

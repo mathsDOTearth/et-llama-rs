@@ -578,6 +578,9 @@ fn check_alternation<Tr: Transport>(on_device: &mut DeviceModel<'_, Tr>, prompt:
     on_device.reset();
     let mut selection_time = std::time::Duration::ZERO;
     let mut selections = 0;
+    const COPY: usize = 2;
+    let last = prompt.len() - 1;
+    let mut copy_time = std::time::Duration::ZERO;
     for position in 0..prompt.len() {
         for (index, (tokens, expected)) in sequences.iter().zip(&expected).enumerate() {
             let Some(&token) = tokens.get(position) else {
@@ -588,6 +591,11 @@ fn check_alternation<Tr: Transport>(on_device: &mut DeviceModel<'_, Tr>, prompt:
             selection_time += start.elapsed();
             selections += 1;
             assert_eq!(on_device.position(), position);
+            if (index, position) == (0, last) {
+                let start = std::time::Instant::now();
+                on_device.copy_sequence_to(COPY).unwrap();
+                copy_time = start.elapsed();
+            }
             let logits = on_device.evaluate_with_logits(token).unwrap();
             assert!(
                 logits == expected[position],
@@ -595,8 +603,24 @@ fn check_alternation<Tr: Transport>(on_device: &mut DeviceModel<'_, Tr>, prompt:
             );
         }
     }
+    // A copy of the first before its last token, begun by a new sequence.
+    on_device.select_sequence(COPY + 1).unwrap();
+    let start = std::time::Instant::now();
+    on_device.copy_sequence_from(COPY).unwrap();
+    let begin_time = start.elapsed();
+    let logits = on_device.evaluate_with_logits(prompt[last]).unwrap();
+    assert!(
+        logits == expected[0][last],
+        "a copied sequence differs at position {last}"
+    );
+    eprintln!(
+        "a sequence begun from a copy at position {last} repeated exactly; copied in \
+         {copy_time:?}, begun in {begin_time:?}"
+    );
     on_device.select_sequence(0).unwrap();
-    on_device.discard_sequence(1);
+    for index in [1, COPY, COPY + 1] {
+        on_device.discard_sequence(index);
+    }
     eprintln!(
         "two sequences in alternation repeated exactly; mean selection time {:?} over \
          {selections} selections at positions up to {}",

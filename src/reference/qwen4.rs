@@ -125,7 +125,7 @@ impl Indexer {
 }
 
 /// What the indexer of one layer retains of the earlier tokens.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct IndexerState {
     /// Projected keys of the tokens of the incomplete block.
     open_keys: Vec<f32>,
@@ -455,6 +455,8 @@ pub(crate) mod tests {
     const WIDTH: usize = STREAMS * LENGTH;
     const RANK: usize = 16;
     const EPSILON: f64 = 1e-6;
+    /// Tokens of the vocabulary of [`qwen4_model`].
+    pub(crate) const VOCABULARY: u64 = 48;
 
     /// A model of the Qwen 4 architecture with one recurrent layer, at which
     /// the n-gram embedding enters, and one attention layer that chooses 2
@@ -510,7 +512,7 @@ pub(crate) mod tests {
             .u64_array(&key("ple.head_vocab_sizes"), &[7, 11, 13, 17]);
 
         let whole: [(&str, &[u64]); 4] = [
-            (TOKEN_EMBEDDING_TENSOR, &[16, 16]),
+            (TOKEN_EMBEDDING_TENSOR, &[16, VOCABULARY]),
             (NGRAM_TABLE_TENSOR, &[4, 48]),
             ("output_hc_norm.weight", &[48]),
             ("output_hc_up.weight", &[16, 48]),
@@ -928,6 +930,18 @@ pub(crate) mod tests {
                 assert_eq!(logits, expected[index][position]);
             }
         }
+        // A copy, which continues as the sequence would from its position.
+        session.restore();
+        session.copy_sequence_to(3);
+        session.select_sequence(4);
+        session.copy_sequence_from(3);
+        assert_eq!((session.position(), session.saved_position()), (3, None));
+        for position in 3..6 {
+            let logits = session.evaluate_with_logits(sequences[1][position]);
+            assert_eq!(logits.unwrap(), expected[1][position]);
+        }
+        session.select_sequence(1);
+        assert_eq!((session.position(), session.saved_position()), (3, Some(3)));
         // One of the host, and the present one.
         session.discard_sequence(2);
         session.discard_sequence(1);
