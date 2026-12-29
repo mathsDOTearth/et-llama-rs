@@ -135,10 +135,17 @@ device options:
                       read the multi-token prediction layer of the model from
                       this GGUF file, which holds no other layer, and let it
                       propose tokens (Qwen 4)
-  --draft <count>     number of tokens that the prediction layer proposes for
-                      each step of the generation (default: 1 with
-                      --prediction-layer, otherwise 0), below --prompt-batch;
-                      the text is that which would be generated without
+  --draft <count>     greatest number of tokens that the prediction layer
+                      proposes for each step of the generation (default: 3
+                      with --prediction-layer, otherwise 0), below
+                      --prompt-batch; the text is that which would be
+                      generated without
+  --draft-threshold <probability>
+                      propose no further token for a step when the
+                      probability that it and those before it are all
+                      accepted, as the prediction layer computes it, is below
+                      this value, from 0 (always propose --draft tokens) to 1
+                      (default: 0.5)
   --phase-profile     record the cycles of each phase of the token programs
                       and report them by operator and matrix shape, with
                       the bytes per cycle of each matrix-vector product
@@ -206,6 +213,15 @@ const DEFAULT_ATTENTION_PREFETCH_LEAD_BYTES: u32 = 512;
 /// absent.
 const DEFAULT_PROMPT_BATCH: usize = 32;
 
+/// Greatest number of tokens proposed for a step when a prediction layer is
+/// given.
+const DEFAULT_DRAFT_LENGTH: usize = 3;
+
+/// Probability of acceptance below which a proposal is withheld. Estimated from
+/// the proposals for eight texts of Qwen 4 and the cycles of its steps, the
+/// cycles per token vary by 2 % between 0.4 and 0.6.
+const DEFAULT_DRAFT_THRESHOLD: f32 = 0.5;
+
 /// Environment variable naming the decode-rs image when `--kernel` is absent.
 const KERNEL_VARIABLE: &str = "ET_LLAMA_DECODE_KERNEL";
 
@@ -248,6 +264,7 @@ pub struct GenerateOptions {
     prompt_batch: Option<usize>,
     prediction_path: Option<PathBuf>,
     draft_length: Option<usize>,
+    draft_threshold: Option<f32>,
     phase_profile: bool,
     matvec_splits: Vec<(u32, u32, MatvecSplitPolicy)>,
     prompt: String,
@@ -341,6 +358,7 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
         prompt_batch: None,
         prediction_path: None,
         draft_length: None,
+        draft_threshold: None,
         phase_profile: false,
         matvec_splits: Vec::new(),
         prompt: String::new(),
@@ -423,6 +441,14 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
                     remaining.next(),
                     "a number of tokens",
                 )?);
+            }
+            "--draft-threshold" => {
+                let threshold =
+                    parse_number("--draft-threshold", remaining.next(), "a probability")?;
+                if !(0.0..=1.0).contains(&threshold) {
+                    return Err("--draft-threshold must be from 0 to 1".into());
+                }
+                options.draft_threshold = Some(threshold);
             }
             "--phase-profile" => options.phase_profile = true,
             "--matvec-split" => {
@@ -565,6 +591,7 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
             || options.prompt_batch.is_some()
             || options.prediction_path.is_some()
             || options.draft_length.is_some()
+            || options.draft_threshold.is_some()
             || options.phase_profile
             || !options.matvec_splits.is_empty()
             || options.kernel_path.is_some()
@@ -573,8 +600,9 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
         {
             return Err(
                 "--compare, --launches, --prefetch-lead, --attention-prefetch-lead, \
-                 --prompt-batch, --prediction-layer, --draft, --phase-profile, --matvec-split, \
-                 --kernel, --shires and --layers apply to the device, not --cpu"
+                 --prompt-batch, --prediction-layer, --draft, --draft-threshold, \
+                 --phase-profile, --matvec-split, --kernel, --shires and --layers apply to the \
+                 device, not --cpu"
                     .into(),
             );
         }
@@ -1408,7 +1436,10 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         batch_length: options.prompt_batch.unwrap_or(DEFAULT_PROMPT_BATCH),
         draft_length: options
             .draft_length
-            .unwrap_or(usize::from(options.prediction_path.is_some())),
+            .unwrap_or(match options.prediction_path {
+                Some(_) => DEFAULT_DRAFT_LENGTH,
+                None => 0,
+            }),
     };
     let layer_counts = match &options.layer_counts {
         Some(counts) => counts.clone(),
@@ -1439,6 +1470,7 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
     if options.launches {
         device_model.set_schedule(DecodeSchedule::Launches);
     }
+    device_model.set_draft_threshold(options.draft_threshold.unwrap_or(DEFAULT_DRAFT_THRESHOLD));
     device_model.set_matvec_prefetch_lead_bytes(
         options
             .prefetch_lead_bytes
@@ -1454,7 +1486,7 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
          allocated {:.1} MB of {:?} cache and {:.1} MB of recurrent state on \
          {} in {:.2} s; {:?} schedule, prefetch \
          lead {} bytes (matrix-vector), {} bytes (attention); prompt batches of {} tokens, \
-         {} proposed for a step",
+         {}",
         device_model.weight_bytes() as f64 / 1.0e6,
         device_model.quantised_bytes() as f64 / 1.0e6,
         device_model.cache_bytes() as f64 / 1.0e6,
@@ -1470,7 +1502,13 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
         device_model.matvec_prefetch_lead_bytes(),
         device_model.attention_prefetch_lead_bytes(),
         device_model.batch_length(),
-        device_model.draft_length()
+        match device_model.draft_length() {
+            0 => "none proposed".to_string(),
+            count => format!(
+                "up to {count} proposed for a step, with a probability of at least {}",
+                device_model.draft_threshold()
+            ),
+        }
     );
     if device_model.parts().len() > 1 {
         for (card, part) in part_cards.iter().zip(device_model.parts()) {
@@ -1695,6 +1733,31 @@ mod tests {
         ] {
             assert!(parse(rejected).is_err(), "{rejected:?}");
         }
+    }
+
+    #[test]
+    fn proposal_options_parse() {
+        let parse_device = |arguments: &[&str]| {
+            let common = ["model.gguf", "--prompt", "text", "--kernel", "decode-rs"];
+            let arguments: Vec<String> = common
+                .iter()
+                .chain(arguments)
+                .map(ToString::to_string)
+                .collect();
+            parse_arguments(&arguments, Mode::Generate)
+        };
+        let options = parse_device(&[]).unwrap();
+        assert_eq!(options.draft_length, None);
+        assert_eq!(options.draft_threshold, None);
+        let options = parse_device(&["--draft", "2", "--draft-threshold", "0.25"]).unwrap();
+        assert_eq!(options.draft_length, Some(2));
+        assert_eq!(options.draft_threshold, Some(0.25));
+        for refused in ["1.5", "-0.1", "nan", "x"] {
+            let error = parse_device(&["--draft-threshold", refused]).err();
+            assert!(error.unwrap().contains("--draft-threshold"));
+        }
+        let error = parse_device(&["--cpu", "--draft-threshold", "0.5"]).err();
+        assert!(error.unwrap().contains("--cpu"));
     }
 
     #[test]

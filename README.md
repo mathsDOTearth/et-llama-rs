@@ -119,7 +119,8 @@ et-llama generate <model.gguf> [--prompt <text>] [--tokens <count>]
                                [--launches] [--prefetch-lead <bytes>]
                                [--attention-prefetch-lead <bytes>]
                                [--prompt-batch <tokens>]
-                               [--prediction-layer <path> [--draft <count>]]
+                               [--prediction-layer <path> [--draft <count>]
+                                [--draft-threshold <probability>]]
                                [--kv-cache <f16|f32>] [--f16-weights]
                                [--cpu [--f16-weights]]
 ```
@@ -210,7 +211,10 @@ evaluates them one at a time. With
 `--compare` the logits of the last step of the prompt are compared.
 `--prediction-layer` reads the multi-token prediction layer of Qwen 4 from a
 file of its own, such as `mtp-Qwen4-35B-A3B-Q4_K.gguf`, and has it propose
-`--draft` tokens (default 1) for each step of the generation. The model
+up to `--draft` tokens (default 3) for each step of the generation. The
+proposals of a step end before one that, with those before it, would be accepted
+with a probability below `--draft-threshold` (default 0.5) according to the
+layer, since a token withdrawn costs more than it is likely to save. The model
 evaluates them together with the token before them, and those that it would not
 have chosen are withdrawn, so that the text is the same as without; the number
 of proposals accepted is reported.
@@ -313,9 +317,10 @@ not recognised takes the place of the conversation used least recently.
 
 The device holds the state of the present conversation, and the memory of the
 host that of the others: the occupied part of the key/value cache and, for models
-with recurrent layers, two copies of the recurrent state. For Qwen 4 these are
-about 126 MB and 21.5 KB per token. A change of conversation takes the time of
-the transfers, which the line that the server logs for each request reports. A
+with recurrent layers, two copies of the recurrent state. For Qwen 4 with prompt
+batches of 32 tokens these are 316 MB and 21.5 KB per token. A change of
+conversation takes the time of the transfers (97 ms for Qwen 4 with short
+conversations), which the line that the server logs for each request reports. A
 system prompt that different conversations have in common is evaluated for each.
 `scripts/alternating_conversations.py` holds two conversations with a running
 server and prints the numbers of tokens cached.

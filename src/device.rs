@@ -941,6 +941,8 @@ pub struct DeviceModel<'a, Tr: Transport> {
     prediction: Option<PredictionProgress>,
     /// The tokens of the last step that remain and may be withdrawn.
     trial: TrialStep,
+    /// See [`set_draft_threshold`](Self::set_draft_threshold).
+    draft_threshold: f32,
     saved: Option<SavedState>,
     /// The index of the sequence on the device.
     selected: usize,
@@ -1632,6 +1634,22 @@ fn most_probable(logits: &[f32]) -> u32 {
     greatest.0 as u32
 }
 
+/// The probability of the token `most_probable`, whose logit is the greatest
+/// of `logits`.
+fn greatest_probability(logits: &[f32], most_probable: u32) -> f32 {
+    /// A logit further below the greatest contributes less than 1e-13 of it,
+    /// and all those of a vocabulary less than the rounding of f32.
+    const NEGLIGIBLE_DIFFERENCE: f32 = 30.0;
+    let greatest = logits[most_probable as usize];
+    let sum: f32 = logits
+        .iter()
+        .map(|&logit| logit - greatest)
+        .filter(|&difference| difference > -NEGLIGIBLE_DIFFERENCE)
+        .map(f32::exp)
+        .sum();
+    sum.recip()
+}
+
 /// Bytes of the open keys and of the block keys of one indexer, each padded to
 /// whole cache lines.
 fn indexer_state_bytes(shape: &IndexerShape) -> (u64, u64) {
@@ -2103,6 +2121,7 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
             logit_bytes: Vec::new(),
             prediction: (capacity.draft_length > 0).then(PredictionProgress::default),
             trial: TrialStep::default(),
+            draft_threshold: 0.0,
             saved: None,
             selected: 0,
             detached: Vec::new(),
@@ -2413,6 +2432,20 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         Ok(())
     }
 
+    /// The probability below which a proposal is withheld.
+    pub fn draft_threshold(&self) -> f32 {
+        self.draft_threshold
+    }
+
+    /// Has [`draft`](Self::draft) end before the first proposal that would be
+    /// accepted with a probability below `threshold`: the product of its own
+    /// and of those before it, as the prediction layer computes them. A trial
+    /// then omits tokens that are likely to be withdrawn. Zero, the default,
+    /// withholds none.
+    pub fn set_draft_threshold(&mut self, threshold: f32) {
+        self.draft_threshold = threshold;
+    }
+
     /// How the operators of each token are issued.
     pub fn schedule(&self) -> DecodeSchedule {
         self.last_decoder().schedule()
@@ -2593,8 +2626,10 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
 
     /// Proposes up to `count` tokens, at most
     /// [`draft_length`](Self::draft_length), to follow `next` at the next
-    /// position, each the most probable according to the prediction layer. None
-    /// is proposed for a position beyond the context. The sequence remains as it
+    /// position, each the most probable according to the prediction layer. The
+    /// proposals end before one that is too uncertain
+    /// ([`set_draft_threshold`](Self::set_draft_threshold)), and none is made
+    /// for a position beyond the context. The sequence remains as it
     /// was, except that the prediction layer has evaluated the tokens which the
     /// model has, after which none of them can be withdrawn.
     ///
@@ -2611,10 +2646,18 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         self.trial.tokens.clear();
         // The residual of the last token of the prediction, for the next one.
         let mut row = self.predict(Some(next), true)?;
+        // That of all the proposals being accepted.
+        let mut probability = 1.0;
         loop {
             let logits = self.prediction_activations().logits;
             self.read_logits(logits, 1)?;
             let proposed = most_probable(&self.logits);
+            if self.draft_threshold > 0.0 {
+                probability *= greatest_probability(&self.logits, proposed);
+                if probability < self.draft_threshold {
+                    return Ok(drafts);
+                }
+            }
             drafts.push(proposed);
             if drafts.len() == count {
                 return Ok(drafts);
@@ -3620,6 +3663,16 @@ mod tests {
     }
 
     #[test]
+    fn probability_is_that_of_the_normalised_exponentials() {
+        let logits = [1.0_f32, 3.0, -2.0, 2.5, f32::NEG_INFINITY, -90.0];
+        let sum: f32 = logits.iter().map(|logit| logit.exp()).sum();
+        let expected = 3.0_f32.exp() / sum;
+        assert!((greatest_probability(&logits, 1) - expected).abs() < 1e-6);
+        assert_eq!(greatest_probability(&[-40.0, 7.0], 1), 1.0);
+        assert_eq!(greatest_probability(&[2.0; 4], 0), 0.25);
+    }
+
+    #[test]
     fn prediction_follows_the_model() {
         let mut progress = PredictionProgress::default();
         // The first token has no preceding residual.
@@ -3866,6 +3919,22 @@ mod tests {
             on_device.reset();
             draft(on_device, TOKENS[0], 1);
             trial(on_device, 1);
+            // Proposals withheld, all and all but the first, before a trial.
+            draft(on_device, TOKENS[1], 1);
+            let first = greatest_probability(&on_device.logits, most_probable(&on_device.logits));
+            let (proposals, _) = proposals_on_host(model, 1, TOKENS[1], 1);
+            for (threshold, count) in [(1.0, 0), (0.999 * first, 1)] {
+                on_device.set_draft_threshold(threshold);
+                assert_eq!(
+                    on_device.draft(TOKENS[1], draft_length).unwrap(),
+                    proposals[..count]
+                );
+                trial(on_device, 1);
+                on_device.reset();
+                on_device.set_draft_threshold(0.0);
+                draft(on_device, TOKENS[0], 1);
+                trial(on_device, 1);
+            }
             computed.into_inner()
         }
 

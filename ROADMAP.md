@@ -21,9 +21,10 @@ speculative decoding are complete. The following remain, with the milestone
 that describes each:
 
 - [ ] Speculative decoding: proposals withheld when the prediction layer is
-      uncertain, and the choice of the default number (milestone 8).
-- [x] A cache and a recurrent state for each conversation (milestone 9); the
-      time of a change on hardware remains to be measured.
+      uncertain, and the choice of the default number (milestone 8);
+      implemented, to be measured on hardware.
+- [x] A cache and a recurrent state for each conversation (milestone 9);
+      verified on aifoundry3 with Qwen3.5 0.8B and Qwen 4 (2026-12-29).
 - [x] Tools in the chat template and in the answers (milestone 9).
 - [ ] A trial with a client written for Ollama, and the corrections it calls
       for (milestone 9).
@@ -1453,10 +1454,32 @@ argument from the outset, with one the only value supported at first.
         the routed experts take about twice the cycles of one token, although
         two tokens share some experts; and each proposal reads the output matrix
         (540 MB, about 6 M cycles) once more.
-      - Remaining: fewer proposals where the layer is uncertain, since the best
-        number differs between prose and code; a smaller format of the output
-        matrix for the proposals, which affects their acceptance but not the
-        text; and products of routed experts for 2 to 4 tokens.
+      - Proposals withheld (`--draft-threshold`, 2026-12-29): the proposals of a
+        step end before the first for which the product of its probability and of
+        those before it, as the layer computes them, is below the threshold. The
+        default was chosen from the probabilities and the acceptance of four
+        successive proposals at each of 197 positions of eight texts (prose,
+        code, answers, JSON, French) on the host reference, and from the cycles
+        per step measured above, less 8 M per proposal for the prediction layer
+        (an estimate; 6 to 10 M give the same choice). The probabilities are
+        slightly too high: of the first proposals given 0.7 to 0.8, 66 % are
+        accepted. Estimated cycles per token, as means of the eight texts:
+
+        | Proposals at most | No threshold | 0.4    | 0.5    | 0.6    |
+        |-------------------|--------------|--------|--------|--------|
+        | 1                 | 47.2 M       | 46.9 M | 46.7 M | 46.9 M |
+        | 2                 | 45.9 M       | 44.3 M | 44.1 M | 44.3 M |
+        | 3                 | 45.7 M       | 43.3 M | 42.7 M | 42.7 M |
+        | 4                 | 47.5 M       | 42.6 M | 42.3 M | 42.0 M |
+
+        The row of 4 assumes 130 M cycles for a step of five tokens, which has
+        not been measured. The defaults are therefore up to 3 proposals and 0.5,
+        in place of one proposal always; the largest gain over one proposal is
+        that of code and JSON, whilst prose is unchanged. To be measured on
+        aifoundry3.
+      - Remaining: a smaller format of the output matrix for the proposals,
+        which affects their acceptance but not the text; and products of routed
+        experts for 2 to 4 tokens.
 
 ### 9. Application
 
@@ -1496,7 +1519,7 @@ argument from the outset, with one the only value supported at first.
       Qwen 4 showed that its file holds `<think>` and `</think>` as control
       tokens, which were lost from the text, so that the reasoning was not
       separated from the answer; these two tags are now kept.
-- [x] A key/value cache and a recurrent state (63 MB for Qwen 4) for each of
+- [x] A key/value cache and a recurrent state (158 MB for Qwen 4) for each of
       several conversations (`DeviceModel::select_sequence`,
       `generation::PromptCaches`, `serve --conversations`, 2026-12-29). The
       device holds the state of one sequence, since the addresses of the state
@@ -1504,10 +1527,17 @@ argument from the outset, with one the only value supported at first.
       request does not name its conversation: a prompt continues the sequence
       that spares it the most tokens, or replaces that used least recently. In
       the emulator three sequences in alternation, with saved states, drafts and
-      a divided model, give exactly the logits of each alone. From the times
-      measured for the saved state, a change is estimated at 50 ms for Qwen 4,
-      besides its caches of 21.5 KB per position; the time on hardware remains
-      to be measured (`check_alternation` in `tests/device.rs`).
+      a divided model, give exactly the logits of each alone, as do two on
+      aifoundry3 (`check_alternation` in `tests/device.rs`). A change takes 37 ms
+      there for Qwen3.5 0.8B and 97 ms for Qwen 4 (43 changes at up to 22
+      positions), besides its caches of 21.5 KB per position. With `serve` and
+      two alternating conversations of Qwen 4 a change takes 102 to 105 ms, and
+      all but 17 to 20 tokens of each later prompt are taken from the cache.
+- [ ] Only the rows of the convolution rings that later tokens read copied with
+      the state. The state matrices of Qwen 4 are 63 MB; the other 95 MB are
+      rings, of 64 rows with prompt batches of 32 tokens, of which a later token
+      reads the latest three. If the time is proportional to the bytes, a change
+      would take about 45 ms.
 - [ ] A system prompt that several conversations have in common evaluated once.
       Each evaluates it from its beginning; a state saved after the system
       prompt would have to be copied between sequences.
