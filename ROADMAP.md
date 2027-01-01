@@ -6,7 +6,7 @@ model, hold a conversation from the command line, and serve an
 Ollama-compatible HTTP API.
 
 This document records the plan as of 2027-01-01, with et-rs 0.7.1 and
-et-llm 0.13.0 (in preparation). Milestones 0 to 6 are complete. The next
+et-llm 0.13.0. Milestones 0 to 6 are complete. The next
 major goal is Qwen 4 (Qwen4-35B-A3B) on the ET-SoC-1, which milestone 7
 addresses: it runs at 13.2 tokens/s after a short prompt and 12.5 after one of
 2328 tokens, which uses its sparse attention. The plans of the SDK and of the
@@ -37,9 +37,11 @@ that describes each:
 - [x] A model divided by layers between two cards (milestone 10): verified on
       aifoundry1 with Qwen3.5 0.8B and Qwen 4 (2026-12-29).
 - [x] A user guide ([GUIDE.md](GUIDE.md), 2026-12-29).
-- [ ] The release: et-llm 0.13.0 published and required without the local
-      patch, and et-llama-rs 1.0.0. The guide is then to name the tag of et-rs
-      from which the kernel image is built.
+- [x] et-llm 0.13.0 published (2027-01-01, tag et-llm-v0.13.0), and
+      et-llama built against it from crates.io (`et-llm-rs = "0.13"`, the
+      `[patch.crates-io]` entries commented out).
+- [ ] The release of et-llama-rs 1.0.0. The guide is then to name the tag of
+      et-rs from which the kernel image is built.
 
 Deferred until after version 1: the division of each product between two
 cards, P2P DMA, the models and formats under "Not scheduled", tokens per second
