@@ -5,8 +5,8 @@ manner of Ollama, running on the Esperanto ET-SoC-1: it should load a GGUF
 model, hold a conversation from the command line, and serve an
 Ollama-compatible HTTP API.
 
-This document records the plan as of 2026-12-29, with et-rs 0.7.1 and
-et-llm 0.12.0. Milestones 0 to 6 are complete. The next
+This document records the plan as of 2027-01-01, with et-rs 0.7.1 and
+et-llm 0.13.0 (in preparation). Milestones 0 to 6 are complete. The next
 major goal is Qwen 4 (Qwen4-35B-A3B) on the ET-SoC-1, which milestone 7
 addresses: it runs at 13.2 tokens/s after a short prompt and 12.5 after one of
 2328 tokens, which uses its sparse attention. The plans of the SDK and of the
@@ -29,10 +29,11 @@ that describes each:
 - [x] Tools in the chat template and in the answers (milestone 9).
 - [x] A trial with clients written for Ollama, and the corrections they called
       for, of which structured output is the largest (milestone 9, 2026-12-29).
-- [ ] The corrections of SDK 0.7.1 (roadmap of et-rs), which concern the
+- [x] The corrections of SDK 0.7.1 (roadmap of et-rs), which concern the
       recovery of a long-running server from errors and timeouts. Verified on
-      aifoundry3 (2026-12-29); the publication remains.
-- [ ] The comparison with llama.cpp on the same files, Qwen 4 included.
+      aifoundry3 and published (2026-12-29).
+- [x] The comparison with llama.cpp on the same files, Qwen 4 included
+      (2027-01-01, with the combined kernel of llama.cpp off).
 - [x] A model divided by layers between two cards (milestone 10): verified on
       aifoundry1 with Qwen3.5 0.8B and Qwen 4 (2026-12-29).
 - [x] A user guide ([GUIDE.md](GUIDE.md), 2026-12-29).
@@ -137,8 +138,7 @@ Rates in tokens/s:
 | Qwen3.5 0.8B Q8_0, et-llama                       | 59.5  | 487.1 |
 
 1. Generation is 5.1 times (Qwen2.5 0.5B) and 6.3 times (Qwen3.5 0.8B) as
-   fast as that of llama.cpp with its combined kernel off. The measurements
-   with it on are outstanding.
+   fast as that of llama.cpp with its combined kernel off.
 2. Prompt processing is 4.2 times (Qwen2.5 0.5B) and 5.0 times (Qwen3.5
    0.8B) as fast, since the batches of milestone 8; the prompts differ in
    text and length. One token at a time it was slower than that of llama.cpp
@@ -154,15 +154,38 @@ Rates in tokens/s:
    Qwen3.5 0.8B and then no generation rate, on 2026-12-23 and again on
    2026-12-29. That it hangs there is probable; the cause is unknown.
 
-- [ ] Both programmes measured on aifoundry3 with the same GGUF files, with
-      the revision of llama.cpp recorded. Outstanding: the combined kernel
-      (generation of Qwen3.5 0.8B, and Qwen2.5 0.5B).
-      Qwen 4 is outstanding as well, with a reservation: at b8cf501 the backend
-      multiplies matrices in F32, F16, Q8_0 and Q4_0 only, by its source, so
-      the Q4_K and Q6_K products of the Q4_K_M file fall to the host processor.
-      The figure is then one of the host and the card together, and is to be
-      reported beside one of the host alone. A Q8_0 file of the model exceeds
-      the memory of the card.
+Qwen 4 (Qwen4-35B-A3B Q4_K_M), measured on 2027-01-01 with the same build of
+llama.cpp, a prompt of 128 tokens, 32 generated tokens and one repetition. The
+figures of et-llama are those of milestone 7 (generation, without proposals)
+and milestone 8 (prompt, in batches of 128); the clock was not recorded for
+llama.cpp. Rates in tokens/s:
+
+| Same file, same machine | Generation | Prompt |
+|-------------------------|------------|--------|
+| llama.cpp, host processor alone (16 hardware threads) | 5.39 | 47.70 |
+| llama.cpp, card and host, combined kernel off         | 1.00 | 15.80 |
+| et-llama, card                                        | 13.2 | 126.4 |
+
+1. Generation with et-llama is 13 times as fast as that of llama.cpp with the
+   card and 2.4 times as fast as that of llama.cpp on the host alone. The
+   prompt is evaluated 8.0 and 2.6 times as fast; the prompts differ.
+2. The second row does not measure the card alone. At b8cf501 the backend
+   multiplies matrices in F32, F16, Q8_0 and Q4_0 only, by its source, and the
+   log of the run places 2.2 GiB of the weights on the card and the remainder,
+   among them the Q4_K matrices of the experts (16.9 GiB), on the host. Each
+   layer therefore passes between the two, which probably explains why this
+   configuration is slower than the host alone; the time was not analysed.
+3. The host has 31 GiB of memory, of which 26 were available, for a file of
+   30.6 GiB. Reading from disk may have slowed either run of llama.cpp; this
+   was not observed.
+4. A Q8_0 file of the model, whose products the backend would compute on the
+   card, exceeds the memory of the card.
+
+- [x] Both programmes measured on aifoundry3 with the same GGUF files, with
+      the revision of llama.cpp recorded (2027-01-01), with the combined kernel
+      of llama.cpp off. With it on, generation by Qwen3.5 0.8B gives no result
+      and the other models were not measured; in the published figures it is
+      1.2 to 1.8 times as fast in generation as without.
 
 ## Where the code lives
 
@@ -1552,7 +1575,9 @@ argument from the outset, with one the only value supported at first.
       - Products of routed experts for 2 to 4 tokens (2026-12-29): a matrix
         named by one token of the batch is computed as a matrix-vector product,
         which takes 0.77 to 0.92 of the cycles of the products (roadmap of
-        et-rs). The effect on the story is to be measured.
+        et-rs). On aifoundry3 (9e5af0f of et-rs, 2027-01-01) the story takes
+        9681.6 M cycles, against 9634.6 M before, with the same 94 of 166
+        proposals accepted: no gain is measurable in whole texts.
 
 ### 9. Application
 

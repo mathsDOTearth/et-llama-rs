@@ -13,9 +13,8 @@ The project builds on:
   driver for the ET-SoC-1;
 - [`et-llm-rs`](https://crates.io/crates/et-llm-rs) and
   [`et-llm-k-rs`](https://crates.io/crates/et-llm-k-rs), the transformer
-  operators (the `decode-rs` kernel image). Qwen3.5 requires the
-  operators of et-llm 0.10.0, and Qwen3.6 those of et-llm 0.11.0. Qwen 4
-  requires those of et-llm 0.12.0.
+  operators (the `decode-rs` kernel image). Both are to be of version
+  0.13: the arguments of the operators differ from those of earlier versions.
 
 [GUIDE.md](GUIDE.md) leads from the installation to a conversation and a server;
 this document is the reference of the commands.
@@ -119,8 +118,6 @@ et-llama generate <model.gguf> [--prompt <text>] [--tokens <count>]
                                [--shires <count>] [--compare]
                                [--launches] [--prefetch-lead <bytes>]
                                [--attention-prefetch-lead <bytes>]
-                               [--advance-prefetch <bytes>] [--spread-items]
-                               [--matvec-pool <percent>[x<chunks>]]
                                [--prompt-batch <tokens>]
                                [--prediction-layer <path> [--draft <count>]
                                 [--draft-threshold <probability>]
@@ -208,17 +205,6 @@ attention request its keys and values into L2 that many bytes ahead of
 its key loads (default 512; 0 disables it). With Qwen2.5 1.5B Q4_K_M the
 default reduces attention from 1.56M to 0.82M cycles per token, and the
 token from 12.46M to 11.71M cycles (45.9 tokens/s against 43.0).
-`--advance-prefetch` has each worker request that many bytes of its weights of
-a matrix-vector product during the smaller operators that precede the product
-(default 0, for which nothing is requested; the settings measured on the device
-increase the cycles of a token).
-`--spread-items` deals the work of each matrix-vector product to one Minion of
-every shire before a second of any, so that a product of few items occupies
-every shire; no product measured on the device gained from it.
-`--matvec-pool` leaves the given percentage of the mean load of a worker to be
-claimed, in 1, 3 or 7 chunks per split, by the workers that complete their own
-part of a matrix-vector product first (default 0, for which everything is dealt
-in advance; not yet measured on the device).
 `--prompt-batch` sets how many tokens of the prompt are evaluated in one step
 (default 128, which is also the greatest), for which each weight is read from
 memory once, those of a routed expert for all the tokens of the batch that

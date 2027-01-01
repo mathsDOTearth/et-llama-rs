@@ -30,7 +30,7 @@ exclude = ["et-llama-k-rs"]
 emu = ["et-rs/emu"]
 
 [dependencies]
-et-llm-rs = "0.12"
+et-llm-rs = "0.13"
 et-rs = "0.7"
 fancy-regex = "0.21.0"
 memmap2 = "0.9.12"

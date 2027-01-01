@@ -126,7 +126,7 @@ use std::ops::Range;
 use et_llm::abi::{DECODE_BLOCK, MATMUL_MAX_TOKENS};
 use et_llm::decode::{
     DecodeLauncher, DeltaRuleShape, DeviceMatrix, GateActivation, HeadShape, IndexerShape,
-    LaunchProfile, MatrixArray, MatrixFormat, MatvecPool, MatvecSplitPolicy, RopeStyle,
+    LaunchProfile, MatrixArray, MatrixFormat, MatvecSplitPolicy, RopeStyle,
     pack_convolution_kernel, pack_f16_matrix, pack_q4_k_matrix, pack_q6_k_matrix, pack_q8_0_matrix,
     rope_table,
 };
@@ -2621,58 +2621,6 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         }
     }
 
-    /// Bytes of weights that each worker requests in advance of a
-    /// matrix-vector product, during the operators that precede it; zero (the
-    /// default) for none.
-    pub fn advance_prefetch_bytes(&self) -> u32 {
-        self.last_decoder().launcher().advance_prefetch_bytes()
-    }
-
-    /// Sets the bytes of weights that each worker requests in advance of the
-    /// matrix-vector products of later tokens; zero for none (see
-    /// `DecodeLauncher::set_advance_prefetch_bytes` of et-llm).
-    pub fn set_advance_prefetch_bytes(&mut self, bytes: u32) {
-        for part in &self.parts {
-            part.decoder.launcher().set_advance_prefetch_bytes(bytes);
-        }
-    }
-
-    /// Whether the items of the matrix-vector products are dealt to one Minion
-    /// of every shire before a second of any; false by default.
-    pub fn spread_matvec_items(&self) -> bool {
-        self.last_decoder().launcher().spread_matvec_items()
-    }
-
-    /// Sets whether the items of the matrix-vector products of later tokens are
-    /// dealt to one Minion of every shire before a second of any, so that a
-    /// product of few items occupies every shire (see
-    /// `DecodeLauncher::set_spread_matvec_items` of et-llm).
-    pub fn set_spread_matvec_items(&mut self, spread: bool) {
-        for part in &self.parts {
-            part.decoder.launcher().set_spread_matvec_items(spread);
-        }
-    }
-
-    /// The part of each matrix-vector product that the workers claim during the
-    /// product; none by default.
-    pub fn matvec_pool(&self) -> MatvecPool {
-        self.last_decoder().launcher().matvec_pool()
-    }
-
-    /// Sets the part of each matrix-vector product of later tokens that is not
-    /// dealt in advance: the workers claim it when they have completed what
-    /// they were dealt (see `DecodeLauncher::set_matvec_pool` of et-llm).
-    ///
-    /// # Errors
-    /// Returns an error when et-llm refuses the percentage or the number of
-    /// chunks of `pool`.
-    pub fn set_matvec_pool(&mut self, pool: MatvecPool) -> Result<(), DeviceError> {
-        for part in &self.parts {
-            part.decoder.launcher().set_matvec_pool(pool)?;
-        }
-        Ok(())
-    }
-
     /// Sets the column split of the `rows x cols` matrix-vector products of
     /// later tokens, in every format, in place of et-llm's policy; `None`
     /// restores it (see `DecodeLauncher::set_matvec_split_override` of
@@ -4318,10 +4266,7 @@ mod tests {
         /// Evaluation in steps of `batch_length` tokens gives the logits of the
         /// host reference: from position zero onwards or, if `resumes`, in
         /// batches at other positions and after a return to a saved state. A
-        /// divided model, whose weights are requested in advance of the products
-        /// and whose products occupy every shire, computes the same logits
-        /// exactly. One whose workers claim part of each product computes them
-        /// within the tolerance, the sums being rounded in another order.
+        /// divided model computes the same logits exactly.
         fn check(name: &str, builder: GgufBuilder, batch_length: usize, resumes: bool) {
             let (device, kernel, n_shires) = open_emulator();
             let model = randomised_model(builder);
@@ -4330,16 +4275,7 @@ mod tests {
                 .iter()
                 .map(|&token| on_host.evaluate_with_logits(token).unwrap().to_vec())
                 .collect();
-            let pool = MatvecPool {
-                percent: 25,
-                chunks: 3,
-            };
-            let [undivided, divided, _] = [
-                (&[2][..], MatvecPool::NONE),
-                (&[1, 1], MatvecPool::NONE),
-                (&[2], pool),
-            ]
-            .map(|(layer_counts, pool)| {
+            let [undivided, divided] = [&[2][..], &[1, 1]].map(|layer_counts| {
                 let mut on_device = upload_divided(
                     &model,
                     &device,
@@ -4349,16 +4285,7 @@ mod tests {
                     DeviceCapacity::new(CAPACITY, batch_length),
                     MatrixStorage::F16,
                 );
-                if layer_counts.len() > 1 {
-                    on_device.set_advance_prefetch_bytes(4096);
-                    on_device.set_spread_matvec_items(true);
-                }
-                on_device.set_matvec_pool(pool).unwrap();
-                let name = format!(
-                    "{name} in {} parts, {} % claimed",
-                    layer_counts.len(),
-                    pool.percent
-                );
+                let name = format!("{name} in {} parts", layer_counts.len());
                 evaluate(&name, &mut on_device, &expected, resumes)
             });
             assert!(
