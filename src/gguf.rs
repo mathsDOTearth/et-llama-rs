@@ -435,6 +435,16 @@ pub struct TensorInfo {
 }
 
 impl TensorInfo {
+    /// Whether the extents are those of `shape`, innermost first. Dimensions
+    /// beyond the last one given have extent 1, as in GGML: `llama-quantize`
+    /// writes four for every tensor, and the conversion scripts only those
+    /// needed.
+    pub fn has_shape(&self, shape: &[u64]) -> bool {
+        let extent = |extents: &[u64], index: usize| extents.get(index).copied().unwrap_or(1);
+        (0..self.dimensions.len().max(shape.len()))
+            .all(|index| extent(&self.dimensions, index) == extent(shape, index))
+    }
+
     /// Number of elements, or `None` on overflow.
     pub fn element_count(&self) -> Option<u64> {
         self.dimensions
@@ -1244,6 +1254,27 @@ pub(crate) mod tests {
         assert_eq!(tensor(&[8], GgmlType(1000)).byte_size(), None);
         assert_eq!(GgmlType::BF16.to_string(), "BF16");
         assert_eq!(GgmlType(1000).to_string(), "type 1000");
+    }
+
+    #[test]
+    fn absent_dimensions_have_extent_one() {
+        let has_shape = |dimensions: &[u64], shape: &[u64]| {
+            TensorInfo {
+                name: String::new(),
+                dimensions: dimensions.to_vec(),
+                tensor_type: GgmlType::F32,
+                part: 0,
+                offset: 0,
+            }
+            .has_shape(shape)
+        };
+        assert!(has_shape(&[64, 16], &[64, 16]));
+        assert!(has_shape(&[64, 16, 1, 1], &[64, 16]));
+        assert!(has_shape(&[64], &[64, 1]));
+        assert!(!has_shape(&[64, 16, 2, 1], &[64, 16]));
+        assert!(!has_shape(&[64, 16], &[64]));
+        assert!(!has_shape(&[16, 64], &[64, 16]));
+        assert!(!has_shape(&[64], &[64, 16]));
     }
 
     #[test]

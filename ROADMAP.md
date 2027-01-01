@@ -75,14 +75,28 @@ in milestones 7 and 8; none of the items has been tried on the device.
       [Baseten](https://www.baseten.co/blog/boosting-mtp-acceptance-rates-in-tensorrt-llm/),
       which reports 30 to 33 % more throughput for code edits than with the
       prediction layer alone (figures of the vendor, for another model).
-- [ ] The loss of accuracy with the Q8_0 and BF16 matrices held in Q4_K and the
-      output matrix in Q6_K, measured on the host before any work on the
-      device. This is the largest gain in prospect: 2.0 GB per token in place
-      of 3.27 GB, and a ceiling of about 28 tokens/s in place of 18
-      (milestone 7). No published figure was found for the stream mixers or the
-      projections of the Gated DeltaNet layers of Qwen 4; for Qwen3.5,
-      [Unsloth](https://unsloth.ai/docs/models/qwen3.5/gguf-benchmarks) reports
-      that the attention tensors of hybrid models are especially sensitive.
+- [x] The loss of accuracy with smaller weight formats, measured on the host on
+      2027-01-01 with `llama-perplexity --kl-divergence` of llama.cpp, against
+      the Q4_K_M file in use, over 16 passages of 512 tokens each of prose
+      (WikiText-2) and of Rust source. Changes of perplexity below about 1 %
+      are within the error of the measurement.
+
+      | Matrices converted                              | Bytes saved per token | Prose  | Code   | Same first token |
+      |-------------------------------------------------|-----------------------|--------|--------|------------------|
+      | Stream mixers, BF16 to Q8_0                     | 0.16 GB               | +0.1 % | -0.2 % | 93 to 95 %       |
+      | Output matrix, Q8_0 to Q6_K                     | 0.12 GB               | -0.6 % | +0.3 % | 94 to 95 %       |
+      | Both of these                                   | 0.28 GB               | -0.2 % | -0.1 % | 93 to 95 %       |
+      | Projections of attention and DeltaNet to Q4_K   | 0.64 GB               | +0.5 % | +1.2 % | 89 to 92 %       |
+      | Both of these and the projections               | 0.9 GB                | +0.4 % | +1.1 % | 89 to 92 %       |
+      | Shared experts to Q4_K                          | 0.06 GB               | +1.1 % | +0.5 % | 92 to 94 %       |
+      | Stream mixers to Q4_K                           | 0.33 GB               | +0.5 % | +2.9 % | 89 %             |
+      | All to Q4_K, the output matrix to Q6_K          | 1.15 GB               | +1.7 % | +3.4 % | 86 to 88 %       |
+
+      The stream mixers in Q8_0 and the output matrix in Q6_K cause no
+      measurable loss, and require a converted model file but no change to
+      the operators.
+- [ ] The rate of Qwen 4 on the device with these two conversions (2.99 GB per
+      token in place of 3.27 GB), and with the projections in Q4_K as well.
 
 Of less value, and to be considered after these:
 

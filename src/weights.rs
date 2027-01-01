@@ -150,7 +150,7 @@ impl ModelWeights {
         output_length: usize,
     ) -> Result<Matrix, WeightsError> {
         let info = self.tensor_info(name)?;
-        if info.dimensions != [input_length as u64, output_length as u64] {
+        if !info.has_shape(&[input_length as u64, output_length as u64]) {
             return Err(WeightsError::Shape {
                 tensor: name.to_owned(),
                 expected: format!("[{input_length}, {output_length}]"),
@@ -171,7 +171,7 @@ impl ModelWeights {
         count: usize,
     ) -> Result<Vec<Matrix>, WeightsError> {
         let info = self.tensor_info(name)?;
-        if info.dimensions != [input_length as u64, output_length as u64, count as u64] {
+        if !info.has_shape(&[input_length as u64, output_length as u64, count as u64]) {
             return Err(WeightsError::Shape {
                 tensor: name.to_owned(),
                 expected: format!("[{input_length}, {output_length}, {count}]"),
@@ -212,7 +212,7 @@ impl ModelWeights {
     /// `input_length` elements.
     pub fn row_matrix(&self, name: &str, input_length: usize) -> Result<Matrix, WeightsError> {
         let info = self.tensor_info(name)?;
-        if info.dimensions != [input_length as u64] {
+        if !info.has_shape(&[input_length as u64]) {
             return Err(WeightsError::Shape {
                 tensor: name.to_owned(),
                 expected: format!("[{input_length}]"),
