@@ -51,30 +51,48 @@ per watt, and further reduction of the cycles per token (next section).
 ## After version 1: faster generation with Qwen 4
 
 The order of work, from the measurements of this project and a survey of
-publications (2027-01-01). The gains are estimates from the cycles measured
-in milestones 7 and 8; none of the items has been tried on the device.
+publications (2027-01-01). Gains described as expected are estimates from the
+cycles measured in milestones 7 and 8.
 
-- [ ] Weight rows spread over the banks of the DRAM. Bits 10 to 12 of an
-      address select the bank, so that row groups at a stride of 8 KB begin in
-      the same bank. In the stream probe on aifoundry3 (b2ef45f of et-rs, f16,
-      512 to 2048 streams, one run of each configuration) rows of 2112 columns
-      are read 1.35 times as fast as rows of 2048 (median of 30 settings). Row
-      groups padded to an odd number of KB would leave the results identical.
-      The gain in the products is to be measured; it is expected to be smaller,
-      since the Q8_0 and Q4_K matrices of Qwen 4 already begin in 2 to 4 banks.
-- [ ] Proposals copied from repeated text. Where the latest tokens have
-      occurred before in the prompt or the answer, the tokens that followed
-      them are proposed, and otherwise those of the prediction layer. The text
-      is unchanged, and such a proposal requires no evaluation of the
-      prediction layer. A step of five tokens takes about 130 M cycles, thus
-      26 M per token if all are accepted, against about 40 M for code at
-      present. Source code under revision, calls of tools and quotations would
-      gain; prose and reasoning hardly. Published:
+- [x] Weight rows spread over the channels and banks of the DRAM. Bits 6 to 9 of
+      an address select the channel and bits 10 to 12 the bank, so that row
+      groups at a stride of 8 KB begin in the same bank. Measured on aifoundry3
+      on 2027-01-01 with the Q4_K_M file of Qwen 4, three interleaved rounds of
+      128 tokens, launch cycles per token at a clock of about 782 MHz:
+
+      | Distance between row groups  | Cycles per token  | Weights on the card |
+      |------------------------------|-------------------|---------------------|
+      | No padding                   | 54.49 M           | 20.75 GB            |
+      | Odd number of lines          | 52.73 M (-3.2 %)  | +0.13 GB (0.6 %)    |
+      | 16 lines modulo 32           | 53.44 M (-1.9 %)  | +1.44 GB (6.9 %)    |
+      | 17 lines modulo 32           | 52.51 M (-3.6 %)  | +1.57 GB (7.6 %)    |
+
+      (The memory is calculated.) All twelve texts are identical. The odd
+      number of lines is used: 17 lines modulo 32 gain a further 0.4 % for
+      twelve times the additional memory. Between no padding and 17 lines, the
+      f16 products gain 16 %, the Q8_0 products 2.3 % and the routed Q4_K
+      products 0.9 %. Requires the version of et-llm after 0.13.0.
+- [x] Proposals copied from repeated text (`--copy`). Where the latest 12 tokens
+      have occurred before in the prompt or the answer, the tokens that
+      followed them are proposed, and otherwise those of the prediction layer.
+      Measured on aifoundry3 on 2027-01-01 with Qwen 4, one run of each
+      setting: a field renamed in a Rust module, prompt of 833 tokens, answer
+      of 793 tokens, the same in all six runs.
+
+      | `--copy` | Without the prediction layer | With the prediction layer |
+      |----------|------------------------------|---------------------------|
+      | 0        | 14.0 tokens/s                | 27.9 tokens/s             |
+      | 7        | 36.7 tokens/s                | 41.5 tokens/s             |
+      | 15       | 43.4 tokens/s                | 51.1 tokens/s             |
+
+      With 15, 95 to 96 % of the tokens copied are right. This text repeats
+      most of its prompt, which favours the method; prose and reasoning are
+      expected to gain hardly anything. Published:
       [SAM-Decoding](https://arxiv.org/html/2411.10666v1), and in combination
       with a prediction layer
-      [Baseten](https://www.baseten.co/blog/boosting-mtp-acceptance-rates-in-tensorrt-llm/),
-      which reports 30 to 33 % more throughput for code edits than with the
-      prediction layer alone (figures of the vendor, for another model).
+      [Baseten](https://www.baseten.co/blog/boosting-mtp-acceptance-rates-in-tensorrt-llm/).
+- [ ] The default of `--copy`, at present 0: to be raised if texts with few or
+      misleading repetitions lose no time.
 - [x] The loss of accuracy with smaller weight formats, measured on the host on
       2027-01-01 with `llama-perplexity --kl-divergence` of llama.cpp, against
       the Q4_K_M file in use, over 16 passages of 512 tokens each of prose
@@ -96,7 +114,9 @@ in milestones 7 and 8; none of the items has been tried on the device.
       measurable loss, and require a converted model file but no change to
       the operators.
 - [ ] The rate of Qwen 4 on the device with these two conversions (2.99 GB per
-      token in place of 3.27 GB), and with the projections in Q4_K as well.
+      token in place of 3.27 GB), and with the projections in Q4_K as well,
+      from files converted by the rules in `scripts/qwen4-q8_0-mixers.types`
+      and `scripts/qwen4-q4_k-projections.types`.
 
 Of less value, and to be considered after these:
 

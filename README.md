@@ -229,6 +229,9 @@ in place of those of the prediction layer, which is not required. A first copy h
 3 tokens, and one that follows a copy accepted in full about twice as many as it.
 The text is again the same as without. Source code under revision and quotations
 gain; new text hardly repeats itself.
+On aifoundry3, a revision of a source file of 833 tokens by Qwen 4 was written at
+43.4 tokens/s with `--copy 15` against 14.0 without, and at 51.1 against 27.9 with
+the prediction layer.
 `--kv-cache` sets the element format of the key/value cache, f16 by
 default (as in llama.cpp) or f32; the host reference of `--compare` and
 `--cpu` rounds each key and value to f16 as the device does. With Llama 3.1
@@ -237,6 +240,18 @@ default (as in llama.cpp) or f32; the host reference of `--compare` and
 against 9.55M), with the same output. `--cpu` runs the host reference
 alone, with exact weights or, with `--f16-weights`, with f16-rounded
 weights.
+
+Files converted by `llama-quantize` of llama.cpp are accepted. Two rule files for
+the Q4_K_M file of Qwen 4 reduce the weights read for each token:
+`scripts/qwen4-q8_0-mixers.types` (stream mixers in Q8_0, output matrix in Q6_K)
+from 3.27 to 2.99 GB, without a measurable loss of accuracy, and
+`scripts/qwen4-q4_k-projections.types` (the projections of attention and Gated
+DeltaNet in Q4_K as well) to 2.35 GB, at a perplexity about 1 % higher on source
+code. They are used as
+
+```text
+llama-quantize --allow-requantize --tensor-type-file <rules> <model.gguf> <converted.gguf> Q4_K_M
+```
 
 ## `et-llama run`
 
