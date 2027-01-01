@@ -150,6 +150,12 @@ device options:
                       propose only the first <count> tokens of the vocabulary,
                       which reads as many rows of the output projection
                       (default: 131072)
+  --copy <count>      where the latest tokens have occurred before in the
+                      prompt or the answer, propose up to <count> of those
+                      that followed them, in place of the tokens of the
+                      prediction layer, which is not required (default: 0),
+                      below --prompt-batch; the text is that which would be
+                      generated without
   --phase-profile     record the cycles of each phase of the token programs
                       and report them by operator and matrix shape, with
                       the bytes per cycle of each matrix-vector product
@@ -276,6 +282,7 @@ pub struct GenerateOptions {
     prompt_batch: Option<usize>,
     prediction_path: Option<PathBuf>,
     draft_length: Option<usize>,
+    copy_length: Option<usize>,
     draft_threshold: Option<f32>,
     draft_vocabulary: Option<usize>,
     phase_profile: bool,
@@ -371,6 +378,7 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
         prompt_batch: None,
         prediction_path: None,
         draft_length: None,
+        copy_length: None,
         draft_threshold: None,
         draft_vocabulary: None,
         phase_profile: false,
@@ -452,6 +460,13 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
             "--draft" => {
                 options.draft_length = Some(parse_number(
                     "--draft",
+                    remaining.next(),
+                    "a number of tokens",
+                )?);
+            }
+            "--copy" => {
+                options.copy_length = Some(parse_number(
+                    "--copy",
                     remaining.next(),
                     "a number of tokens",
                 )?);
@@ -613,6 +628,7 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
             || options.prompt_batch.is_some()
             || options.prediction_path.is_some()
             || options.draft_length.is_some()
+            || options.copy_length.is_some()
             || options.draft_threshold.is_some()
             || options.draft_vocabulary.is_some()
             || options.phase_profile
@@ -624,8 +640,8 @@ pub fn parse_arguments(arguments: &[String], mode: Mode) -> Result<GenerateOptio
             return Err(
                 "--compare, --launches, --prefetch-lead, --attention-prefetch-lead, \
                  --prompt-batch, --prediction-layer, --draft, --draft-threshold, \
-                 --draft-vocabulary, --phase-profile, --matvec-split, --kernel, --shires and \
-                 --layers apply to the device, not --cpu"
+                 --draft-vocabulary, --copy, --phase-profile, --matvec-split, --kernel, \
+                 --shires and --layers apply to the device, not --cpu"
                     .into(),
             );
         }
@@ -786,6 +802,10 @@ impl<Tr: Transport> Sequence for Lockstep<'_, Tr> {
 
     fn draft_length(&self) -> usize {
         self.device.draft_length()
+    }
+
+    fn copy_length(&self) -> usize {
+        self.device.copy_length()
     }
 
     fn draft(&mut self, next: u32, count: usize) -> Result<Vec<u32>, GenerationError> {
@@ -1079,15 +1099,19 @@ fn report_timings(generation: &Generation) {
         rate(generation.evaluated, generation_seconds),
         generation.stop_reason
     );
-    if generation.drafted > 0 {
-        eprintln!(
-            "proposals: {} of {} tokens accepted ({:.1}%), {} steps of the model for {} tokens",
-            generation.accepted,
-            generation.drafted,
-            100.0 * generation.accepted as f64 / generation.drafted as f64,
-            generation.evaluated - generation.accepted,
-            generation.evaluated
-        );
+    let (drafted, copied) = (generation.drafted, generation.copied);
+    let step_count = generation.evaluated - drafted.accepted - copied.accepted;
+    for (source, count) in [("proposals", drafted), ("copies", copied)] {
+        if count.proposed > 0 {
+            eprintln!(
+                "{source}: {} of {} tokens accepted ({:.1}%), {step_count} steps of the model \
+                 for {} tokens",
+                count.accepted,
+                count.proposed,
+                100.0 * count.accepted as f64 / count.proposed as f64,
+                generation.evaluated
+            );
+        }
     }
 }
 
@@ -1474,6 +1498,7 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
                 Some(_) => DEFAULT_DRAFT_LENGTH,
                 None => 0,
             }),
+        copy_length: options.copy_length.unwrap_or(0),
         draft_vocabulary: options.draft_vocabulary.unwrap_or(DEFAULT_DRAFT_VOCABULARY),
     };
     let layer_counts = match &options.layer_counts {
@@ -1788,6 +1813,10 @@ mod tests {
         assert_eq!(options.draft_length, Some(2));
         assert_eq!(options.draft_threshold, Some(0.25));
         assert_eq!(options.draft_vocabulary, None);
+        assert_eq!(options.copy_length, None);
+        let options = parse_device(&["--copy", "7"]).unwrap();
+        assert_eq!(options.copy_length, Some(7));
+        assert!(parse_device(&["--cpu", "--copy", "7"]).is_err());
         let options = parse_device(&["--draft-vocabulary", "65536"]).unwrap();
         assert_eq!(options.draft_vocabulary, Some(65536));
         assert!(parse_device(&["--draft-vocabulary", "0"]).is_err());

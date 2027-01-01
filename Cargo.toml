@@ -42,7 +42,7 @@ serde_json = { version = "1.0", features = ["preserve_order"] }
 # Development against unpublished SDK or et-llm changes requires et-rs to be
 # cloned beside this project (as ../et-rs). The three entries are enabled or
 # disabled together, since et-llm-rs takes the other two by path.
-# [patch.crates-io]
-# et-abi = { path = "../et-rs/et-abi" }
-# et-rs = { path = "../et-rs/et-rs" }
-# et-llm-rs = { path = "../et-rs/et-llm-rs" }
+[patch.crates-io]
+et-abi = { path = "../et-rs/et-abi" }
+et-rs = { path = "../et-rs/et-rs" }
+et-llm-rs = { path = "../et-rs/et-llm-rs" }

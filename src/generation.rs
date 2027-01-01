@@ -19,6 +19,7 @@ use crate::chat::{
 };
 use crate::device::DeviceModel;
 use crate::reference::ReferenceSession;
+use crate::repetition::RepeatedText;
 use crate::sampler::Sampler;
 use crate::tokeniser::{TokenId, Tokeniser, Utf8Stream};
 use crate::tools::Tools;
@@ -57,8 +58,14 @@ pub trait Sequence {
     }
 
     /// The number of tokens that [`draft`](Self::draft) proposes at most; zero
-    /// if the sequence evaluates no trials.
+    /// if it proposes none.
     fn draft_length(&self) -> usize {
+        0
+    }
+
+    /// The number of tokens copied from repeated text ([`crate::repetition`])
+    /// that a trial may contain; zero if none are to be proposed.
+    fn copy_length(&self) -> usize {
         0
     }
 
@@ -69,8 +76,9 @@ pub trait Sequence {
         Ok(Vec::new())
     }
 
-    /// Evaluates `tokens`, at most one more than
-    /// [`draft_length`](Self::draft_length), at the next positions. The logits
+    /// Evaluates `tokens`, at most one more than the greater of
+    /// [`draft_length`](Self::draft_length) and
+    /// [`copy_length`](Self::copy_length), at the next positions. The logits
     /// after each of them are those of [`trial_logits`](Self::trial_logits),
     /// until [`end_trial`](Self::end_trial), which must precede any other
     /// evaluation.
@@ -215,6 +223,10 @@ impl<Tr: Transport> Sequence for DeviceModel<'_, Tr> {
         DeviceModel::draft_length(self)
     }
 
+    fn copy_length(&self) -> usize {
+        DeviceModel::copy_length(self)
+    }
+
     fn draft(&mut self, next: TokenId, count: usize) -> Result<Vec<TokenId>, GenerationError> {
         Ok(DeviceModel::draft(self, next, count)?)
     }
@@ -318,6 +330,16 @@ impl fmt::Display for StopReason {
 /// [`ControlFlow::Break`].
 pub type Report<'a> = dyn FnMut(Progress<'_>) -> ControlFlow<()> + 'a;
 
+/// A number of tokens proposed to be evaluated together with the one before
+/// them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProposalCount {
+    /// Number of tokens proposed.
+    pub proposed: usize,
+    /// How many of them were chosen.
+    pub accepted: usize,
+}
+
 /// The outcome of a generation.
 #[derive(Clone, Debug)]
 pub struct Generation {
@@ -337,34 +359,56 @@ pub struct Generation {
     /// How many of [`tokens`](Self::tokens), from the first, were evaluated.
     /// The last one is not when nothing was to follow it.
     pub evaluated: usize,
-    /// Number of tokens proposed by the sequence ([`Sequence::draft`]).
-    pub drafted: usize,
-    /// Number of the proposed tokens that were chosen.
-    pub accepted: usize,
+    /// The tokens proposed by the sequence ([`Sequence::draft`]).
+    pub drafted: ProposalCount,
+    /// The tokens proposed as copies of repeated text
+    /// ([`crate::repetition`]).
+    pub copied: ProposalCount,
     /// Time taken after the prompt.
     pub generation_time: Duration,
     /// Why the generation ended.
     pub stop_reason: StopReason,
 }
 
-/// The evaluation of the tokens of a generation, each together with those that
-/// the sequence proposes to follow it.
+/// The evaluation of the tokens of a generation, each together with those
+/// proposed to follow it: a copy of what followed the latest tokens before, if
+/// they have occurred, and otherwise the proposals of the sequence.
 ///
 /// The logits after a token depend on the tokens up to it alone, so that those
 /// computed in a trial hold for as long as the tokens chosen are the tokens
 /// proposed. Every token is thus chosen from the logits that would have been
 /// computed without proposals, which alter only the time taken.
-#[derive(Default)]
 struct Speculation {
     /// The tokens of the trial, empty if there is none.
     trial: Vec<TokenId>,
     /// How many of them, from the first, have been chosen.
     chosen: usize,
-    drafted: usize,
-    accepted: usize,
+    /// Whether the proposals of the trial are copied from repeated text.
+    is_copy: bool,
+    /// The sequence, if tokens may be copied from it.
+    repeated_text: Option<RepeatedText>,
+    drafted: ProposalCount,
+    copied: ProposalCount,
 }
 
 impl Speculation {
+    /// For the generation that follows `tokens` in `sequence`.
+    fn new(sequence: &dyn Sequence, tokens: impl Iterator<Item = TokenId>) -> Self {
+        let repeated_text = (sequence.copy_length() > 0).then(|| {
+            let mut text = RepeatedText::new(sequence.copy_length());
+            tokens.for_each(|token| text.push(token));
+            text
+        });
+        Self {
+            trial: Vec::new(),
+            chosen: 0,
+            is_copy: false,
+            repeated_text,
+            drafted: ProposalCount::default(),
+            copied: ProposalCount::default(),
+        }
+    }
+
     /// Tokens that the sequence has evaluated and that have not been chosen.
     fn unchosen(&self) -> usize {
         self.trial.len() - self.chosen
@@ -378,34 +422,55 @@ impl Speculation {
         token: TokenId,
         remaining: usize,
     ) -> Result<&'a [f32], GenerationError> {
-        if sequence.draft_length() == 0 {
+        if sequence.draft_length() == 0 && self.repeated_text.is_none() {
             return sequence.evaluate_with_logits(token);
         }
+        if let Some(text) = &mut self.repeated_text {
+            text.push(token);
+        }
         if self.trial.get(self.chosen) == Some(&token) {
-            self.accepted += 1;
+            self.proposals().accepted += 1;
         } else {
             self.end(sequence)?;
             // The last token chosen need not be evaluated.
-            let count = sequence
-                .draft_length()
-                .min(remaining.saturating_sub(1))
+            let room = remaining
+                .saturating_sub(1)
                 .min(sequence.capacity() - sequence.position() - 1);
             let mut trial = vec![token];
-            if count > 0 {
-                trial.extend(sequence.draft(token, count)?);
+            if let Some(text) = &self.repeated_text {
+                trial.extend(text.copy(room));
+            }
+            self.is_copy = trial.len() > 1;
+            let draft_length = sequence.draft_length().min(room);
+            if !self.is_copy && draft_length > 0 {
+                trial.extend(sequence.draft(token, draft_length)?);
             }
             sequence.evaluate_trial(&trial)?;
-            self.drafted += trial.len() - 1;
+            self.proposals().proposed += trial.len() - 1;
             self.trial = trial;
         }
         self.chosen += 1;
         Ok(sequence.trial_logits(self.chosen - 1))
     }
 
+    /// The count to which the proposals of the trial belong.
+    fn proposals(&mut self) -> &mut ProposalCount {
+        if self.is_copy {
+            &mut self.copied
+        } else {
+            &mut self.drafted
+        }
+    }
+
     /// Withdraws the tokens that have not been chosen.
     fn end(&mut self, sequence: &mut dyn Sequence) -> Result<(), GenerationError> {
         if !self.trial.is_empty() {
             sequence.end_trial(self.unchosen())?;
+            if self.is_copy
+                && let Some(text) = &mut self.repeated_text
+            {
+                text.record_copy(self.chosen == self.trial.len());
+            }
             self.trial.clear();
             self.chosen = 0;
         }
@@ -415,8 +480,9 @@ impl Speculation {
 
 /// Evaluates `prompt_tokens` at the next positions of `sequence` and
 /// generates at most `token_limit` tokens, each chosen by `sampler`. Tokens
-/// that the sequence proposes ([`Sequence::draft`]) are evaluated together with
-/// the token before them, which does not alter the choices.
+/// that the sequence proposes ([`Sequence::draft`]), or copied from repeated text
+/// ([`Sequence::copy_length`]), are evaluated together with the token before
+/// them, which does not alter the choices.
 ///
 /// `begins_text` states that the generated text has nothing before it, so
 /// that the space which some tokenisers place before the first word is
@@ -438,6 +504,7 @@ pub fn generate(
     generate_with_copies(
         sequence,
         tokeniser,
+        &[],
         prompt_tokens,
         &[],
         token_limit,
@@ -456,12 +523,14 @@ enum StateCopy {
     Sequence(usize),
 }
 
-/// [`generate`], which also makes each of `copies` before the token of the
-/// prompt whose index precedes it.
+/// [`generate`] after `earlier_tokens`, those evaluated in the sequence before,
+/// which also makes each of `copies` before the token of the prompt whose index
+/// precedes it.
 #[allow(clippy::too_many_arguments)]
 fn generate_with_copies(
     sequence: &mut dyn Sequence,
     tokeniser: &Tokeniser,
+    earlier_tokens: &[TokenId],
     prompt_tokens: &[TokenId],
     copies: &[(usize, StateCopy)],
     token_limit: usize,
@@ -480,8 +549,8 @@ fn generate_with_copies(
         prompt_time: prompt_start.elapsed(),
         tokens: Vec::new(),
         evaluated: 0,
-        drafted: 0,
-        accepted: 0,
+        drafted: ProposalCount::default(),
+        copied: ProposalCount::default(),
         generation_time: Duration::ZERO,
         stop_reason: StopReason::Interrupted,
     };
@@ -527,7 +596,8 @@ fn generate_with_copies(
     let mut stream = Utf8Stream::default();
     let mut tokens = Vec::new();
     let mut evaluated = 0;
-    let mut speculation = Speculation::default();
+    let sequence_tokens = earlier_tokens.iter().chain(prompt_tokens).copied();
+    let mut speculation = Speculation::new(sequence, sequence_tokens);
     let mut strip_leading_space = begins_text && tokeniser.adds_space_prefix();
     let mut report_text = |text: String| {
         if text.is_empty() {
@@ -579,7 +649,7 @@ fn generate_with_copies(
         tokens,
         evaluated,
         drafted: speculation.drafted,
-        accepted: speculation.accepted,
+        copied: speculation.copied,
         generation_time: generation_start.elapsed(),
         stop_reason,
     })
@@ -681,6 +751,7 @@ impl PromptCache {
         let mut generation = generate_with_copies(
             sequence,
             tokeniser,
+            &evaluated,
             &prompt_tokens[cached_tokens..],
             &copies,
             token_limit,
@@ -1155,6 +1226,7 @@ pub(crate) mod tests {
         /// Number of tokens proposed together; every third position of the
         /// proposals departs from the script.
         draft_length: usize,
+        copy_length: usize,
         /// Tokens and logits of the present trial.
         trial: Vec<(TokenId, Vec<f32>)>,
         /// The number of tokens of each trial.
@@ -1179,6 +1251,7 @@ pub(crate) mod tests {
                 batch_length: 1,
                 batches: Vec::new(),
                 draft_length: 0,
+                copy_length: 0,
                 trial: Vec::new(),
                 trials: Vec::new(),
                 delay: Duration::ZERO,
@@ -1217,6 +1290,10 @@ pub(crate) mod tests {
 
         fn draft_length(&self) -> usize {
             self.draft_length
+        }
+
+        fn copy_length(&self) -> usize {
+            self.copy_length
         }
 
         fn draft(&mut self, _: TokenId, count: usize) -> Result<Vec<TokenId>, GenerationError> {
@@ -1351,7 +1428,7 @@ pub(crate) mod tests {
                     assert_eq!(speculative.evaluated, plain.evaluated, "{case}");
                     assert_eq!(
                         generation.evaluated,
-                        speculative.trials.len() + generation.accepted,
+                        speculative.trials.len() + generation.drafted.accepted,
                         "{case}"
                     );
                 }
@@ -1368,7 +1445,88 @@ pub(crate) mod tests {
         // The proposals at indices 2 and 5 of the script are wrong, and none is
         // made for a token that would not be evaluated.
         assert_eq!(sequence.trials, [3, 3]);
-        assert_eq!((generation.drafted, generation.accepted), (4, 3));
+        assert_eq!(
+            (generation.drafted.proposed, generation.drafted.accepted),
+            (4, 3)
+        );
+    }
+
+    #[test]
+    fn copies_do_not_alter_the_tokens() {
+        // A passage, which recurs twice with another continuation each time,
+        // and a period.
+        let passage = [2, 3, 4, 0, 1, 2, 3, 0, 4, 1, 2, 0, 0, 3];
+        let mut script = [&passage[..], &[1, 4], &passage, &[2, 2], &passage].concat();
+        script.extend([0, 1].repeat(12));
+        let length = script.len();
+        script.extend([END; 20]);
+        for capacity in [length / 2, length, length + 20] {
+            for token_limit in [1, 20, 33, 34, 35, 50, length, length + 1] {
+                let mut plain = Scripted::new(&script, capacity);
+                let (expected, expected_text) = run(&mut plain, token_limit);
+                for (draft_length, copy_length) in
+                    (0..=3).flat_map(|draft| [1, 3, 8, 15].map(|copy| (draft, copy)))
+                {
+                    let mut speculative = Scripted::new(&script, capacity);
+                    speculative.draft_length = draft_length;
+                    speculative.copy_length = copy_length;
+                    let (generation, text) = run(&mut speculative, token_limit);
+                    let case = format!("{capacity} {token_limit} {draft_length} {copy_length}");
+                    assert_eq!(generation.tokens, expected.tokens, "{case}");
+                    assert_eq!(text, expected_text, "{case}");
+                    assert_eq!(generation.stop_reason, expected.stop_reason, "{case}");
+                    assert_eq!(generation.evaluated, expected.evaluated, "{case}");
+                    assert_eq!(speculative.evaluated, plain.evaluated, "{case}");
+                    let Generation {
+                        drafted, copied, ..
+                    } = generation;
+                    assert_eq!(
+                        generation.evaluated,
+                        speculative.trials.len() + drafted.accepted + copied.accepted,
+                        "{case}"
+                    );
+                    assert!(
+                        speculative
+                            .trials
+                            .iter()
+                            .all(|&trial| trial <= draft_length.max(copy_length) + 1)
+                    );
+                    if expected.evaluated >= length - 1 {
+                        assert!(copied.accepted > copied.proposed / 2, "{case}: {copied:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_prompt_evaluated_before_is_copied() {
+        let passage = [2, 3, 4, 0, 1, 2, 3, 0, 4, 1, 2, 0, 0, 3, 1, 4, 2];
+        let script = [&[3, END], &passage[..], &[END, END, END, END]].concat();
+        let mut sequence = Scripted::new(&script, 64);
+        sequence.copy_length = 4;
+        let mut cache = PromptCache::default();
+        let mut answer = |prompt: &[TokenId]| {
+            cache
+                .generate(
+                    &mut sequence,
+                    &tokeniser(),
+                    prompt,
+                    None,
+                    32,
+                    &mut greedy(),
+                    &mut |_| ControlFlow::Continue(()),
+                )
+                .unwrap()
+        };
+        let first = answer(&passage);
+        assert_eq!(first.copied, ProposalCount::default());
+        let prompt = [&passage[..], &[3, 1]].concat();
+        let second = answer(&prompt);
+        assert_eq!(second.cached_tokens, passage.len() + 1);
+        assert_eq!(second.tokens, passage);
+        // The passage is recognised after its first MATCH_LENGTH tokens.
+        assert!(second.copied.accepted >= 3, "{:?}", second.copied);
     }
 
     /// Generates from the prompt "ab"; returns the outcome and the text.
@@ -1408,6 +1566,7 @@ pub(crate) mod tests {
             generate_with_copies(
                 &mut sequence,
                 &tokeniser(),
+                &[],
                 &prompt,
                 &save_before.map_or(vec![], |index| vec![(index, StateCopy::Saved)]),
                 4,

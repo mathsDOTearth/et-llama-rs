@@ -66,8 +66,6 @@ checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
 [[package]]
 name = "et-abi"
 version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59f7c82e33d5b4b975e0a45722cfd04c5bf5fe4c8bcde3258247d0003a187c5f"
 
 [[package]]
 name = "et-llama-rs"
@@ -86,8 +84,6 @@ dependencies = [
 [[package]]
 name = "et-llm-rs"
 version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5067f58926eda3b12a1e42be33a33b9903ac50d20902e8bdc06b929a0b0ac0a"
 dependencies = [
  "et-abi",
  "et-rs",
@@ -96,8 +92,6 @@ dependencies = [
 [[package]]
 name = "et-rs"
 version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bea3cc98254b1429838dfd339716f55786e3eb1ded34bf3094fc6f61b504531f"
 dependencies = [
  "et-abi",
  "libc",

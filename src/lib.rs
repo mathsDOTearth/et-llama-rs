@@ -36,6 +36,7 @@ pub mod model;
 pub mod ngram;
 pub mod quantisation;
 pub mod reference;
+pub mod repetition;
 pub mod sampler;
 pub mod server;
 pub mod tokeniser;

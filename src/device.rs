@@ -42,6 +42,9 @@
 //! withdrawn ([`DeviceModel::withdraw`]). The step costs less than one step for
 //! each of its tokens, since every weight is read once.
 //!
+//! Tokens copied from repeated text ([`crate::repetition`]) are evaluated
+//! likewise ([`DeviceCapacity::copy_length`]), with any model.
+//!
 //! # Precision
 //!
 //! The weights of a product whose matrices share one quantised format,
@@ -742,6 +745,10 @@ pub struct DeviceCapacity {
     /// ([`DeviceModel::draft`]), below `batch_length`; zero to evaluate no
     /// prediction layer.
     pub draft_length: usize,
+    /// Tokens copied from repeated text that may be evaluated in one step with
+    /// the token before them, below `batch_length`; zero for none. Requires no
+    /// prediction layer.
+    pub copy_length: usize,
     /// Tokens of the vocabulary, from the first, that the prediction layer may
     /// propose, rounded up to a multiple of [`DECODE_BLOCK`] and limited to the
     /// vocabulary. The output projection of a proposal reads only their rows.
@@ -759,6 +766,7 @@ impl DeviceCapacity {
             positions,
             batch_length,
             draft_length: 0,
+            copy_length: 0,
             draft_vocabulary: usize::MAX,
         }
     }
@@ -766,7 +774,7 @@ impl DeviceCapacity {
     /// Tokens of a step that may be withdrawn: those proposed, and that which
     /// they follow.
     fn trial_length(&self) -> usize {
-        match self.draft_length {
+        match self.draft_length.max(self.copy_length) {
             0 => 0,
             count => count + 1,
         }
@@ -2112,8 +2120,9 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
     /// [`DeviceError::Unsupported`] when the key and value lengths differ or
     /// a dimension of the model is not a multiple of [`DECODE_BLOCK`], or
     /// `capacity.batch_length` is not from 1 to [`MATMUL_MAX_TOKENS`], or
-    /// `capacity.draft_length` is neither zero nor below it, or is not zero for
-    /// a model without a prediction layer;
+    /// `capacity.draft_length` or `capacity.copy_length` is neither zero nor
+    /// below it, or `capacity.draft_length` is not zero for a model without a
+    /// prediction layer;
     /// [`DeviceError::Device`] for dimensions of the Gated DeltaNet layers,
     /// of the mixtures of experts or of the indexers that et-llm does not
     /// support, and for allocation, transfer and launch failures.
@@ -2160,7 +2169,7 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         if capacity.trial_length() > batch_length {
             return Err(DeviceError::Unsupported(format!(
                 "{} proposed tokens in a step of at most {batch_length}",
-                capacity.draft_length
+                capacity.trial_length() - 1
             )));
         }
         let shape = decoder_shape(reference, capacity)?;
@@ -2304,6 +2313,12 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
     /// Largest number of tokens that [`draft`](Self::draft) proposes.
     pub fn draft_length(&self) -> usize {
         self.capacity.draft_length
+    }
+
+    /// Largest number of tokens copied from repeated text that
+    /// [`evaluate_trial`](Self::evaluate_trial) is to be given.
+    pub fn copy_length(&self) -> usize {
+        self.capacity.copy_length
     }
 
     /// Starts a new sequence. Neither the cache nor the recurrent state is
@@ -2818,8 +2833,9 @@ impl<'a, Tr: Transport> DeviceModel<'a, Tr> {
         }
     }
 
-    /// Evaluates `tokens`, from one to one more than
-    /// [`draft_length`](Self::draft_length), at the next positions in one step
+    /// Evaluates `tokens`, from one to one more than the greater of
+    /// [`draft_length`](Self::draft_length) and
+    /// [`copy_length`](Self::copy_length), at the next positions in one step
     /// and returns the logits after each of them, consecutively. Until the next
     /// evaluation, or [`save`](Self::save), the last of the tokens can be
     /// withdrawn ([`withdraw`](Self::withdraw)).
@@ -3159,10 +3175,13 @@ mod tests {
                 panic!("the residual is a single stream");
             };
             assert_eq!(router, norm + 64);
-            assert_eq!(experts.gate_up.address, router + 512);
-            assert_eq!(experts.down.address, router + 512 + 4 * 2048);
-            assert_eq!(shared.gate_up.address, router + 512 + 4 * (2048 + 1024));
-            assert_eq!(shared.down.address, shared.gate_up.address + 2 * 1536);
+            let bytes = |rows, columns| MatrixFormat::F16.matrix_bytes(rows, columns);
+            let gate_up = router + bytes(16, 16);
+            assert_eq!(experts.gate_up.address, gate_up);
+            let down = gate_up + 4 * bytes(64, 16);
+            assert_eq!(experts.down.address, down);
+            assert_eq!(shared.gate_up.address, down + 4 * bytes(16, 32));
+            assert_eq!(shared.down.address, shared.gate_up.address + bytes(96, 16));
         }
         let FeedForward::Mixture(MixtureLayer {
             shared: Some(last), ..
@@ -3170,7 +3189,8 @@ mod tests {
         else {
             panic!("the last layer has a shared expert");
         };
-        assert_eq!(layout.base + layout.bytes, last.down.address + 1536);
+        let down_bytes = MatrixFormat::F16.matrix_bytes(16, 48);
+        assert_eq!(layout.base + layout.bytes, last.down.address + down_bytes);
     }
 
     #[test]
@@ -3231,23 +3251,27 @@ mod tests {
                 .collect()
         };
         let (gate_up, down) = expert_matrices(mixture);
-        // A stride beyond the 2048 bytes of a gate and up matrix, so that the
-        // padding is seen.
-        let packed = pack_experts(weights, &gate_up, MatrixFormat::F16, 2112).unwrap();
-        assert_eq!(packed.len(), 4 * 2112);
-        for (expert, packed) in packed.as_chunks::<2112>().0.iter().enumerate() {
+        // A stride one line beyond the bytes of a gate and up matrix, so that
+        // the padding is seen.
+        let bytes = MatrixFormat::F16.matrix_bytes(64, 16) as usize;
+        let stride = bytes + 64;
+        let packed = pack_experts(weights, &gate_up, MatrixFormat::F16, stride).unwrap();
+        assert_eq!(packed.len(), 4 * stride);
+        for (expert, packed) in packed.chunks_exact(stride).enumerate() {
             let range = expert * 32 * 16..(expert + 1) * 32 * 16;
             let rows = [&gates[range.clone()], &ups[range]].concat();
             assert_eq!(
-                packed[..2048],
+                packed[..bytes],
                 packed_bytes(64, 16, &rows),
                 "expert {expert}"
             );
-            assert_eq!(packed[2048..], [0; 64]);
+            assert_eq!(packed[bytes..], [0; 64]);
         }
         // Beginning at the second expert, as a later transfer does.
-        let packed = pack_experts(weights, &down[1..], MatrixFormat::F16, 1024).unwrap();
-        for (index, packed) in packed.as_chunks::<1024>().0.iter().enumerate() {
+        let stride = MatrixFormat::F16.matrix_bytes(16, 32) as usize;
+        let packed = pack_experts(weights, &down[1..], MatrixFormat::F16, stride).unwrap();
+        assert_eq!(packed.len(), 3 * stride);
+        for (index, packed) in packed.chunks_exact(stride).enumerate() {
             let expert = index + 1;
             let rows = &downs[expert * 16 * 32..(expert + 1) * 16 * 32];
             assert_eq!(packed[..], packed_bytes(16, 32, rows), "expert {expert}");
@@ -3323,37 +3347,33 @@ mod tests {
     fn lays_out_aligned_tensors() {
         let mut layout = WeightLayout::default();
         assert_eq!(layout.reserve_vector(3), 0);
-        assert_eq!(
-            layout.reserve_matrix(MatrixFormat::F16, 16, 16),
-            DeviceMatrix::f16(64)
-        );
-        assert_eq!(layout.reserve_vector(16), 64 + 512);
-        // 16 x 32 in Q8_0: 544 bytes, padded to 576.
-        assert_eq!(
-            layout.reserve_matrix(MatrixFormat::Q8_0, 16, 32),
-            DeviceMatrix::q8_0(64 + 512 + 64)
-        );
-        assert_eq!(layout.reserve_vector(1), 64 + 512 + 64 + 576);
-        assert_eq!(layout.bytes, 64 + 512 + 64 + 576 + 64);
-        assert_eq!(layout.quantised_bytes, 544);
-        // 16 x 256 in Q4_K and in Q6_K: one group of super-blocks each.
-        assert_eq!(
-            layout.reserve_matrix(MatrixFormat::Q4_K, 16, 256),
-            DeviceMatrix::q4_k(1280)
-        );
-        assert_eq!(
-            layout.reserve_matrix(MatrixFormat::Q6_K, 16, 256),
-            DeviceMatrix::q6_k(1280 + 2304)
-        );
-        assert_eq!(layout.quantised_bytes, 544 + 2304 + 3360);
+        let mut end = 64;
+        let mut quantised_bytes = 0;
+        for (format, columns) in [
+            (MatrixFormat::F16, 16),
+            (MatrixFormat::Q8_0, 32),
+            (MatrixFormat::Q4_K, 256),
+            (MatrixFormat::Q6_K, 256),
+        ] {
+            let matrix = layout.reserve_matrix(format, 16, columns);
+            assert_eq!((matrix.format, matrix.address), (format, end));
+            let bytes = format.matrix_bytes(16, columns as u32);
+            end += bytes.next_multiple_of(64);
+            if format != MatrixFormat::F16 {
+                quantised_bytes += bytes;
+            }
+            assert_eq!(layout.reserve_vector(16), end);
+            end += 64;
+        }
+        assert_eq!(layout.bytes, end);
+        assert_eq!(layout.quantised_bytes, quantised_bytes);
     }
 
     #[test]
     fn reserves_runs_of_one_format_contiguously() {
         let mut layout = WeightLayout::default();
         layout.reserve_vector(1);
-        // Q4_K query and key, Q6_K value, of 256 columns: 16 rows take 2304
-        // bytes in Q4_K and 3360 in Q6_K.
+        // Q4_K query and key, Q6_K value, of 256 columns.
         let placed = layout.reserve_runs(
             &[
                 (MatrixFormat::Q4_K, 32),
@@ -3362,21 +3382,30 @@ mod tests {
             ],
             256,
         );
+        let q4_k_bytes = |rows| MatrixFormat::Q4_K.matrix_bytes(rows, 256);
+        let q6_k_bytes = MatrixFormat::Q6_K.matrix_bytes(16, 256);
         assert_eq!(
             placed,
             [
                 DeviceMatrix::q4_k(64),
-                DeviceMatrix::q4_k(64 + 2 * 2304),
-                DeviceMatrix::q6_k(64 + 3 * 2304)
+                DeviceMatrix::q4_k(64 + q4_k_bytes(32)),
+                DeviceMatrix::q6_k(64 + q4_k_bytes(48))
             ]
         );
-        assert_eq!(layout.bytes, 64 + 3 * 2304 + 3392);
-        assert_eq!(layout.quantised_bytes, 3 * 2304 + 3360);
+        assert_eq!(
+            layout.bytes,
+            64 + q4_k_bytes(48) + q6_k_bytes.next_multiple_of(64)
+        );
+        assert_eq!(layout.quantised_bytes, q4_k_bytes(48) + q6_k_bytes);
         // One format: one run, packed as the concatenation.
         let mut layout = WeightLayout::default();
         let placed = layout.reserve_runs(&[(MatrixFormat::F16, 32), (MatrixFormat::F16, 16)], 16);
-        assert_eq!(placed, [DeviceMatrix::f16(0), DeviceMatrix::f16(1024)]);
-        assert_eq!(layout.bytes, 1536);
+        let f16_bytes = |rows| MatrixFormat::F16.matrix_bytes(rows, 16);
+        assert_eq!(
+            placed,
+            [DeviceMatrix::f16(0), DeviceMatrix::f16(f16_bytes(32))]
+        );
+        assert_eq!(layout.bytes, f16_bytes(48));
     }
 
     /// Two blocks of two tokens are chosen, so that attention reads every
@@ -3419,7 +3448,10 @@ mod tests {
         let products = adjacent_products(&[(indexer.key, 16), (indexer.query, 48)], 16);
         assert_eq!((products.len(), products[0].rows), (1, 64));
         assert_eq!(indexer.query_norm, indexer.key_norm + 64);
-        assert_eq!(bytes - bytes_without, 64 * 16 * 2 + 2 * 64);
+        assert_eq!(
+            bytes - bytes_without,
+            MatrixFormat::F16.matrix_bytes(64, 16) + 2 * 64
+        );
     }
 
     #[test]
@@ -3465,12 +3497,18 @@ mod tests {
                     let mixer = mixer(input);
                     assert_eq!(streams.down_rows(), 32);
                     assert_eq!(mixer.down.address, mixer.norm + 192);
-                    assert_eq!(mixer.up.address, mixer.down.address + 32 * 48 * 2);
+                    assert_eq!(
+                        mixer.up.address,
+                        mixer.down.address + MatrixFormat::F16.matrix_bytes(32, 48)
+                    );
                 }
             }
             // The mixer of the logits has the rows of the bottleneck alone.
             let output = mixer(placed.output.unwrap().input);
-            assert_eq!(output.up.address, output.down.address + 16 * 48 * 2);
+            assert_eq!(
+                output.up.address,
+                output.down.address + MatrixFormat::F16.matrix_bytes(16, 48)
+            );
 
             let injection = placed.layers[0].injection.unwrap();
             assert_eq!(injection.ring, 0x500);
@@ -4014,6 +4052,7 @@ mod tests {
                 positions: CAPACITY,
                 batch_length: 5,
                 draft_length,
+                copy_length: 0,
                 draft_vocabulary,
             };
             let [undivided, divided] = [&[2][..], &[1, 1]].map(|layer_counts| {
@@ -4129,6 +4168,61 @@ mod tests {
                 trial(on_device, 1);
             }
             computed.into_inner()
+        }
+
+        /// Trials of tokens that the prediction layer has not proposed, and of
+        /// more than it proposes, give the logits of the tokens evaluated one by
+        /// one, and the proposals made between them are those of the host.
+        fn check_copies(draft_length: usize) {
+            const COPY_LENGTH: usize = 4;
+            let (device, kernel, n_shires) = open_emulator();
+            let model = predicting_model().with_weight_rounding(WeightRounding::F16);
+            let mut on_host = model.session(CAPACITY);
+            let expected: Vec<Vec<f32>> = TOKENS
+                .iter()
+                .map(|&token| on_host.evaluate_with_logits(token).unwrap().to_vec())
+                .collect();
+            let capacity = DeviceCapacity {
+                draft_length,
+                copy_length: COPY_LENGTH,
+                ..DeviceCapacity::new(CAPACITY, COPY_LENGTH + 1)
+            };
+            let mut on_device = DeviceModel::upload(
+                &model,
+                &device,
+                &kernel,
+                n_shires,
+                capacity,
+                MatrixStorage::F16,
+            )
+            .unwrap();
+            // The tokens of each trial that remain; proposals precede every
+            // second one.
+            for (index, kept) in [1, 5, 2, 1, 4, 3].into_iter().enumerate() {
+                let position = on_device.position();
+                if draft_length > 0 && index % 2 == 1 {
+                    let next = TOKENS[position];
+                    let vocabulary = on_device.prediction_activations().logits.len();
+                    let (proposals, _) =
+                        proposals_on_host(&model, position, next, draft_length, vocabulary);
+                    assert_eq!(on_device.draft(next, draft_length).unwrap(), proposals);
+                }
+                let length = (COPY_LENGTH + 1).min(CAPACITY - position);
+                let kept = kept.min(length);
+                let tokens: Vec<u32> = (0..length)
+                    .map(|index| TOKENS[position + index] ^ u32::from(index >= kept))
+                    .collect();
+                on_device.evaluate_trial(&tokens).unwrap();
+                for index in 0..kept {
+                    assert_close(
+                        &format!("token {index} of a trial at {position}, {kept} kept"),
+                        on_device.trial_logits(index),
+                        &expected[position + index],
+                    );
+                }
+                on_device.withdraw(length - kept);
+            }
+            assert!(on_device.position() > 2 * (COPY_LENGTH + 1));
         }
 
         /// Sequences evaluated in alternation compute the logits of the same
@@ -4261,6 +4355,16 @@ mod tests {
         #[test]
         fn speculates_by_4() {
             check_speculation(4, 20);
+        }
+
+        #[test]
+        fn evaluates_copies_without_a_prediction_layer() {
+            check_copies(0);
+        }
+
+        #[test]
+        fn evaluates_copies_longer_than_the_proposals() {
+            check_copies(2);
         }
 
         /// Evaluation in steps of `batch_length` tokens gives the logits of the

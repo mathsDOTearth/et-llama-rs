@@ -122,6 +122,7 @@ et-llama generate <model.gguf> [--prompt <text>] [--tokens <count>]
                                [--prediction-layer <path> [--draft <count>]
                                 [--draft-threshold <probability>]
                                 [--draft-vocabulary <count>]]
+                               [--copy <count>]
                                [--kv-cache <f16|f32>] [--f16-weights]
                                [--cpu [--f16-weights]]
 ```
@@ -222,6 +223,12 @@ output matrix; the later tokens are rare in English and in source code. The mode
 evaluates them together with the token before them, and those that it would not
 have chosen are withdrawn, so that the text is the same as without; the number
 of proposals accepted is reported.
+`--copy` proposes, where the latest 12 tokens have occurred before in the prompt
+or the answer, up to this many of the tokens that followed them (default 0, none),
+in place of those of the prediction layer, which is not required. A first copy has
+3 tokens, and one that follows a copy accepted in full about twice as many as it.
+The text is again the same as without. Source code under revision and quotations
+gain; new text hardly repeats itself.
 `--kv-cache` sets the element format of the key/value cache, f16 by
 default (as in llama.cpp) or f32; the host reference of `--compare` and
 `--cpu` rounds each key and value to f16 as the device does. With Llama 3.1
