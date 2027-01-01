@@ -23,12 +23,13 @@ options of each command are described in [README.md](README.md) and printed by
 ## 2. Installation
 
 Two repositories are cloned beside each other: et-rs, which holds the driver and
-the device kernels, and et-llama-rs.
+the device kernels, and et-llama-rs. Each is cloned at the tag of its release:
+et-llama-rs 1.0.0 requires the kernel image of et-llm 0.13.0.
 
 ```bash
 mkdir -p ~/Rust && cd ~/Rust
-git clone https://github.com/mathsDOTearth/et-rs
-git clone https://github.com/mathsDOTearth/et-llama-rs
+git clone --branch et-llm-v0.13.0 https://github.com/mathsDOTearth/et-rs
+git clone --branch v1.0.0 https://github.com/mathsDOTearth/et-llama-rs
 
 (cd et-rs/et-llm-k-rs && cargo build --release)
 (cd et-llama-rs && cargo build --release)

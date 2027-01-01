@@ -154,7 +154,7 @@ the latest `--penalty-window` positions, and to greedy decoding also.
 
 On the device the command needs the `decode-rs` image of et-llm-k-rs, given by
 `--kernel` or by the environment variable `ET_LLAMA_DECODE_KERNEL`. It is
-built from an et-rs checkout:
+built from a checkout of et-rs at the tag `et-llm-v0.13.0`:
 
 ```bash
 (cd ../et-rs/et-llm-k-rs && cargo build --release)

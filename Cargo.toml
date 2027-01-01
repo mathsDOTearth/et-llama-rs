@@ -1,6 +1,6 @@
 [package]
 name = "et-llama-rs"
-version = "0.1.0"
+version = "1.0.0"
 authors = ["R Neale mathsDOTearth"]
 edition = "2024"
 description = "Local large-language-model inference on the Esperanto ET-SoC-1"

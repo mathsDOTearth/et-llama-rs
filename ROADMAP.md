@@ -17,8 +17,8 @@ et-llm crates are in the `ROADMAP.md` of the et-rs repository.
 Version 1 is a programme that serves the models already supported to an
 ordinary Ollama client, on one card or two, from published crates. The models,
 the quantisations, the command line, the server, batches of prompt tokens and
-speculative decoding are complete. The following remain, with the milestone
-that describes each:
+speculative decoding are complete. The last items, with the milestone that
+describes each:
 
 - [x] Speculative decoding: proposals withheld when the prediction layer is
       uncertain, and the choice of the default number (milestone 8);
@@ -40,12 +40,74 @@ that describes each:
 - [x] et-llm 0.13.0 published (2027-01-01, tag et-llm-v0.13.0), and
       et-llama built against it from crates.io (`et-llm-rs = "0.13"`, the
       `[patch.crates-io]` entries commented out).
-- [ ] The release of et-llama-rs 1.0.0. The guide is then to name the tag of
-      et-rs from which the kernel image is built.
+- [x] The release of et-llama-rs 1.0.0 (2027-01-01, tag v1.0.0). The guide
+      names the tag of et-rs, et-llm-v0.13.0, from which the kernel image is
+      built.
 
 Deferred until after version 1: the division of each product between two
 cards, P2P DMA, the models and formats under "Not scheduled", tokens per second
-per watt, and further reduction of the cycles per token.
+per watt, and further reduction of the cycles per token (next section).
+
+## After version 1: faster generation with Qwen 4
+
+The order of work, from the measurements of this project and a survey of
+publications (2027-01-01). The gains are estimates from the cycles measured
+in milestones 7 and 8; none of the items has been tried on the device.
+
+- [ ] Weight rows spread over the banks of the DRAM. Bits 10 to 12 of an
+      address select the bank, so that row groups at a stride of 8 KB begin in
+      the same bank. In the stream probe on aifoundry3 (b2ef45f of et-rs, f16,
+      512 to 2048 streams, one run of each configuration) rows of 2112 columns
+      are read 1.35 times as fast as rows of 2048 (median of 30 settings). Row
+      groups padded to an odd number of KB would leave the results identical.
+      The gain in the products is to be measured; it is expected to be smaller,
+      since the Q8_0 and Q4_K matrices of Qwen 4 already begin in 2 to 4 banks.
+- [ ] Proposals copied from repeated text. Where the latest tokens have
+      occurred before in the prompt or the answer, the tokens that followed
+      them are proposed, and otherwise those of the prediction layer. The text
+      is unchanged, and such a proposal requires no evaluation of the
+      prediction layer. A step of five tokens takes about 130 M cycles, thus
+      26 M per token if all are accepted, against about 40 M for code at
+      present. Source code under revision, calls of tools and quotations would
+      gain; prose and reasoning hardly. Published:
+      [SAM-Decoding](https://arxiv.org/html/2411.10666v1), and in combination
+      with a prediction layer
+      [Baseten](https://www.baseten.co/blog/boosting-mtp-acceptance-rates-in-tensorrt-llm/),
+      which reports 30 to 33 % more throughput for code edits than with the
+      prediction layer alone (figures of the vendor, for another model).
+- [ ] The loss of accuracy with the Q8_0 and BF16 matrices held in Q4_K and the
+      output matrix in Q6_K, measured on the host before any work on the
+      device. This is the largest gain in prospect: 2.0 GB per token in place
+      of 3.27 GB, and a ceiling of about 28 tokens/s in place of 18
+      (milestone 7). No published figure was found for the stream mixers or the
+      projections of the Gated DeltaNet layers of Qwen 4; for Qwen3.5,
+      [Unsloth](https://unsloth.ai/docs/models/qwen3.5/gguf-benchmarks) reports
+      that the attention tensors of hybrid models are especially sensitive.
+
+Of less value, and to be considered after these:
+
+- The output matrix read in part for proposals: the rows are grouped, and only
+  those of the likely groups are evaluated
+  ([FlashHead](https://arxiv.org/html/2603.14591v1), without training). About
+  4 % beyond `--draft-vocabulary`, with the text unchanged.
+- The number of proposals chosen from the cost of a step
+  ([EVICT](https://arxiv.org/html/2605.00342v2),
+  [HybridSpec](https://arxiv.org/html/2611.04055)). The step costs of
+  milestone 8 place the best threshold between about 0.3 and 0.65, depending on
+  the number of proposals, so that the fixed 0.5 leaves little to gain.
+- Six experts in place of eight. Two thirds of the experts retain 98.8 % of the
+  performance in benchmarks, as a mean of nine models without Qwen 4
+  ([2609.25809](https://arxiv.org/pdf/2609.25809); likewise
+  [2610.28369](https://arxiv.org/pdf/2610.28369)). The experts take about 17 %
+  of the cycles, so that at most about 4 % would be saved, and the text would
+  change.
+
+Not to be pursued: proposals from the Gated DeltaNet layers alone, of which 4 %
+were accepted with Qwen3.5 0.8B
+([2605.01106](https://arxiv.org/html/2605.01106)), and methods that require the
+training of a draft model or of its output matrix
+([SlimSpec](https://arxiv.org/html/2605.10453v1),
+[DynaSpec](https://arxiv.org/html/2510.13847v1)).
 
 ## What bounds performance
 
@@ -1453,7 +1515,7 @@ argument from the outset, with one the only value supported at first.
       that cycles and not rates compare the versions: in the same session
       Qwen2.5 took 1.53 M phase cycles per token at 64 tokens, 1.58 M before,
       although its rate was 529.6 tokens/s after 578.6.
-- [ ] Speculative decoding with the multi-token prediction layer of Qwen 4
+- [x] Speculative decoding with the multi-token prediction layer of Qwen 4
       (`--prediction-layer`, `--draft`; 2026-12-28), which verifies several
       tokens in one such batch and is the one means of exceeding the bandwidth
       ceilings above.

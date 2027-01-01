@@ -71,7 +71,7 @@ checksum = "59f7c82e33d5b4b975e0a45722cfd04c5bf5fe4c8bcde3258247d0003a187c5f"
 
 [[package]]
 name = "et-llama-rs"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "et-llm-rs",
  "et-rs",
