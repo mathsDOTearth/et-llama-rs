@@ -221,17 +221,21 @@ first `--draft-vocabulary` tokens of the vocabulary (default 131072 of the
 248320 of Qwen 4) are proposed, so that a proposal reads as many rows of the
 output matrix; the later tokens are rare in English and in source code. The model
 evaluates them together with the token before them, and those that it would not
-have chosen are withdrawn, so that the text is the same as without; the number
-of proposals accepted is reported.
+have chosen are withdrawn; the number of proposals accepted is reported. Several
+tokens evaluated together are rounded differently from one alone, so that the
+text can depart from that without proposals where two tokens are nearly equally
+probable.
 `--copy` proposes, where the latest 12 tokens have occurred before in the prompt
-or the answer, up to this many of the tokens that followed them (default 0, none),
+or the answer, up to this many of the tokens that followed them (default 15, 0 for none),
 in place of those of the prediction layer, which is not required. A first copy has
 3 tokens, and one that follows a copy accepted in full about twice as many as it.
-The text is again the same as without. Source code under revision and quotations
-gain; new text hardly repeats itself.
+The remark on rounding applies to them too. Source code under revision and
+quotations gain; new text hardly repeats itself. With `--compare` and
+`--phase-profile`, which do not cover steps of several tokens in full, the default
+is 0, and it is below `--prompt-batch` in every case.
 On aifoundry3, a revision of a source file of 833 tokens by Qwen 4 was written at
-43.4 tokens/s with `--copy 15` against 14.0 without, and at 51.1 against 27.9 with
-the prediction layer.
+43.4 tokens/s with copies against 14.0 without, and at 51.1 against 27.9 with the
+prediction layer.
 `--kv-cache` sets the element format of the key/value cache, f16 by
 default (as in llama.cpp) or f32; the host reference of `--compare` and
 `--cpu` rounds each key and value to f16 as the device does. With Llama 3.1

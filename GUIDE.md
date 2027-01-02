@@ -133,8 +133,9 @@ can reach the address use the model, and is suitable for a trusted network only.
 ## 6. Qwen 4 at full speed
 
 The prediction layer of Qwen 4 is published in a file of its own. It proposes
-tokens that the model then verifies several at a time, which raises the rate and
-leaves the most probable text unchanged:
+tokens that the model then verifies several at a time, which raises the rate. The
+text can differ from that without the layer where two tokens are nearly equally
+probable, since several tokens evaluated together are rounded differently:
 
 ```bash
 et-llama serve ~/models/Qwen4-35B-A3B-Q4_K_M/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf \

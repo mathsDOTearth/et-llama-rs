@@ -91,8 +91,23 @@ cycles measured in milestones 7 and 8.
       [SAM-Decoding](https://arxiv.org/html/2411.10666v1), and in combination
       with a prediction layer
       [Baseten](https://www.baseten.co/blog/boosting-mtp-acceptance-rates-in-tensorrt-llm/).
-- [ ] The default of `--copy`, at present 0: to be raised if texts with few or
-      misleading repetitions lose no time.
+- [x] The default of `--copy`, 15 (2027-01-02). Measured on aifoundry3 on
+      2027-01-01, one run of each setting, in tokens/s without and with the
+      prediction layer; the accepted share is that of the tokens copied:
+
+      | `--copy` | Story         | JSON, one value changed in each record | Source code   |
+      |----------|---------------|----------------------------------------|---------------|
+      | 0        | 13.6 and 16.2 | 14.0 and 28.1                          | 14.0 and 27.9 |
+      | 15       | 14.2 and 16.9 | 22.0 and 32.1 (66 and 65 %)            | 43.4 and 51.1 |
+      | 31       | 14.2 and 17.0 | 21.2 and 30.2 (49 and 48 %)            | 48.2 and 58.5 |
+
+      Nothing was copied in the story, whose rates differ by the clock. The texts
+      of JSON and source code are the same in every run. The story is the same
+      for every `--copy`, but not with and without the prediction layer (492 and
+      384 tokens; 476 on the host reference).
+- [ ] The cause of this difference: the rounding of several tokens evaluated
+      together is the probable one, to be confirmed from the first token that
+      differs and the margin of its logit.
 - [x] The loss of accuracy with smaller weight formats, measured on the host on
       2027-01-01 with `llama-perplexity --kl-divergence` of llama.cpp, against
       the Q4_K_M file in use, over 16 passages of 512 tokens each of prose

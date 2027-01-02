@@ -138,8 +138,8 @@ device options:
   --draft <count>     greatest number of tokens that the prediction layer
                       proposes for each step of the generation (default: 3
                       with --prediction-layer, otherwise 0), below
-                      --prompt-batch; the text is that which would be
-                      generated without
+                      --prompt-batch; the text can differ from that without
+                      where rounding decides between nearly equal tokens
   --draft-threshold <probability>
                       propose no further token for a step when the
                       probability that it and those before it are all
@@ -153,9 +153,10 @@ device options:
   --copy <count>      where the latest tokens have occurred before in the
                       prompt or the answer, propose up to <count> of those
                       that followed them, in place of the tokens of the
-                      prediction layer, which is not required (default: 0),
-                      below --prompt-batch; the text is that which would be
-                      generated without
+                      prediction layer, which is not required, below
+                      --prompt-batch (default: 15, or fewer as
+                      --prompt-batch requires; 0 with --compare and
+                      --phase-profile); the text can differ as with --draft
   --phase-profile     record the cycles of each phase of the token programs
                       and report them by operator and matrix shape, with
                       the bytes per cycle of each matrix-vector product
@@ -229,6 +230,12 @@ const DEFAULT_PROMPT_BATCH: usize = 128;
 /// given.
 const DEFAULT_DRAFT_LENGTH: usize = 3;
 
+/// Greatest number of tokens copied from repeated text for a step. On aifoundry3
+/// Qwen 4 revises source code at 43.4 tokens/s with 15 and 48.2 with 31, against
+/// 14.0 without copies, and rewrites JSON, where a value differs in each record,
+/// at 22.0 and 21.2, against 14.0. A text without repetitions is unaffected.
+const DEFAULT_COPY_LENGTH: usize = 15;
+
 /// Probability of acceptance below which a proposal is withheld. Estimated from
 /// the proposals for eight texts of Qwen 4 and the cycles of its steps, the
 /// cycles per token vary by 2 % between 0.4 and 0.6.
@@ -300,6 +307,24 @@ pub struct GenerateOptions {
     cache_format: KvCacheFormat,
     sampler_settings: SamplerSettings,
     seed: Option<u64>,
+}
+
+impl GenerateOptions {
+    /// Greatest number of tokens copied from repeated text for a step: that
+    /// given, or [`DEFAULT_COPY_LENGTH`] as far as the tokens of a step allow.
+    /// The comparison with the host reference and the record of the phases do
+    /// not cover steps of several tokens in full, so that they copy none unless
+    /// required to.
+    fn copies_per_step(&self) -> usize {
+        match self.copy_length {
+            Some(count) => count,
+            None if self.compare || self.phase_profile => 0,
+            None => {
+                let batch_length = self.prompt_batch.unwrap_or(DEFAULT_PROMPT_BATCH);
+                DEFAULT_COPY_LENGTH.min(batch_length.saturating_sub(1))
+            }
+        }
+    }
 }
 
 fn parse_number<T: std::str::FromStr>(
@@ -1498,7 +1523,7 @@ pub fn run(options: &GenerateOptions) -> Result<(), String> {
                 Some(_) => DEFAULT_DRAFT_LENGTH,
                 None => 0,
             }),
-        copy_length: options.copy_length.unwrap_or(0),
+        copy_length: options.copies_per_step(),
         draft_vocabulary: options.draft_vocabulary.unwrap_or(DEFAULT_DRAFT_VOCABULARY),
     };
     let layer_counts = match &options.layer_counts {
@@ -1816,6 +1841,19 @@ mod tests {
         assert_eq!(options.copy_length, None);
         let options = parse_device(&["--copy", "7"]).unwrap();
         assert_eq!(options.copy_length, Some(7));
+        assert_eq!(options.copies_per_step(), 7);
+        for (arguments, count) in [
+            (&[][..], DEFAULT_COPY_LENGTH),
+            (&["--copy", "0"], 0),
+            (&["--prompt-batch", "8"], 7),
+            (&["--prompt-batch", "1"], 0),
+            (&["--compare"], 0),
+            (&["--phase-profile"], 0),
+            (&["--compare", "--copy", "3"], 3),
+        ] {
+            let options = parse_device(arguments).unwrap();
+            assert_eq!(options.copies_per_step(), count, "{arguments:?}");
+        }
         assert!(parse_device(&["--cpu", "--copy", "7"]).is_err());
         let options = parse_device(&["--draft-vocabulary", "65536"]).unwrap();
         assert_eq!(options.draft_vocabulary, Some(65536));
