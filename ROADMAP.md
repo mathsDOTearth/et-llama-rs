@@ -105,9 +105,14 @@ cycles measured in milestones 7 and 8.
       of JSON and source code are the same in every run. The story is the same
       for every `--copy`, but not with and without the prediction layer (492 and
       384 tokens; 476 on the host reference).
-- [ ] The cause of this difference: the rounding of several tokens evaluated
-      together is the probable one, to be confirmed from the first token that
-      differs and the margin of its logit.
+- [ ] The cause of this difference. The texts first differ at the 302nd
+      generated token, "paper" without the prediction layer and "letter" with
+      it (2027-01-02). On the host reference these are the two most probable
+      tokens, with a margin of 0.28. That is more than rounding causes
+      directly, but less than the differences that follow an exchange of nearly
+      tied experts (milestone 7). Such an exchange, caused by the rounding of
+      several tokens evaluated together, is consistent with the observation but
+      not demonstrated, since the choices of the device are not recorded.
 - [x] The loss of accuracy with smaller weight formats, measured on the host on
       2027-01-01 with `llama-perplexity --kl-divergence` of llama.cpp, against
       the Q4_K_M file in use, over 16 passages of 512 tokens each of prose
@@ -128,10 +133,17 @@ cycles measured in milestones 7 and 8.
       The stream mixers in Q8_0 and the output matrix in Q6_K cause no
       measurable loss, and require a converted model file but no change to
       the operators.
-- [ ] The rate of Qwen 4 on the device with these two conversions (2.99 GB per
-      token in place of 3.27 GB), and with the projections in Q4_K as well,
-      from files converted by the rules in `scripts/qwen4-q8_0-mixers.types`
-      and `scripts/qwen4-q4_k-projections.types`.
+- [x] The rate of Qwen 4 on the device with these two conversions (2.99 GB per
+      token in place of 3.27 GB), from a file converted by the rules in
+      `scripts/qwen4-q8_0-mixers.types` (aifoundry3, 2027-01-02, 128 tokens):
+      49.7 M cycles per token in place of 52.4 M, and 14.4 tokens/s in place of
+      13.7 to 13.8, in the two rounds at a similar clock. The revision of source
+      code with the prediction layer and copied text did not gain: 50.9 against
+      50.6 tokens/s, as its slightly different text took 80 steps in place of
+      76.
+- [ ] The rate with the projections in Q4_K as well
+      (`scripts/qwen4-q4_k-projections.types`), which costs about 1 % of
+      perplexity.
 
 Of less value, and to be considered after these:
 
@@ -1851,8 +1863,12 @@ of work:
         The 512 KiB of a batch of 16 tokens take about 0.27 ms.
 - [ ] After version 1: each product divided between the cards, the one means by
       which two cards accelerate a single conversation. It requires exchanges
-      within every layer, while the persistent kernel runs. Whether their
-      latency leaves a gain is to be decided from measurements.
+      within every layer, while the persistent kernel runs. Estimate for
+      Qwen 4: a token takes about 70 ms, of which the division saves at most
+      35 ms, and 80 to 160 exchanges of 75 to 130 us each cost 6 to 21 ms, so
+      that the rate would rise by a factor of 1.25 to 1.7. The duration of an
+      exchange is itself an estimate, which the `card_exchange` example of
+      et-rs is to replace by a measurement.
 - [ ] After version 1: P2P DMA, if the handover through the host proves to
       matter (roadmap of et-rs).
 
