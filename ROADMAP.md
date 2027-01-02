@@ -1865,10 +1865,13 @@ of work:
       which two cards accelerate a single conversation. It requires exchanges
       within every layer, while the persistent kernel runs. Estimate for
       Qwen 4: a token takes about 70 ms, of which the division saves at most
-      35 ms, and 80 to 160 exchanges of 75 to 130 us each cost 6 to 21 ms, so
-      that the rate would rise by a factor of 1.25 to 1.7. The duration of an
-      exchange is itself an estimate, which the `card_exchange` example of
-      et-rs is to replace by a measurement.
+      35 ms, and 80 to 160 exchanges cost 8 to 20 ms, so that the rate would
+      rise by a factor of about 1.3 to 1.6 if all work were divided evenly.
+      An exchange of 8 KiB is taken as 95 to 125 us: its transfers were
+      measured at about 91 us on aifoundry1 (`card_exchange` example of et-rs,
+      2027-01-02), and the work of the kernels around them is estimated. Two
+      exchanges per layer, one after the attention or DeltaNet and one after
+      the experts, are the least that appear necessary.
 - [ ] After version 1: P2P DMA, if the handover through the host proves to
       matter (roadmap of et-rs).
 
